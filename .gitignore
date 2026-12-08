@@ -5,7 +5,9 @@ vault.db*
 # Backup files
 *.bak
 
-# Compiled binaries and object files
+# Compiled binaries, objects, dependencies, and build artifacts
 cpass
 cpass_debug
 *.o
+*.d
+build/

@@ -1,7 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "db.h"
-#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -14,14 +13,28 @@
 #include <unistd.h>
 #endif
 
-#define VAULT_FORMAT_VERSION 2
-#define AAD_MAX_LEN          32
-#define AAD_ID_VERIFIER      UINT64_C(1)
-#define ENTRY_PACKED_MAX     (5U * 4U + MAX_TITLE_LEN + MAX_USER_LEN + MAX_URL_LEN + MAX_PASS_LEN + MAX_NOTES_LEN)
+#define VAULT_FORMAT_VERSION 3
+#define AAD_MAX_LEN          64U
+#define ENTRY_UUID_LEN       16U
+#define META_PACKED_MAX      (3U * 4U + MAX_TITLE_LEN + MAX_USER_LEN + MAX_URL_LEN)
+#define SECRET_PACKED_MAX    (2U * 4U + MAX_PASS_LEN + MAX_NOTES_LEN)
 
-static const char *CANARY_TEXT         = "CPASS_VALID_VAULT_V2";
-static const char *AAD_DOMAIN_VERIFIER = "CPASS_V2_VERIFIER";
-static const char *AAD_DOMAIN_ENTRY    = "CPASS_V2_ENTRY";
+static const char CANARY_TEXT[]           = "CPASS_VALID_VAULT_V3";
+static const char AAD_DOMAIN_VERIFIER[]   = "CPASS_V3_VERIFIER";
+static const char AAD_DOMAIN_DEK[]        = "CPASS_V3_DEK";
+static const char AAD_DOMAIN_ENTRY_META[] = "CPASS_V3_META";
+static const char AAD_DOMAIN_ENTRY_SEC[]  = "CPASS_V3_SECRET";
+
+#define META_AAD_SUFFIX_LEN (4U + 4U + 8U + 8U + VAULT_SALT_LEN)
+
+_Static_assert(sizeof(AAD_DOMAIN_VERIFIER) - 1U + META_AAD_SUFFIX_LEN <= AAD_MAX_LEN,
+               "AAD_DOMAIN_VERIFIER exceeds AAD_MAX_LEN");
+_Static_assert(sizeof(AAD_DOMAIN_DEK) - 1U + META_AAD_SUFFIX_LEN <= AAD_MAX_LEN,
+               "AAD_DOMAIN_DEK exceeds AAD_MAX_LEN");
+_Static_assert(sizeof(AAD_DOMAIN_ENTRY_META) - 1U + ENTRY_UUID_LEN <= AAD_MAX_LEN,
+               "AAD_DOMAIN_ENTRY_META exceeds AAD_MAX_LEN");
+_Static_assert(sizeof(AAD_DOMAIN_ENTRY_SEC) - 1U + ENTRY_UUID_LEN <= AAD_MAX_LEN,
+               "AAD_DOMAIN_ENTRY_SEC exceeds AAD_MAX_LEN");
 
 static size_t bounded_strlen(const char *s, size_t max_len) {
     size_t len = 0;
@@ -29,6 +42,13 @@ static size_t bounded_strlen(const char *s, size_t max_len) {
         len++;
     }
     return len;
+}
+
+static int ascii_tolower(unsigned char ch) {
+    if (ch >= 'A' && ch <= 'Z') {
+        return (int)(ch + ('a' - 'A'));
+    }
+    return (int)ch;
 }
 
 static void write_le32(uint8_t *dst, uint32_t val) {
@@ -51,14 +71,56 @@ static void write_le64(uint8_t *dst, uint64_t val) {
     }
 }
 
-static void build_aad(const char *domain,
-                      uint64_t row_id,
-                      uint8_t out_aad[AAD_MAX_LEN],
-                      size_t *out_len) {
+static bool build_meta_aad(const char *domain,
+                           int version,
+                           int kdf_alg,
+                           uint64_t opslimit,
+                           size_t memlimit,
+                           const uint8_t salt[VAULT_SALT_LEN],
+                           uint8_t out_aad[AAD_MAX_LEN],
+                           size_t *out_len) {
+    if (!domain || !salt || !out_aad || !out_len || version < 0 || kdf_alg < 0) {
+        return false;
+    }
     size_t dlen = strlen(domain);
+    if (dlen > AAD_MAX_LEN - META_AAD_SUFFIX_LEN) {
+        return false;
+    }
+
+    size_t off = 0;
+    memcpy(out_aad + off, domain, dlen);
+    off += dlen;
+    write_le32(out_aad + off, (uint32_t)version);
+    off += 4U;
+    write_le32(out_aad + off, (uint32_t)kdf_alg);
+    off += 4U;
+    write_le64(out_aad + off, opslimit);
+    off += 8U;
+    write_le64(out_aad + off, (uint64_t)memlimit);
+    off += 8U;
+    memcpy(out_aad + off, salt, VAULT_SALT_LEN);
+    off += VAULT_SALT_LEN;
+
+    *out_len = off;
+    return true;
+}
+
+static bool build_entry_aad(const char *domain,
+                            const uint8_t entry_uuid[ENTRY_UUID_LEN],
+                            uint8_t out_aad[AAD_MAX_LEN],
+                            size_t *out_len) {
+    if (!domain || !entry_uuid || !out_aad || !out_len) {
+        return false;
+    }
+    size_t dlen = strlen(domain);
+    if (dlen > AAD_MAX_LEN - ENTRY_UUID_LEN) {
+        return false;
+    }
+
     memcpy(out_aad, domain, dlen);
-    write_le64(out_aad + dlen, row_id);
-    *out_len = dlen + 8U;
+    memcpy(out_aad + dlen, entry_uuid, ENTRY_UUID_LEN);
+    *out_len = dlen + ENTRY_UUID_LEN;
+    return true;
 }
 
 static bool pack_field(uint8_t *buf,
@@ -82,15 +144,27 @@ static bool pack_field(uint8_t *buf,
     return true;
 }
 
-static bool pack_entry(const VaultEntry *entry,
-                       uint8_t *out_buf,
-                       size_t cap,
-                       size_t *out_len) {
+static bool pack_meta(const VaultEntry *entry,
+                      uint8_t *out_buf,
+                      size_t cap,
+                      size_t *out_len) {
     size_t offset = 0;
     if (!pack_field(out_buf, cap, &offset, entry->title, sizeof(entry->title)) ||
         !pack_field(out_buf, cap, &offset, entry->username, sizeof(entry->username)) ||
-        !pack_field(out_buf, cap, &offset, entry->url, sizeof(entry->url)) ||
-        !pack_field(out_buf, cap, &offset, entry->password, sizeof(entry->password)) ||
+        !pack_field(out_buf, cap, &offset, entry->url, sizeof(entry->url))) {
+        crypto_wipe(out_buf, cap);
+        return false;
+    }
+    *out_len = offset;
+    return true;
+}
+
+static bool pack_secret(const VaultEntry *entry,
+                        uint8_t *out_buf,
+                        size_t cap,
+                        size_t *out_len) {
+    size_t offset = 0;
+    if (!pack_field(out_buf, cap, &offset, entry->password, sizeof(entry->password)) ||
         !pack_field(out_buf, cap, &offset, entry->notes, sizeof(entry->notes))) {
         crypto_wipe(out_buf, cap);
         return false;
@@ -124,21 +198,36 @@ static bool unpack_field(const uint8_t *pt,
     return true;
 }
 
-static bool unpack_entry(const uint8_t *pt,
-                         size_t pt_len,
-                         int id,
-                         VaultEntry *out_entry) {
-    memset(out_entry, 0, sizeof(*out_entry));
-    out_entry->id = id;
+static bool unpack_meta(const uint8_t *pt,
+                        size_t pt_len,
+                        int64_t id,
+                        VaultSummary *out_summary) {
+    memset(out_summary, 0, sizeof(*out_summary));
+    out_summary->id = id;
 
     size_t offset = 0;
-    if (!unpack_field(pt, pt_len, &offset, out_entry->title, sizeof(out_entry->title)) ||
-        !unpack_field(pt, pt_len, &offset, out_entry->username, sizeof(out_entry->username)) ||
-        !unpack_field(pt, pt_len, &offset, out_entry->url, sizeof(out_entry->url)) ||
-        !unpack_field(pt, pt_len, &offset, out_entry->password, sizeof(out_entry->password)) ||
-        !unpack_field(pt, pt_len, &offset, out_entry->notes, sizeof(out_entry->notes)) ||
+    if (!unpack_field(pt, pt_len, &offset, out_summary->title, sizeof(out_summary->title)) ||
+        !unpack_field(pt, pt_len, &offset, out_summary->username, sizeof(out_summary->username)) ||
+        !unpack_field(pt, pt_len, &offset, out_summary->url, sizeof(out_summary->url)) ||
         offset != pt_len) {
-        crypto_wipe(out_entry, sizeof(*out_entry));
+        crypto_wipe(out_summary, sizeof(*out_summary));
+        return false;
+    }
+    return true;
+}
+
+static bool unpack_secret(const uint8_t *pt,
+                          size_t pt_len,
+                          char *out_password,
+                          size_t pass_cap,
+                          char *out_notes,
+                          size_t notes_cap) {
+    size_t offset = 0;
+    if (!unpack_field(pt, pt_len, &offset, out_password, pass_cap) ||
+        !unpack_field(pt, pt_len, &offset, out_notes, notes_cap) ||
+        offset != pt_len) {
+        crypto_wipe(out_password, pass_cap);
+        crypto_wipe(out_notes, notes_cap);
         return false;
     }
     return true;
@@ -146,8 +235,8 @@ static bool unpack_entry(const uint8_t *pt,
 
 static int str_cmp_ci(const char *a, const char *b) {
     while (*a != '\0' && *b != '\0') {
-        int ca = tolower((unsigned char)*a);
-        int cb = tolower((unsigned char)*b);
+        int ca = ascii_tolower((unsigned char)*a);
+        int cb = ascii_tolower((unsigned char)*b);
         if (ca != cb) {
             return (ca > cb) - (ca < cb);
         }
@@ -168,7 +257,8 @@ static bool str_contains_ci(const char *haystack, const char *needle) {
     for (size_t i = 0; haystack[i] != '\0'; i++) {
         size_t j = 0;
         while (needle[j] != '\0' && haystack[i + j] != '\0') {
-            if (tolower((unsigned char)haystack[i + j]) != tolower((unsigned char)needle[j])) {
+            if (ascii_tolower((unsigned char)haystack[i + j]) !=
+                ascii_tolower((unsigned char)needle[j])) {
                 break;
             }
             j++;
@@ -206,6 +296,54 @@ static bool exec_sql(sqlite3 *db, const char *sql) {
     return true;
 }
 
+static bool tx_begin_immediate(sqlite3 *db, const char *sp_name, bool *out_nested) {
+    bool nested = (sqlite3_get_autocommit(db) == 0);
+    char sql[96];
+    if (nested) {
+        int n = snprintf(sql, sizeof(sql), "SAVEPOINT %s;", sp_name);
+        if (n < 0 || (size_t)n >= sizeof(sql)) {
+            return false;
+        }
+    } else {
+        snprintf(sql, sizeof(sql), "BEGIN IMMEDIATE;");
+    }
+    if (!exec_sql(db, sql)) {
+        return false;
+    }
+    *out_nested = nested;
+    return true;
+}
+
+static bool tx_commit(sqlite3 *db, const char *sp_name, bool nested) {
+    char sql[96];
+    if (nested) {
+        int n = snprintf(sql, sizeof(sql), "RELEASE SAVEPOINT %s;", sp_name);
+        if (n < 0 || (size_t)n >= sizeof(sql)) {
+            return false;
+        }
+    } else {
+        snprintf(sql, sizeof(sql), "COMMIT;");
+    }
+    return exec_sql(db, sql);
+}
+
+static void tx_rollback(sqlite3 *db, const char *sp_name, bool nested) {
+    char sql[160];
+    if (nested) {
+        int n = snprintf(sql,
+                         sizeof(sql),
+                         "ROLLBACK TO SAVEPOINT %s; RELEASE SAVEPOINT %s;",
+                         sp_name,
+                         sp_name);
+        if (n < 0 || (size_t)n >= sizeof(sql)) {
+            return;
+        }
+    } else {
+        snprintf(sql, sizeof(sql), "ROLLBACK;");
+    }
+    (void)exec_sql(db, sql);
+}
+
 static bool check_stmt_prepares(sqlite3 *db, const char *sql) {
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
@@ -215,11 +353,35 @@ static bool check_stmt_prepares(sqlite3 *db, const char *sql) {
     return true;
 }
 
-static bool verify_v2_schema(sqlite3 *db) {
-    if (!check_stmt_prepares(db, "SELECT version, salt, kdf_alg, opslimit, memlimit, verifier FROM meta LIMIT 0;")) {
+static bool db_has_user_objects(sqlite3 *db, bool *out_has_objects) {
+    const char *sql =
+        "SELECT COUNT(*) FROM sqlite_master "
+        "WHERE type IN ('table', 'view', 'index', 'trigger') "
+        "AND name NOT LIKE 'sqlite_%';";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return false;
     }
-    if (!check_stmt_prepares(db, "SELECT id, secret_blob, created_at FROM entries LIMIT 0;")) {
+    bool ok = false;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        *out_has_objects = (sqlite3_column_int64(stmt, 0) > 0);
+        ok = true;
+    }
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+static bool verify_v3_schema(sqlite3 *db) {
+    if (!check_stmt_prepares(
+            db,
+            "SELECT version, salt, kdf_alg, opslimit, memlimit, verifier, wrapped_dek "
+            "FROM meta LIMIT 0;")) {
+        return false;
+    }
+    if (!check_stmt_prepares(
+            db,
+            "SELECT id, entry_uuid, meta_blob, secret_blob, created_at "
+            "FROM entries LIMIT 0;")) {
         return false;
     }
     if (check_stmt_prepares(db, "SELECT title FROM entries LIMIT 0;")) {
@@ -227,6 +389,100 @@ static bool verify_v2_schema(sqlite3 *db) {
     }
     return true;
 }
+
+#ifndef _WIN32
+static bool open_and_verify_vault_file(const char *path) {
+    const char *slash = strrchr(path, '/');
+    const char *filename = path;
+    char *dir_buf = NULL;
+    const char *dir_path = ".";
+
+    if (slash) {
+        filename = slash + 1;
+        if (filename[0] == '\0') {
+            fprintf(stderr, "Invalid vault file path '%s'.\n", path);
+            return false;
+        }
+        size_t dir_len = (size_t)(slash - path);
+        if (dir_len == 0) {
+            dir_path = "/";
+        } else {
+            dir_buf = malloc(dir_len + 1U);
+            if (!dir_buf) {
+                return false;
+            }
+            memcpy(dir_buf, path, dir_len);
+            dir_buf[dir_len] = '\0';
+            dir_path = dir_buf;
+        }
+    }
+
+    int dir_fd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dir_fd < 0) {
+        fprintf(stderr, "Failed to open vault directory '%s': %s\n", dir_path, strerror(errno));
+        free(dir_buf);
+        return false;
+    }
+
+    struct stat dir_st;
+    if (fstat(dir_fd, &dir_st) != 0) {
+        fprintf(stderr, "Failed to stat vault directory '%s': %s\n", dir_path, strerror(errno));
+        close(dir_fd);
+        free(dir_buf);
+        return false;
+    }
+    if (!S_ISDIR(dir_st.st_mode)) {
+        fprintf(stderr, "Vault parent '%s' is not a directory.\n", dir_path);
+        close(dir_fd);
+        free(dir_buf);
+        return false;
+    }
+    if (dir_st.st_uid != getuid()) {
+        fprintf(stderr, "Vault directory '%s' is not owned by the current user.\n", dir_path);
+        close(dir_fd);
+        free(dir_buf);
+        return false;
+    }
+    if ((dir_st.st_mode & S_IWOTH) != 0) {
+        fprintf(stderr, "Refusing world-writable vault directory '%s'.\n", dir_path);
+        close(dir_fd);
+        free(dir_buf);
+        return false;
+    }
+    free(dir_buf);
+
+    int fd = openat(dir_fd, filename, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+    close(dir_fd);
+    if (fd < 0) {
+        fprintf(stderr, "Failed to open vault file '%s': %s\n", path, strerror(errno));
+        return false;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        fprintf(stderr, "Failed to stat vault file '%s': %s\n", path, strerror(errno));
+        close(fd);
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        fprintf(stderr, "Vault path '%s' is not a regular file.\n", path);
+        close(fd);
+        return false;
+    }
+    if (st.st_uid != getuid()) {
+        fprintf(stderr, "Vault file '%s' is not owned by the current user.\n", path);
+        close(fd);
+        return false;
+    }
+    if ((st.st_mode & 0777) != 0600 && fchmod(fd, 0600) != 0) {
+        fprintf(stderr, "Failed to enforce 0600 permissions on '%s': %s\n", path, strerror(errno));
+        close(fd);
+        return false;
+    }
+    close(fd);
+    return true;
+}
+#endif
 
 bool db_open(const char *path, sqlite3 **out_db) {
     if (!path || path[0] == '\0' || !out_db) {
@@ -237,34 +493,9 @@ bool db_open(const char *path, sqlite3 **out_db) {
     bool is_memory = (strcmp(path, ":memory:") == 0);
     if (!is_memory) {
 #ifndef _WIN32
-        int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
-        if (fd < 0) {
-            fprintf(stderr, "Failed to open vault file '%s': %s\n", path, strerror(errno));
+        if (!open_and_verify_vault_file(path)) {
             return false;
         }
-
-        struct stat st;
-        if (fstat(fd, &st) != 0) {
-            fprintf(stderr, "Failed to stat vault file '%s': %s\n", path, strerror(errno));
-            close(fd);
-            return false;
-        }
-        if (!S_ISREG(st.st_mode)) {
-            fprintf(stderr, "Vault path '%s' is not a regular file.\n", path);
-            close(fd);
-            return false;
-        }
-        if (st.st_uid != getuid()) {
-            fprintf(stderr, "Vault file '%s' is not owned by the current user.\n", path);
-            close(fd);
-            return false;
-        }
-        if ((st.st_mode & 0777) != 0600 && fchmod(fd, 0600) != 0) {
-            fprintf(stderr, "Failed to enforce 0600 permissions on '%s': %s\n", path, strerror(errno));
-            close(fd);
-            return false;
-        }
-        close(fd);
 #endif
     }
 
@@ -282,9 +513,26 @@ bool db_open(const char *path, sqlite3 **out_db) {
 
     sqlite3_busy_timeout(db, 5000);
 
+    if (!exec_sql(db, "PRAGMA trusted_schema = OFF; PRAGMA secure_delete = ON;")) {
+        sqlite3_close(db);
+        return false;
+    }
+
+    bool has_objects = false;
+    if (!db_has_user_objects(db, &has_objects)) {
+        fprintf(stderr, "Failed to read database schema in '%s'.\n", path);
+        sqlite3_close(db);
+        return false;
+    }
+
+    /* Check compatibility before PRAGMA journal_mode = WAL so older vaults are never mutated */
+    if (has_objects && !verify_v3_schema(db)) {
+        fprintf(stderr, "Incompatible vault schema in '%s' (expected v3 encrypted format).\n", path);
+        sqlite3_close(db);
+        return false;
+    }
+
     const char *schema =
-        "PRAGMA trusted_schema = OFF;"
-        "PRAGMA secure_delete = ON;"
         "PRAGMA journal_mode = WAL;"
         "CREATE TABLE IF NOT EXISTS meta ("
         "    id INTEGER PRIMARY KEY CHECK (id = 1),"
@@ -293,10 +541,13 @@ bool db_open(const char *path, sqlite3 **out_db) {
         "    kdf_alg INTEGER NOT NULL,"
         "    opslimit INTEGER NOT NULL,"
         "    memlimit INTEGER NOT NULL,"
-        "    verifier BLOB NOT NULL"
+        "    verifier BLOB NOT NULL,"
+        "    wrapped_dek BLOB NOT NULL"
         ");"
         "CREATE TABLE IF NOT EXISTS entries ("
         "    id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "    entry_uuid BLOB NOT NULL UNIQUE,"
+        "    meta_blob BLOB NOT NULL,"
         "    secret_blob BLOB NOT NULL,"
         "    created_at DATETIME DEFAULT CURRENT_TIMESTAMP"
         ");";
@@ -309,8 +560,8 @@ bool db_open(const char *path, sqlite3 **out_db) {
         return false;
     }
 
-    if (!verify_v2_schema(db)) {
-        fprintf(stderr, "Incompatible vault schema in '%s' (expected v2 encrypted format).\n", path);
+    if (!verify_v3_schema(db)) {
+        fprintf(stderr, "Incompatible vault schema in '%s' (expected v3 encrypted format).\n", path);
         sqlite3_close(db);
         return false;
     }
@@ -321,6 +572,7 @@ bool db_open(const char *path, sqlite3 **out_db) {
 
 void db_close(sqlite3 *db) {
     if (db) {
+        (void)sqlite3_wal_checkpoint_v2(db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
         sqlite3_close(db);
     }
 }
@@ -345,83 +597,154 @@ bool db_is_initialized(sqlite3 *db, bool *out_initialized) {
     return ok;
 }
 
+static bool wrap_dek_for_password(const char *password,
+                                  const uint8_t dek[VAULT_KEY_LEN],
+                                  uint8_t out_salt[VAULT_SALT_LEN],
+                                  int *out_alg,
+                                  uint64_t *out_opslimit,
+                                  size_t *out_memlimit,
+                                  uint8_t **out_verifier,
+                                  size_t *out_verifier_len,
+                                  uint8_t **out_wrapped_dek,
+                                  size_t *out_wrapped_len) {
+    *out_verifier = NULL;
+    *out_verifier_len = 0;
+    *out_wrapped_dek = NULL;
+    *out_wrapped_len = 0;
+
+    uint8_t *kek = sodium_malloc(VAULT_KEY_LEN);
+    if (!kek) {
+        return false;
+    }
+
+    crypto_random_salt(out_salt);
+    *out_opslimit = (uint64_t)VAULT_KDF_OPSLIMIT;
+    *out_memlimit = (size_t)VAULT_KDF_MEMLIMIT;
+    *out_alg = VAULT_KDF_ALG;
+
+    bool ok = false;
+    if (crypto_derive_key(password, out_salt, *out_opslimit, *out_memlimit, *out_alg, kek)) {
+        uint8_t verifier_aad[AAD_MAX_LEN];
+        uint8_t dek_aad[AAD_MAX_LEN];
+        size_t verifier_aad_len = 0;
+        size_t dek_aad_len = 0;
+
+        if (build_meta_aad(AAD_DOMAIN_VERIFIER,
+                           VAULT_FORMAT_VERSION,
+                           *out_alg,
+                           *out_opslimit,
+                           *out_memlimit,
+                           out_salt,
+                           verifier_aad,
+                           &verifier_aad_len) &&
+            build_meta_aad(AAD_DOMAIN_DEK,
+                           VAULT_FORMAT_VERSION,
+                           *out_alg,
+                           *out_opslimit,
+                           *out_memlimit,
+                           out_salt,
+                           dek_aad,
+                           &dek_aad_len)) {
+            if (crypto_encrypt(kek,
+                               (const uint8_t *)CANARY_TEXT,
+                               sizeof(CANARY_TEXT) - 1U,
+                               verifier_aad,
+                               verifier_aad_len,
+                               out_verifier,
+                               out_verifier_len) &&
+                crypto_encrypt(kek,
+                               dek,
+                               VAULT_KEY_LEN,
+                               dek_aad,
+                               dek_aad_len,
+                               out_wrapped_dek,
+                               out_wrapped_len) &&
+                *out_verifier_len <= (size_t)INT_MAX &&
+                *out_wrapped_len <= (size_t)INT_MAX) {
+                ok = true;
+            }
+        }
+    }
+
+    sodium_free(kek);
+    if (!ok) {
+        free(*out_verifier);
+        free(*out_wrapped_dek);
+        *out_verifier = NULL;
+        *out_wrapped_dek = NULL;
+        *out_verifier_len = 0;
+        *out_wrapped_len = 0;
+    }
+    return ok;
+}
+
 bool db_init_vault(sqlite3 *db,
                    const char *master_password,
-                   uint8_t out_key[VAULT_KEY_LEN]) {
-    if (!db || !master_password || !out_key) {
+                   uint8_t out_dek[VAULT_KEY_LEN]) {
+    if (!db || !master_password || !out_dek) {
         return false;
     }
+
+    randombytes_buf(out_dek, VAULT_KEY_LEN);
 
     uint8_t salt[VAULT_SALT_LEN];
-    crypto_random_salt(salt);
-
-    uint64_t opslimit = (uint64_t)VAULT_KDF_OPSLIMIT;
-    size_t memlimit = (size_t)VAULT_KDF_MEMLIMIT;
-    int alg = VAULT_KDF_ALG;
-
-    if (!crypto_derive_key(master_password, salt, opslimit, memlimit, alg, out_key)) {
-        return false;
-    }
-
-    uint8_t aad[AAD_MAX_LEN];
-    size_t aad_len = 0;
-    build_aad(AAD_DOMAIN_VERIFIER, AAD_ID_VERIFIER, aad, &aad_len);
-
+    int alg = 0;
+    uint64_t opslimit = 0;
+    size_t memlimit = 0;
     uint8_t *verifier = NULL;
     size_t verifier_len = 0;
-    if (!crypto_encrypt(out_key,
-                        (const uint8_t *)CANARY_TEXT,
-                        strlen(CANARY_TEXT),
-                        aad,
-                        aad_len,
-                        &verifier,
-                        &verifier_len)) {
-        crypto_wipe(out_key, VAULT_KEY_LEN);
-        return false;
-    }
+    uint8_t *wrapped_dek = NULL;
+    size_t wrapped_len = 0;
 
-    if (verifier_len > (size_t)INT_MAX) {
-        free(verifier);
-        crypto_wipe(out_key, VAULT_KEY_LEN);
+    if (!wrap_dek_for_password(master_password,
+                               out_dek,
+                               salt,
+                               &alg,
+                               &opslimit,
+                               &memlimit,
+                               &verifier,
+                               &verifier_len,
+                               &wrapped_dek,
+                               &wrapped_len)) {
+        crypto_wipe(out_dek, VAULT_KEY_LEN);
         return false;
     }
 
     const char *sql =
-        "INSERT INTO meta (id, version, salt, kdf_alg, opslimit, memlimit, verifier) "
-        "VALUES (1, ?, ?, ?, ?, ?, ?);";
+        "INSERT INTO meta (id, version, salt, kdf_alg, opslimit, memlimit, verifier, wrapped_dek) "
+        "VALUES (1, ?, ?, ?, ?, ?, ?, ?);";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        free(verifier);
-        crypto_wipe(out_key, VAULT_KEY_LEN);
-        return false;
+    bool ok = false;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        ok = (sqlite3_bind_int(stmt, 1, VAULT_FORMAT_VERSION) == SQLITE_OK &&
+              sqlite3_bind_blob(stmt, 2, salt, (int)VAULT_SALT_LEN, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_bind_int(stmt, 3, alg) == SQLITE_OK &&
+              sqlite3_bind_int64(stmt, 4, (sqlite3_int64)opslimit) == SQLITE_OK &&
+              sqlite3_bind_int64(stmt, 5, (sqlite3_int64)memlimit) == SQLITE_OK &&
+              sqlite3_bind_blob(stmt, 6, verifier, (int)verifier_len, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_bind_blob(stmt, 7, wrapped_dek, (int)wrapped_len, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_step(stmt) == SQLITE_DONE);
+        sqlite3_finalize(stmt);
     }
 
-    bool ok = (sqlite3_bind_int(stmt, 1, VAULT_FORMAT_VERSION) == SQLITE_OK &&
-               sqlite3_bind_blob(stmt, 2, salt, VAULT_SALT_LEN, SQLITE_STATIC) == SQLITE_OK &&
-               sqlite3_bind_int(stmt, 3, alg) == SQLITE_OK &&
-               sqlite3_bind_int64(stmt, 4, (sqlite3_int64)opslimit) == SQLITE_OK &&
-               sqlite3_bind_int64(stmt, 5, (sqlite3_int64)memlimit) == SQLITE_OK &&
-               sqlite3_bind_blob(stmt, 6, verifier, (int)verifier_len, SQLITE_STATIC) == SQLITE_OK &&
-               sqlite3_step(stmt) == SQLITE_DONE);
-
-    sqlite3_finalize(stmt);
     free(verifier);
-
+    free(wrapped_dek);
     if (!ok) {
-        crypto_wipe(out_key, VAULT_KEY_LEN);
+        crypto_wipe(out_dek, VAULT_KEY_LEN);
     }
     return ok;
 }
 
 bool db_unlock_vault(sqlite3 *db,
                      const char *master_password,
-                     uint8_t out_key[VAULT_KEY_LEN]) {
-    if (!db || !master_password || !out_key) {
+                     uint8_t out_dek[VAULT_KEY_LEN]) {
+    if (!db || !master_password || !out_dek) {
         return false;
     }
 
     const char *sql =
-        "SELECT version, salt, kdf_alg, opslimit, memlimit, verifier FROM meta WHERE id = 1;";
+        "SELECT version, salt, kdf_alg, opslimit, memlimit, verifier, wrapped_dek "
+        "FROM meta WHERE id = 1;";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return false;
@@ -437,128 +760,325 @@ bool db_unlock_vault(sqlite3 *db,
         sqlite3_int64 mem_raw = sqlite3_column_int64(stmt, 4);
         const uint8_t *verifier = sqlite3_column_blob(stmt, 5);
         int verifier_len = sqlite3_column_bytes(stmt, 5);
+        const uint8_t *wrapped_dek = sqlite3_column_blob(stmt, 6);
+        int wrapped_len = sqlite3_column_bytes(stmt, 6);
 
         bool params_valid = (version == VAULT_FORMAT_VERSION &&
-                             salt != NULL && salt_len == VAULT_SALT_LEN &&
+                             salt != NULL && salt_len == (int)VAULT_SALT_LEN &&
                              verifier != NULL && verifier_len > 0 &&
-                             alg == crypto_pwhash_ALG_ARGON2ID13 &&
-                             ops_raw > 0 &&
-                             mem_raw > 0 &&
-                             (uint64_t)ops_raw >= (uint64_t)crypto_pwhash_OPSLIMIT_MIN &&
-                             (uint64_t)ops_raw <= (uint64_t)crypto_pwhash_OPSLIMIT_MAX &&
-                             (uint64_t)mem_raw >= (uint64_t)crypto_pwhash_MEMLIMIT_MIN &&
-                             (uint64_t)mem_raw <= (uint64_t)crypto_pwhash_MEMLIMIT_MAX &&
-                             (uint64_t)mem_raw <= (uint64_t)SIZE_MAX);
+                             wrapped_dek != NULL && wrapped_len > 0 &&
+                             ops_raw > 0 && mem_raw > 0 &&
+                             (uint64_t)mem_raw <= (uint64_t)SIZE_MAX &&
+                             crypto_kdf_params_valid(alg, (uint64_t)ops_raw, (size_t)mem_raw));
 
         if (params_valid) {
-            if (crypto_derive_key(master_password,
-                                  salt,
-                                  (uint64_t)ops_raw,
-                                  (size_t)mem_raw,
-                                  alg,
-                                  out_key)) {
-                uint8_t aad[AAD_MAX_LEN];
-                size_t aad_len = 0;
-                build_aad(AAD_DOMAIN_VERIFIER, AAD_ID_VERIFIER, aad, &aad_len);
+            uint8_t *kek = sodium_malloc(VAULT_KEY_LEN);
+            if (kek) {
+                uint64_t opslimit = (uint64_t)ops_raw;
+                size_t memlimit = (size_t)mem_raw;
+                uint8_t verifier_aad[AAD_MAX_LEN];
+                uint8_t dek_aad[AAD_MAX_LEN];
+                size_t verifier_aad_len = 0;
+                size_t dek_aad_len = 0;
 
-                uint8_t *decrypted = NULL;
-                size_t dec_len = 0;
-                if (crypto_decrypt(out_key,
-                                   verifier,
-                                   (size_t)verifier_len,
-                                   aad,
-                                   aad_len,
-                                   &decrypted,
-                                   &dec_len)) {
-                    size_t expected_len = strlen(CANARY_TEXT);
-                    if (dec_len == expected_len &&
-                        sodium_memcmp(decrypted, CANARY_TEXT, expected_len) == 0) {
-                        ok = true;
+                if (crypto_derive_key(master_password, salt, opslimit, memlimit, alg, kek) &&
+                    build_meta_aad(AAD_DOMAIN_VERIFIER,
+                                   version,
+                                   alg,
+                                   opslimit,
+                                   memlimit,
+                                   salt,
+                                   verifier_aad,
+                                   &verifier_aad_len) &&
+                    build_meta_aad(AAD_DOMAIN_DEK,
+                                   version,
+                                   alg,
+                                   opslimit,
+                                   memlimit,
+                                   salt,
+                                   dek_aad,
+                                   &dek_aad_len)) {
+                    uint8_t *dec_canary = NULL;
+                    size_t dec_canary_len = 0;
+                    if (crypto_decrypt(kek,
+                                       verifier,
+                                       (size_t)verifier_len,
+                                       verifier_aad,
+                                       verifier_aad_len,
+                                       &dec_canary,
+                                       &dec_canary_len)) {
+                        size_t expected_len = sizeof(CANARY_TEXT) - 1U;
+                        if (dec_canary_len == expected_len &&
+                            sodium_memcmp(dec_canary, CANARY_TEXT, expected_len) == 0) {
+                            uint8_t *dec_dek = NULL;
+                            size_t dec_dek_len = 0;
+                            if (crypto_decrypt(kek,
+                                               wrapped_dek,
+                                               (size_t)wrapped_len,
+                                               dek_aad,
+                                               dek_aad_len,
+                                               &dec_dek,
+                                               &dec_dek_len)) {
+                                if (dec_dek_len == VAULT_KEY_LEN) {
+                                    memcpy(out_dek, dec_dek, VAULT_KEY_LEN);
+                                    ok = true;
+                                }
+                                sodium_free(dec_dek);
+                            }
+                        }
+                        sodium_free(dec_canary);
                     }
-                    sodium_free(decrypted);
                 }
+                sodium_free(kek);
             }
         }
     }
 
     sqlite3_finalize(stmt);
     if (!ok) {
-        crypto_wipe(out_key, VAULT_KEY_LEN);
+        crypto_wipe(out_dek, VAULT_KEY_LEN);
     }
+    return ok;
+}
+
+bool db_change_master_password(sqlite3 *db,
+                               const char *old_password,
+                               const char *new_password,
+                               const uint8_t current_dek[VAULT_KEY_LEN]) {
+    if (!db || !old_password || !new_password || !current_dek) {
+        return false;
+    }
+
+    uint8_t *verified_dek = sodium_malloc(VAULT_KEY_LEN);
+    if (!verified_dek) {
+        return false;
+    }
+
+    bool verified = db_unlock_vault(db, old_password, verified_dek) &&
+                    (sodium_memcmp(verified_dek, current_dek, VAULT_KEY_LEN) == 0);
+    sodium_free(verified_dek);
+    if (!verified) {
+        return false;
+    }
+
+    uint8_t salt[VAULT_SALT_LEN];
+    int alg = 0;
+    uint64_t opslimit = 0;
+    size_t memlimit = 0;
+    uint8_t *verifier = NULL;
+    size_t verifier_len = 0;
+    uint8_t *wrapped_dek = NULL;
+    size_t wrapped_len = 0;
+
+    if (!wrap_dek_for_password(new_password,
+                               current_dek,
+                               salt,
+                               &alg,
+                               &opslimit,
+                               &memlimit,
+                               &verifier,
+                               &verifier_len,
+                               &wrapped_dek,
+                               &wrapped_len)) {
+        return false;
+    }
+
+    bool nested_tx = false;
+    if (!tx_begin_immediate(db, "cpass_rekey", &nested_tx)) {
+        free(verifier);
+        free(wrapped_dek);
+        return false;
+    }
+
+    const char *sql =
+        "UPDATE meta SET version = ?, salt = ?, kdf_alg = ?, opslimit = ?, "
+        "memlimit = ?, verifier = ?, wrapped_dek = ? WHERE id = 1;";
+    sqlite3_stmt *stmt = NULL;
+    bool ok = false;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        ok = (sqlite3_bind_int(stmt, 1, VAULT_FORMAT_VERSION) == SQLITE_OK &&
+              sqlite3_bind_blob(stmt, 2, salt, (int)VAULT_SALT_LEN, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_bind_int(stmt, 3, alg) == SQLITE_OK &&
+              sqlite3_bind_int64(stmt, 4, (sqlite3_int64)opslimit) == SQLITE_OK &&
+              sqlite3_bind_int64(stmt, 5, (sqlite3_int64)memlimit) == SQLITE_OK &&
+              sqlite3_bind_blob(stmt, 6, verifier, (int)verifier_len, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_bind_blob(stmt, 7, wrapped_dek, (int)wrapped_len, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_step(stmt) == SQLITE_DONE &&
+              sqlite3_changes(db) == 1);
+        sqlite3_finalize(stmt);
+    }
+
+    free(verifier);
+    free(wrapped_dek);
+
+    if (ok) {
+        if (!tx_commit(db, "cpass_rekey", nested_tx)) {
+            tx_rollback(db, "cpass_rekey", nested_tx);
+            ok = false;
+        }
+    } else {
+        tx_rollback(db, "cpass_rekey", nested_tx);
+    }
+    return ok;
+}
+
+static bool encrypt_entry_blobs(const uint8_t key[VAULT_KEY_LEN],
+                              const VaultEntry *entry,
+                              const uint8_t entry_uuid[ENTRY_UUID_LEN],
+                              uint8_t **out_meta_blob,
+                              size_t *out_meta_len,
+                              uint8_t **out_sec_blob,
+                              size_t *out_sec_len) {
+    *out_meta_blob = NULL;
+    *out_meta_len = 0;
+    *out_sec_blob = NULL;
+    *out_sec_len = 0;
+
+    uint8_t *packed_meta = sodium_malloc(META_PACKED_MAX);
+    uint8_t *packed_sec = sodium_malloc(SECRET_PACKED_MAX);
+    if (!packed_meta || !packed_sec) {
+        sodium_free(packed_meta);
+        sodium_free(packed_sec);
+        return false;
+    }
+
+    bool ok = false;
+    size_t meta_pt_len = 0;
+    size_t sec_pt_len = 0;
+    uint8_t meta_aad[AAD_MAX_LEN];
+    uint8_t sec_aad[AAD_MAX_LEN];
+    size_t meta_aad_len = 0;
+    size_t sec_aad_len = 0;
+
+    if (pack_meta(entry, packed_meta, META_PACKED_MAX, &meta_pt_len) &&
+        pack_secret(entry, packed_sec, SECRET_PACKED_MAX, &sec_pt_len) &&
+        build_entry_aad(AAD_DOMAIN_ENTRY_META, entry_uuid, meta_aad, &meta_aad_len) &&
+        build_entry_aad(AAD_DOMAIN_ENTRY_SEC, entry_uuid, sec_aad, &sec_aad_len) &&
+        crypto_encrypt(key,
+                       packed_meta,
+                       meta_pt_len,
+                       meta_aad,
+                       meta_aad_len,
+                       out_meta_blob,
+                       out_meta_len) &&
+        crypto_encrypt(key,
+                       packed_sec,
+                       sec_pt_len,
+                       sec_aad,
+                       sec_aad_len,
+                       out_sec_blob,
+                       out_sec_len) &&
+        *out_meta_len <= (size_t)INT_MAX &&
+        *out_sec_len <= (size_t)INT_MAX) {
+        ok = true;
+    }
+
+    sodium_free(packed_meta);
+    sodium_free(packed_sec);
+    if (!ok) {
+        free(*out_meta_blob);
+        free(*out_sec_blob);
+        *out_meta_blob = NULL;
+        *out_sec_blob = NULL;
+        *out_meta_len = 0;
+        *out_sec_len = 0;
+    }
+    return ok;
+}
+
+static bool decrypt_meta_blob(const uint8_t key[VAULT_KEY_LEN],
+                              int64_t id,
+                              const uint8_t *entry_uuid,
+                              int uuid_len,
+                              const uint8_t *meta_blob,
+                              int meta_len,
+                              VaultSummary *out_summary) {
+    if (!entry_uuid || uuid_len != (int)ENTRY_UUID_LEN || !meta_blob || meta_len <= 0) {
+        return false;
+    }
+
+    uint8_t aad[AAD_MAX_LEN];
+    size_t aad_len = 0;
+    if (!build_entry_aad(AAD_DOMAIN_ENTRY_META, entry_uuid, aad, &aad_len)) {
+        return false;
+    }
+
+    uint8_t *pt = NULL;
+    size_t pt_len = 0;
+    if (!crypto_decrypt(key, meta_blob, (size_t)meta_len, aad, aad_len, &pt, &pt_len)) {
+        return false;
+    }
+
+    bool ok = unpack_meta(pt, pt_len, id, out_summary);
+    sodium_free(pt);
     return ok;
 }
 
 bool db_add_entry(sqlite3 *db,
                   const uint8_t key[VAULT_KEY_LEN],
-                  const VaultEntry *entry) {
+                  const VaultEntry *entry,
+                  int64_t *out_id) {
     if (!db || !key || !entry) {
         return false;
     }
-
-    uint8_t *packed = sodium_malloc(ENTRY_PACKED_MAX);
-    if (!packed) {
-        return false;
-    }
-    size_t packed_len = 0;
-    if (!pack_entry(entry, packed, ENTRY_PACKED_MAX, &packed_len)) {
-        sodium_free(packed);
-        return false;
+    if (out_id) {
+        *out_id = 0;
     }
 
-    bool nested_tx = (sqlite3_get_autocommit(db) == 0);
-    if (!exec_sql(db, nested_tx ? "SAVEPOINT cpass_add_entry;" : "BEGIN IMMEDIATE;")) {
-        sodium_free(packed);
+    uint8_t entry_uuid[ENTRY_UUID_LEN];
+    randombytes_buf(entry_uuid, sizeof(entry_uuid));
+
+    uint8_t *meta_blob = NULL;
+    size_t meta_len = 0;
+    uint8_t *sec_blob = NULL;
+    size_t sec_len = 0;
+    if (!encrypt_entry_blobs(key, entry, entry_uuid, &meta_blob, &meta_len, &sec_blob, &sec_len)) {
         return false;
     }
 
+    const char *sql =
+        "INSERT INTO entries (entry_uuid, meta_blob, secret_blob) VALUES (?, ?, ?);";
+    sqlite3_stmt *stmt = NULL;
     bool ok = false;
-    uint8_t *blob = NULL;
-    size_t blob_len = 0;
-
-    sqlite3_stmt *ins_stmt = NULL;
-    if (sqlite3_prepare_v2(db, "INSERT INTO entries (secret_blob) VALUES (X'');", -1, &ins_stmt, NULL) == SQLITE_OK) {
-        if (sqlite3_step(ins_stmt) == SQLITE_DONE) {
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        if (sqlite3_bind_blob(stmt, 1, entry_uuid, (int)ENTRY_UUID_LEN, SQLITE_STATIC) == SQLITE_OK &&
+            sqlite3_bind_blob(stmt, 2, meta_blob, (int)meta_len, SQLITE_STATIC) == SQLITE_OK &&
+            sqlite3_bind_blob(stmt, 3, sec_blob, (int)sec_len, SQLITE_STATIC) == SQLITE_OK &&
+            sqlite3_step(stmt) == SQLITE_DONE) {
             sqlite3_int64 row_id = sqlite3_last_insert_rowid(db);
-            if (row_id > 0 && row_id <= INT_MAX) {
-                uint8_t aad[AAD_MAX_LEN];
-                size_t aad_len = 0;
-                build_aad(AAD_DOMAIN_ENTRY, (uint64_t)row_id, aad, &aad_len);
-
-                if (crypto_encrypt(key, packed, packed_len, aad, aad_len, &blob, &blob_len) &&
-                    blob_len <= (size_t)INT_MAX) {
-                    sqlite3_stmt *upd_stmt = NULL;
-                    if (sqlite3_prepare_v2(db,
-                                           "UPDATE entries SET secret_blob = ? WHERE id = ?;",
-                                           -1,
-                                           &upd_stmt,
-                                           NULL) == SQLITE_OK) {
-                        if (sqlite3_bind_blob(upd_stmt, 1, blob, (int)blob_len, SQLITE_STATIC) == SQLITE_OK &&
-                            sqlite3_bind_int64(upd_stmt, 2, row_id) == SQLITE_OK &&
-                            sqlite3_step(upd_stmt) == SQLITE_DONE &&
-                            sqlite3_changes(db) == 1) {
-                            ok = true;
-                        }
-                        sqlite3_finalize(upd_stmt);
-                    }
+            if (row_id > 0) {
+                if (out_id) {
+                    *out_id = (int64_t)row_id;
                 }
+                ok = true;
             }
         }
-        sqlite3_finalize(ins_stmt);
+        sqlite3_finalize(stmt);
     }
 
-    sodium_free(packed);
-    free(blob);
-
-    if (ok) {
-        if (!exec_sql(db, nested_tx ? "RELEASE SAVEPOINT cpass_add_entry;" : "COMMIT;")) {
-            exec_sql(db, nested_tx ? "ROLLBACK TO SAVEPOINT cpass_add_entry; RELEASE SAVEPOINT cpass_add_entry;" : "ROLLBACK;");
-            ok = false;
-        }
-    } else {
-        exec_sql(db, nested_tx ? "ROLLBACK TO SAVEPOINT cpass_add_entry; RELEASE SAVEPOINT cpass_add_entry;" : "ROLLBACK;");
-    }
-
+    free(meta_blob);
+    free(sec_blob);
     return ok;
+}
+
+static bool grow_summary_list(VaultSummary **list, size_t *capacity, size_t count) {
+    size_t new_cap = (*capacity == 0) ? 16U : (*capacity * 2U);
+    if (new_cap <= *capacity || new_cap > SIZE_MAX / sizeof(VaultSummary)) {
+        return false;
+    }
+
+    VaultSummary *next = calloc(new_cap, sizeof(VaultSummary));
+    if (!next) {
+        return false;
+    }
+    if (*list && count > 0) {
+        memcpy(next, *list, count * sizeof(VaultSummary));
+        crypto_wipe(*list, count * sizeof(VaultSummary));
+        free(*list);
+    }
+    *list = next;
+    *capacity = new_cap;
+    return true;
 }
 
 bool db_list_entries(sqlite3 *db,
@@ -573,17 +1093,18 @@ bool db_list_entries(sqlite3 *db,
     *out_list = NULL;
     *out_count = 0;
 
-    const char *sql = "SELECT id, secret_blob FROM entries ORDER BY id ASC;";
+    const char *sql = "SELECT id, entry_uuid, meta_blob FROM entries ORDER BY id ASC;";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return false;
     }
 
-    VaultEntry *tmp = sodium_malloc(sizeof(*tmp));
+    VaultSummary *tmp = sodium_malloc(sizeof(*tmp));
     if (!tmp) {
         sqlite3_finalize(stmt);
         return false;
     }
+    memset(tmp, 0, sizeof(*tmp));
 
     bool has_filter = (search_query && search_query[0] != '\0');
     size_t capacity = 0;
@@ -593,30 +1114,24 @@ bool db_list_entries(sqlite3 *db,
     int rc;
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         sqlite3_int64 row_id = sqlite3_column_int64(stmt, 0);
-        const uint8_t *blob = sqlite3_column_blob(stmt, 1);
-        int blob_len = sqlite3_column_bytes(stmt, 1);
+        const uint8_t *entry_uuid = sqlite3_column_blob(stmt, 1);
+        int uuid_len = sqlite3_column_bytes(stmt, 1);
+        const uint8_t *meta_blob = sqlite3_column_blob(stmt, 2);
+        int meta_len = sqlite3_column_bytes(stmt, 2);
 
-        if (row_id <= 0 || row_id > INT_MAX || !blob || blob_len <= 0) {
+        if (row_id <= 0) {
             rc = SQLITE_CORRUPT;
             break;
         }
 
-        uint8_t aad[AAD_MAX_LEN];
-        size_t aad_len = 0;
-        build_aad(AAD_DOMAIN_ENTRY, (uint64_t)row_id, aad, &aad_len);
-
-        uint8_t *pt = NULL;
-        size_t pt_len = 0;
-        if (!crypto_decrypt(key, blob, (size_t)blob_len, aad, aad_len, &pt, &pt_len)) {
+        if (!decrypt_meta_blob(key,
+                               (int64_t)row_id,
+                               entry_uuid,
+                               uuid_len,
+                               meta_blob,
+                               meta_len,
+                               tmp)) {
             rc = SQLITE_AUTH;
-            break;
-        }
-
-        bool unpacked = unpack_entry(pt, pt_len, (int)row_id, tmp);
-        sodium_free(pt);
-
-        if (!unpacked) {
-            rc = SQLITE_CORRUPT;
             break;
         }
 
@@ -626,26 +1141,11 @@ bool db_list_entries(sqlite3 *db,
                      str_contains_ci(tmp->url, search_query);
 
         if (match) {
-            if (count == capacity) {
-                size_t new_cap = (capacity == 0) ? 16U : capacity * 2U;
-                if (new_cap <= capacity || new_cap > SIZE_MAX / sizeof(VaultSummary)) {
-                    rc = SQLITE_NOMEM;
-                    break;
-                }
-                VaultSummary *resized = realloc(list, new_cap * sizeof(VaultSummary));
-                if (!resized) {
-                    rc = SQLITE_NOMEM;
-                    break;
-                }
-                list = resized;
-                capacity = new_cap;
+            if (count == capacity && !grow_summary_list(&list, &capacity, count)) {
+                rc = SQLITE_NOMEM;
+                break;
             }
-
-            VaultSummary *row = &list[count++];
-            row->id = tmp->id;
-            memcpy(row->title, tmp->title, sizeof(row->title));
-            memcpy(row->username, tmp->username, sizeof(row->username));
-            memcpy(row->url, tmp->url, sizeof(row->url));
+            memcpy(&list[count++], tmp, sizeof(VaultSummary));
         }
 
         crypto_wipe(tmp, sizeof(*tmp));
@@ -671,38 +1171,32 @@ bool db_list_entries(sqlite3 *db,
     return true;
 }
 
-bool db_get_entry(sqlite3 *db,
-                  const uint8_t key[VAULT_KEY_LEN],
-                  int id,
-                  VaultEntry *out_entry) {
-    if (!db || !key || !out_entry || id <= 0) {
+bool db_get_entry_summary(sqlite3 *db,
+                          const uint8_t key[VAULT_KEY_LEN],
+                          int64_t id,
+                          VaultSummary *out_summary) {
+    if (!db || !key || !out_summary || id <= 0) {
         return false;
     }
+    memset(out_summary, 0, sizeof(*out_summary));
 
-    const char *sql = "SELECT id, secret_blob FROM entries WHERE id = ?;";
+    const char *sql = "SELECT id, entry_uuid, meta_blob FROM entries WHERE id = ?;";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return false;
     }
 
     bool ok = false;
-    if (sqlite3_bind_int(stmt, 1, id) == SQLITE_OK &&
+    if (sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id) == SQLITE_OK &&
         sqlite3_step(stmt) == SQLITE_ROW) {
         sqlite3_int64 row_id = sqlite3_column_int64(stmt, 0);
-        const uint8_t *blob = sqlite3_column_blob(stmt, 1);
-        int blob_len = sqlite3_column_bytes(stmt, 1);
+        const uint8_t *entry_uuid = sqlite3_column_blob(stmt, 1);
+        int uuid_len = sqlite3_column_bytes(stmt, 1);
+        const uint8_t *meta_blob = sqlite3_column_blob(stmt, 2);
+        int meta_len = sqlite3_column_bytes(stmt, 2);
 
-        if (row_id == (sqlite3_int64)id && row_id > 0 && blob && blob_len > 0) {
-            uint8_t aad[AAD_MAX_LEN];
-            size_t aad_len = 0;
-            build_aad(AAD_DOMAIN_ENTRY, (uint64_t)row_id, aad, &aad_len);
-
-            uint8_t *pt = NULL;
-            size_t pt_len = 0;
-            if (crypto_decrypt(key, blob, (size_t)blob_len, aad, aad_len, &pt, &pt_len)) {
-                ok = unpack_entry(pt, pt_len, id, out_entry);
-                sodium_free(pt);
-            }
+        if (row_id == (sqlite3_int64)id) {
+            ok = decrypt_meta_blob(key, id, entry_uuid, uuid_len, meta_blob, meta_len, out_summary);
         }
     }
 
@@ -710,10 +1204,161 @@ bool db_get_entry(sqlite3 *db,
     return ok;
 }
 
-bool db_delete_entry(sqlite3 *db, int id, bool *out_deleted) {
+bool db_get_entry(sqlite3 *db,
+                  const uint8_t key[VAULT_KEY_LEN],
+                  int64_t id,
+                  VaultEntry *out_entry) {
+    if (!db || !key || !out_entry || id <= 0) {
+        return false;
+    }
+    memset(out_entry, 0, sizeof(*out_entry));
+
+    const char *sql =
+        "SELECT id, entry_uuid, meta_blob, secret_blob FROM entries WHERE id = ?;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+
+    bool ok = false;
+    if (sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW) {
+        sqlite3_int64 row_id = sqlite3_column_int64(stmt, 0);
+        const uint8_t *entry_uuid = sqlite3_column_blob(stmt, 1);
+        int uuid_len = sqlite3_column_bytes(stmt, 1);
+        const uint8_t *meta_blob = sqlite3_column_blob(stmt, 2);
+        int meta_len = sqlite3_column_bytes(stmt, 2);
+        const uint8_t *sec_blob = sqlite3_column_blob(stmt, 3);
+        int sec_len = sqlite3_column_bytes(stmt, 3);
+
+        if (row_id == (sqlite3_int64)id && sec_blob != NULL && sec_len > 0) {
+            VaultSummary *summary = sodium_malloc(sizeof(*summary));
+            if (summary) {
+                if (decrypt_meta_blob(key, id, entry_uuid, uuid_len, meta_blob, meta_len, summary)) {
+                    uint8_t sec_aad[AAD_MAX_LEN];
+                    size_t sec_aad_len = 0;
+                    if (build_entry_aad(AAD_DOMAIN_ENTRY_SEC, entry_uuid, sec_aad, &sec_aad_len)) {
+                        uint8_t *sec_pt = NULL;
+                        size_t sec_pt_len = 0;
+                        if (crypto_decrypt(key,
+                                           sec_blob,
+                                           (size_t)sec_len,
+                                           sec_aad,
+                                           sec_aad_len,
+                                           &sec_pt,
+                                           &sec_pt_len)) {
+                            if (unpack_secret(sec_pt,
+                                              sec_pt_len,
+                                              out_entry->password,
+                                              sizeof(out_entry->password),
+                                              out_entry->notes,
+                                              sizeof(out_entry->notes))) {
+                                out_entry->id = summary->id;
+                                memcpy(out_entry->title, summary->title, sizeof(out_entry->title));
+                                memcpy(out_entry->username, summary->username, sizeof(out_entry->username));
+                                memcpy(out_entry->url, summary->url, sizeof(out_entry->url));
+                                ok = true;
+                            }
+                            sodium_free(sec_pt);
+                        }
+                    }
+                }
+                sodium_free(summary);
+            }
+        }
+    }
+
+    sqlite3_finalize(stmt);
+    if (!ok) {
+        crypto_wipe(out_entry, sizeof(*out_entry));
+    }
+    return ok;
+}
+
+bool db_update_entry(sqlite3 *db,
+                     const uint8_t key[VAULT_KEY_LEN],
+                     const VaultEntry *entry,
+                     bool *out_updated) {
+    if (!db || !key || !entry || !out_updated || entry->id <= 0) {
+        return false;
+    }
+    *out_updated = false;
+
+    bool nested_tx = false;
+    if (!tx_begin_immediate(db, "cpass_upd_entry", &nested_tx)) {
+        return false;
+    }
+
+    uint8_t entry_uuid[ENTRY_UUID_LEN];
+    bool found = false;
+    bool ok = false;
+
+    sqlite3_stmt *sel_stmt = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT entry_uuid FROM entries WHERE id = ?;", -1, &sel_stmt, NULL) ==
+        SQLITE_OK) {
+        if (sqlite3_bind_int64(sel_stmt, 1, (sqlite3_int64)entry->id) == SQLITE_OK) {
+            int rc = sqlite3_step(sel_stmt);
+            if (rc == SQLITE_ROW) {
+                const uint8_t *uuid_blob = sqlite3_column_blob(sel_stmt, 0);
+                int uuid_len = sqlite3_column_bytes(sel_stmt, 0);
+                if (uuid_blob && uuid_len == (int)ENTRY_UUID_LEN) {
+                    memcpy(entry_uuid, uuid_blob, ENTRY_UUID_LEN);
+                    found = true;
+                }
+            } else if (rc == SQLITE_DONE) {
+                ok = true; /* Entry does not exist; *out_updated stays false */
+            }
+        }
+        sqlite3_finalize(sel_stmt);
+    }
+
+    if (found) {
+        uint8_t *meta_blob = NULL;
+        size_t meta_len = 0;
+        uint8_t *sec_blob = NULL;
+        size_t sec_len = 0;
+
+        if (encrypt_entry_blobs(key, entry, entry_uuid, &meta_blob, &meta_len, &sec_blob, &sec_len)) {
+            sqlite3_stmt *upd_stmt = NULL;
+            if (sqlite3_prepare_v2(
+                    db,
+                    "UPDATE entries SET meta_blob = ?, secret_blob = ? WHERE id = ?;",
+                    -1,
+                    &upd_stmt,
+                    NULL) == SQLITE_OK) {
+                if (sqlite3_bind_blob(upd_stmt, 1, meta_blob, (int)meta_len, SQLITE_STATIC) == SQLITE_OK &&
+                    sqlite3_bind_blob(upd_stmt, 2, sec_blob, (int)sec_len, SQLITE_STATIC) == SQLITE_OK &&
+                    sqlite3_bind_int64(upd_stmt, 3, (sqlite3_int64)entry->id) == SQLITE_OK &&
+                    sqlite3_step(upd_stmt) == SQLITE_DONE &&
+                    sqlite3_changes(db) == 1) {
+                    *out_updated = true;
+                    ok = true;
+                }
+                sqlite3_finalize(upd_stmt);
+            }
+            free(meta_blob);
+            free(sec_blob);
+        }
+    }
+
+    if (ok) {
+        if (!tx_commit(db, "cpass_upd_entry", nested_tx)) {
+            tx_rollback(db, "cpass_upd_entry", nested_tx);
+            *out_updated = false;
+            ok = false;
+        }
+    } else {
+        tx_rollback(db, "cpass_upd_entry", nested_tx);
+    }
+
+    return ok;
+}
+
+bool db_delete_entry(sqlite3 *db, int64_t id, bool *out_deleted) {
     if (!db || !out_deleted || id <= 0) {
         return false;
     }
+    *out_deleted = false;
 
     const char *sql = "DELETE FROM entries WHERE id = ?;";
     sqlite3_stmt *stmt = NULL;
@@ -721,7 +1366,7 @@ bool db_delete_entry(sqlite3 *db, int id, bool *out_deleted) {
         return false;
     }
 
-    bool ok = (sqlite3_bind_int(stmt, 1, id) == SQLITE_OK &&
+    bool ok = (sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id) == SQLITE_OK &&
                sqlite3_step(stmt) == SQLITE_DONE);
     if (ok) {
         *out_deleted = (sqlite3_changes(db) > 0);

@@ -12,6 +12,34 @@ void crypto_random_salt(uint8_t salt[VAULT_SALT_LEN]) {
     }
 }
 
+_Static_assert(VAULT_KDF_OPSLIMIT_MIN >= crypto_pwhash_OPSLIMIT_MIN,
+               "KDF opslimit floor below libsodium minimum");
+_Static_assert(VAULT_KDF_OPSLIMIT_MAX <= crypto_pwhash_OPSLIMIT_MAX,
+               "KDF opslimit ceiling above libsodium maximum");
+_Static_assert(VAULT_KDF_MEMLIMIT_MIN >= crypto_pwhash_MEMLIMIT_MIN,
+               "KDF memlimit floor below libsodium minimum");
+_Static_assert(VAULT_KDF_MEMLIMIT_MAX <= crypto_pwhash_MEMLIMIT_MAX,
+               "KDF memlimit ceiling above libsodium maximum");
+_Static_assert((uint64_t)VAULT_KDF_OPSLIMIT >= VAULT_KDF_OPSLIMIT_MIN &&
+               (uint64_t)VAULT_KDF_OPSLIMIT <= VAULT_KDF_OPSLIMIT_MAX,
+               "Default KDF opslimit out of bounds");
+_Static_assert((size_t)VAULT_KDF_MEMLIMIT >= VAULT_KDF_MEMLIMIT_MIN &&
+               (size_t)VAULT_KDF_MEMLIMIT <= VAULT_KDF_MEMLIMIT_MAX,
+               "Default KDF memlimit out of bounds");
+
+bool crypto_kdf_params_valid(int alg, uint64_t opslimit, size_t memlimit) {
+    if (alg != crypto_pwhash_ALG_ARGON2ID13) {
+        return false;
+    }
+    if (opslimit < VAULT_KDF_OPSLIMIT_MIN || opslimit > VAULT_KDF_OPSLIMIT_MAX) {
+        return false;
+    }
+    if (memlimit < VAULT_KDF_MEMLIMIT_MIN || memlimit > VAULT_KDF_MEMLIMIT_MAX) {
+        return false;
+    }
+    return true;
+}
+
 bool crypto_derive_key(const char *password,
                        const uint8_t salt[VAULT_SALT_LEN],
                        uint64_t opslimit,
@@ -21,13 +49,7 @@ bool crypto_derive_key(const char *password,
     if (!password || !salt || !out_key) {
         return false;
     }
-    if (alg != crypto_pwhash_ALG_ARGON2ID13) {
-        return false;
-    }
-    if (opslimit < crypto_pwhash_OPSLIMIT_MIN || opslimit > crypto_pwhash_OPSLIMIT_MAX) {
-        return false;
-    }
-    if (memlimit < crypto_pwhash_MEMLIMIT_MIN || memlimit > crypto_pwhash_MEMLIMIT_MAX) {
+    if (!crypto_kdf_params_valid(alg, opslimit, memlimit)) {
         return false;
     }
 
@@ -78,13 +100,17 @@ bool crypto_encrypt(const uint8_t key[VAULT_KEY_LEN],
 
     randombytes_buf(buf, VAULT_NONCE_LEN);
 
+    static const uint8_t empty_dummy = 0;
+    const uint8_t *pt_ptr = (pt_len > 0) ? plaintext : &empty_dummy;
+    const uint8_t *aad_ptr = (aad_len > 0) ? aad : &empty_dummy;
+
     unsigned long long clen = 0;
     if (crypto_aead_xchacha20poly1305_ietf_encrypt(
             buf + VAULT_NONCE_LEN,
             &clen,
-            plaintext,
+            pt_ptr,
             (unsigned long long)pt_len,
-            aad,
+            aad_ptr,
             (unsigned long long)aad_len,
             NULL,
             buf,
@@ -123,6 +149,9 @@ bool crypto_decrypt(const uint8_t key[VAULT_KEY_LEN],
         return false;
     }
 
+    static const uint8_t empty_dummy = 0;
+    const uint8_t *aad_ptr = (aad_len > 0) ? aad : &empty_dummy;
+
     unsigned long long dec_len = 0;
     if (crypto_aead_xchacha20poly1305_ietf_decrypt(
             pt,
@@ -130,7 +159,7 @@ bool crypto_decrypt(const uint8_t key[VAULT_KEY_LEN],
             NULL,
             blob + VAULT_NONCE_LEN,
             (unsigned long long)ct_len,
-            aad,
+            aad_ptr,
             (unsigned long long)aad_len,
             blob,
             key) != 0 ||

@@ -11,12 +11,17 @@
 #define VAULT_NONCE_LEN crypto_aead_xchacha20poly1305_ietf_NPUBBYTES
 #define VAULT_MAC_LEN   crypto_aead_xchacha20poly1305_ietf_ABYTES
 
-#define VAULT_KDF_ALG      crypto_pwhash_ALG_ARGON2ID13
-#define VAULT_KDF_OPSLIMIT crypto_pwhash_OPSLIMIT_MODERATE
-#define VAULT_KDF_MEMLIMIT crypto_pwhash_MEMLIMIT_MODERATE
+#define VAULT_KDF_ALG          crypto_pwhash_ALG_ARGON2ID13
+#define VAULT_KDF_OPSLIMIT     crypto_pwhash_OPSLIMIT_MODERATE
+#define VAULT_KDF_MEMLIMIT     crypto_pwhash_MEMLIMIT_MODERATE
+#define VAULT_KDF_OPSLIMIT_MIN ((uint64_t)crypto_pwhash_OPSLIMIT_INTERACTIVE)
+#define VAULT_KDF_OPSLIMIT_MAX UINT64_C(20)
+#define VAULT_KDF_MEMLIMIT_MIN ((size_t)crypto_pwhash_MEMLIMIT_INTERACTIVE)
+#define VAULT_KDF_MEMLIMIT_MAX ((size_t)1024U * 1024U * 1024U)
 
 bool crypto_init(void);
 void crypto_random_salt(uint8_t salt[VAULT_SALT_LEN]);
+bool crypto_kdf_params_valid(int alg, uint64_t opslimit, size_t memlimit);
 bool crypto_derive_key(const char *password,
                        const uint8_t salt[VAULT_SALT_LEN],
                        uint64_t opslimit,

@@ -13,16 +13,21 @@ void db_close(sqlite3 *db);
 bool db_is_initialized(sqlite3 *db, bool *out_initialized);
 bool db_init_vault(sqlite3 *db,
                    const char *master_password,
-                   uint8_t out_key[VAULT_KEY_LEN]);
+                   uint8_t out_dek[VAULT_KEY_LEN]);
 bool db_unlock_vault(sqlite3 *db,
                      const char *master_password,
-                     uint8_t out_key[VAULT_KEY_LEN]);
+                     uint8_t out_dek[VAULT_KEY_LEN]);
+bool db_change_master_password(sqlite3 *db,
+                               const char *old_password,
+                               const char *new_password,
+                               const uint8_t current_dek[VAULT_KEY_LEN]);
 
 bool db_add_entry(sqlite3 *db,
                   const uint8_t key[VAULT_KEY_LEN],
-                  const VaultEntry *entry);
+                  const VaultEntry *entry,
+                  int64_t *out_id);
 
-/* Allocates *out_list on the heap when *out_count > 0 (NULL otherwise); caller must free(*out_list) */
+/* Allocates *out_list on the heap when *out_count > 0 (NULL otherwise); caller must wipe and free(*out_list) */
 bool db_list_entries(sqlite3 *db,
                      const uint8_t key[VAULT_KEY_LEN],
                      const char *search_query,
@@ -31,9 +36,19 @@ bool db_list_entries(sqlite3 *db,
 
 bool db_get_entry(sqlite3 *db,
                   const uint8_t key[VAULT_KEY_LEN],
-                  int id,
+                  int64_t id,
                   VaultEntry *out_entry);
 
-bool db_delete_entry(sqlite3 *db, int id, bool *out_deleted);
+bool db_get_entry_summary(sqlite3 *db,
+                          const uint8_t key[VAULT_KEY_LEN],
+                          int64_t id,
+                          VaultSummary *out_summary);
+
+bool db_update_entry(sqlite3 *db,
+                     const uint8_t key[VAULT_KEY_LEN],
+                     const VaultEntry *entry,
+                     bool *out_updated);
+
+bool db_delete_entry(sqlite3 *db, int64_t id, bool *out_deleted);
 
 #endif /* DB_H */
