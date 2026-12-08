@@ -12,6 +12,7 @@ bool db_open(const char *path, sqlite3 **out_db);
 void db_close(sqlite3 *db);
 
 bool db_is_initialized(sqlite3 *db, bool *out_initialized);
+bool db_get_vault_salt(sqlite3 *db, uint8_t out_salt[VAULT_SALT_LEN]);
 bool db_init_vault(sqlite3 *db,
                    const char *master_password,
                    uint8_t out_dek[VAULT_KEY_LEN]);

@@ -1,6 +1,7 @@
 #define _XOPEN_SOURCE 700
 
 #include "session.h"
+#include "agent.h"
 #include "runtime.h"
 #include <limits.h>
 #include <sodium.h>
@@ -117,6 +118,116 @@ bool session_unlock(CpassSession *s, const char *master_password) {
     s->unlocked = true;
     session_touch(s);
     return true;
+}
+
+bool session_get_vault_salt(const CpassSession *s, uint8_t out_salt[VAULT_SALT_LEN]) {
+    if (!s || !s->db || !out_salt) {
+        return false;
+    }
+    return db_get_vault_salt(s->db, out_salt);
+}
+
+bool session_unlock_with_dek(CpassSession *s, const uint8_t dek[VAULT_KEY_LEN]) {
+    if (!s || !s->db || s->unlocked || !dek) {
+        return false;
+    }
+
+    uint8_t *copy = sodium_malloc(VAULT_KEY_LEN);
+    if (!copy) {
+        return false;
+    }
+    memcpy(copy, dek, VAULT_KEY_LEN);
+
+    if (sodium_mprotect_readonly(copy) != 0) {
+        cpass_secret_free(copy);
+        return false;
+    }
+
+    s->dek = copy;
+    s->unlocked = true;
+    session_touch(s);
+    return true;
+}
+
+bool session_unlock_via_agent(CpassSession *s, const char *vault_path, const char *sock_path) {
+    if (!s || !s->db || s->unlocked || !vault_path) {
+        return false;
+    }
+
+    uint8_t salt[VAULT_SALT_LEN];
+    if (!db_get_vault_salt(s->db, salt)) {
+        return false;
+    }
+
+    uint8_t vault_id[AGENT_VAULT_ID_LEN];
+    bool vid_ok = agent_compute_vault_id(vault_path, salt, vault_id);
+    crypto_wipe(salt, sizeof(salt));
+    if (!vid_ok) {
+        return false;
+    }
+
+    uint8_t *tmp_dek = sodium_malloc(VAULT_KEY_LEN);
+    if (!tmp_dek) {
+        crypto_wipe(vault_id, sizeof(vault_id));
+        return false;
+    }
+    memset(tmp_dek, 0, VAULT_KEY_LEN);
+
+    bool hit = agent_get_dek(sock_path, vault_id, tmp_dek, NULL);
+    crypto_wipe(vault_id, sizeof(vault_id));
+
+    bool ok = false;
+    if (hit) {
+        ok = session_unlock_with_dek(s, tmp_dek);
+    }
+
+    crypto_wipe(tmp_dek, VAULT_KEY_LEN);
+    cpass_secret_free(tmp_dek);
+    return ok;
+}
+
+bool session_cache_in_agent(const CpassSession *s, const char *vault_path, const char *sock_path) {
+    if (!session_is_unlocked(s) || !vault_path) {
+        return false;
+    }
+
+    uint8_t salt[VAULT_SALT_LEN];
+    if (!db_get_vault_salt(s->db, salt)) {
+        return false;
+    }
+
+    uint8_t vault_id[AGENT_VAULT_ID_LEN];
+    bool vid_ok = agent_compute_vault_id(vault_path, salt, vault_id);
+    crypto_wipe(salt, sizeof(salt));
+    if (!vid_ok) {
+        return false;
+    }
+
+    bool ok = agent_put_dek(sock_path, vault_id, s->dek);
+    crypto_wipe(vault_id, sizeof(vault_id));
+    return ok;
+}
+
+bool session_lock_in_agent(const CpassSession *s, const char *vault_path, const char *sock_path) {
+    if (!s || !s->db || !vault_path) {
+        return false;
+    }
+
+    uint8_t salt[VAULT_SALT_LEN];
+    if (!db_get_vault_salt(s->db, salt)) {
+        return false;
+    }
+
+    uint8_t vault_id[AGENT_VAULT_ID_LEN];
+    bool vid_ok = agent_compute_vault_id(vault_path, salt, vault_id);
+    crypto_wipe(salt, sizeof(salt));
+    if (!vid_ok) {
+        return false;
+    }
+
+    bool ok = agent_lock_vault(sock_path, vault_id);
+    crypto_wipe(vault_id, sizeof(vault_id));
+    return ok;
 }
 
 void session_lock(CpassSession *s) {

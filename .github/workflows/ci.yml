@@ -27,11 +27,17 @@ jobs:
       - name: Build TUI release binary
         run: make tui
 
+      - name: Build agent release binary
+        run: make agent
+
       - name: Build debug binary
         run: make debug
 
       - name: Build TUI debug binary
         run: make tui-debug
+
+      - name: Build agent debug binary
+        run: make agent-debug
 
       - name: Run test suite
         run: make test

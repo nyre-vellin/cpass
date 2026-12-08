@@ -1,6 +1,7 @@
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE
 
+#include "agent.h"
 #include "clipboard.h"
 #include "crypto.h"
 #include "db.h"
@@ -35,6 +36,7 @@
 typedef struct {
     const char *vault_override;
     int         timeout_sec;
+    bool        no_agent;
     bool        show_help;
 } TuiOptions;
 
@@ -105,6 +107,8 @@ typedef struct {
     const char   *vault_path;
     int           timeout_sec;
     bool          use_utf8;
+    bool          use_agent;
+    char          agent_sock[128];
 
     VaultSummary *all_entries;
     size_t        all_count;
@@ -144,6 +148,7 @@ static void print_usage(const char *prog) {
     printf("  --vault <path>       Path to vault database (default: $XDG_DATA_HOME/cpass/vault.db)\n");
     printf("  --timeout <seconds>  Idle auto-lock timeout in seconds (0 disables, default: %d)\n",
            DEFAULT_IDLE_TIMEOUT_SEC);
+    printf("  --no-agent           Disable cpass-agent key caching (or set CPASS_NO_AGENT=1)\n");
     printf("  -h, --help           Show this help message and exit\n");
 }
 
@@ -157,6 +162,10 @@ static bool parse_tui_args(int argc, char **argv, TuiOptions *out_opts) {
         if (vault_parse_nonneg_int(env_timeout, MAX_IDLE_TIMEOUT_SEC, &val)) {
             out_opts->timeout_sec = val;
         }
+    }
+    const char *env_no_agent = getenv("CPASS_NO_AGENT");
+    if (env_no_agent && strcmp(env_no_agent, "1") == 0) {
+        out_opts->no_agent = true;
     }
 
     for (int i = 1; i < argc; i++) {
@@ -194,6 +203,8 @@ static bool parse_tui_args(int argc, char **argv, TuiOptions *out_opts) {
                 return false;
             }
             out_opts->timeout_sec = val;
+        } else if (strcmp(arg, "--no-agent") == 0) {
+            out_opts->no_agent = true;
         } else if (arg[0] == '-') {
             fprintf(stderr, "Unknown option: %s\n", arg);
             return false;
@@ -1811,6 +1822,9 @@ static void action_manual_lock(TuiApp *app) {
     app->selected = 0U;
     app->scroll_top = 0U;
     app_clear_toast(app);
+    if (app->use_agent) {
+        (void)session_lock_in_agent(&app->session, app->vault_path, app->agent_sock);
+    }
     session_lock(&app->session);
     app->relock_requested = true;
     app->force_clear = true;
@@ -2332,6 +2346,13 @@ int main(int argc, char **argv) {
     const char *codeset = nl_langinfo(CODESET);
     app.use_utf8 = (codeset != NULL && strcmp(codeset, "UTF-8") == 0);
     app.timeout_sec = opts.timeout_sec;
+    if (!opts.no_agent &&
+        agent_default_socket_path(app.agent_sock, sizeof(app.agent_sock))) {
+        app.use_agent = true;
+    } else {
+        app.use_agent = false;
+        app.agent_sock[0] = '\0';
+    }
     session_init(&app.session, opts.timeout_sec);
 
     char default_vault_path[4096];
@@ -2374,16 +2395,31 @@ int main(int argc, char **argv) {
     app.force_clear = true;
 
     bool cur_initialized = initialized;
+    bool allow_agent_unlock = app.use_agent;
     while (app.exit_reason == EXIT_NONE) {
-        if (!run_auth_loop(&app, cur_initialized)) {
-            break;
+        bool unlocked_via_agent = false;
+        if (cur_initialized && allow_agent_unlock &&
+            session_unlock_via_agent(&app.session, app.vault_path, app.agent_sock)) {
+            unlocked_via_agent = true;
+        } else {
+            if (!run_auth_loop(&app, cur_initialized)) {
+                break;
+            }
+            if (app.use_agent) {
+                (void)session_cache_in_agent(&app.session, app.vault_path, app.agent_sock);
+            }
         }
+        allow_agent_unlock = app.use_agent;
+
         if (!app_refresh_entries(&app, 0)) {
             if (app.exit_reason == EXIT_NONE) {
                 app.exit_reason = EXIT_ERROR;
                 app.fatal_msg = "Fatal: failed to load vault entries.";
             }
             break;
+        }
+        if (unlocked_via_agent) {
+            app_set_toast(&app, false, "Unlocked via cpass-agent");
         }
 
         app.relock_requested = false;
@@ -2392,6 +2428,7 @@ int main(int argc, char **argv) {
             break;
         }
 
+        allow_agent_unlock = false;
         app.relock_requested = false;
         session_init(&app.session, app.timeout_sec);
         if (!session_open(&app.session, app.vault_path, &cur_initialized)) {

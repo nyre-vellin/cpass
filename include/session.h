@@ -22,6 +22,11 @@ void session_init(CpassSession *s, int timeout_sec);
 bool session_open(CpassSession *s, const char *vault_path, bool *out_initialized);
 bool session_create(CpassSession *s, const char *master_password);
 bool session_unlock(CpassSession *s, const char *master_password);
+bool session_get_vault_salt(const CpassSession *s, uint8_t out_salt[VAULT_SALT_LEN]);
+bool session_unlock_with_dek(CpassSession *s, const uint8_t dek[VAULT_KEY_LEN]);
+bool session_unlock_via_agent(CpassSession *s, const char *vault_path, const char *sock_path);
+bool session_cache_in_agent(const CpassSession *s, const char *vault_path, const char *sock_path);
+bool session_lock_in_agent(const CpassSession *s, const char *vault_path, const char *sock_path);
 
 /* Idempotent: wipes/frees DEK and closes DB (truncating WAL) */
 void session_lock(CpassSession *s);

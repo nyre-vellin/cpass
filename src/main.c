@@ -1,8 +1,11 @@
 #define _XOPEN_SOURCE 700
 
+#include "agent.h"
 #include "clipboard.h"
 #include "crypto.h"
 #include "db.h"
+#include "runtime.h"
+#include "session.h"
 #include "totp.h"
 #include "transfer.h"
 #include "vault.h"
@@ -52,6 +55,7 @@ typedef enum {
 static volatile sig_atomic_t g_term_signal = 0;
 static bool g_timed_out = false;
 static int g_idle_timeout_sec = DEFAULT_IDLE_TIMEOUT_SEC;
+static CpassSession *g_active_session = NULL;
 
 #ifndef _WIN32
 static int g_sig_pipe[2] = {-1, -1};
@@ -400,6 +404,10 @@ static InputStatus read_line(char *buf, size_t size) {
             break;
         }
 
+        if (g_active_session) {
+            session_touch(g_active_session);
+        }
+
         if (ch == '\n') {
             break;
         }
@@ -659,7 +667,7 @@ static bool prompt_totp_spec(char *out_totp, size_t out_cap, bool *out_keep_runn
     }
 }
 
-static bool handle_add(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
+static bool handle_add(CpassSession *session) {
     VaultEntry *entry = sodium_malloc(sizeof(*entry));
     if (!entry) {
         fprintf(stderr, "Error: out of locked memory.\n");
@@ -732,7 +740,7 @@ static bool handle_add(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
     }
 
     int64_t new_id = 0;
-    bool saved = db_add_entry(db, dek, entry, &new_id);
+    bool saved = session_add_entry(session, entry, &new_id);
     if (saved) {
         printf("Saved '");
         print_sanitized(entry->title);
@@ -768,11 +776,11 @@ static void print_summary_table(const VaultSummary *list, size_t count) {
     printf("\n");
 }
 
-static bool handle_list(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN], const char *filter) {
+static bool handle_list(CpassSession *session, const char *filter) {
     VaultSummary *list = NULL;
     size_t count = 0;
 
-    bool ok = db_list_entries(db, dek, filter, &list, &count);
+    bool ok = session_list_entries(session, filter, &list, &count);
     if (!ok) {
         printf("Error reading vault entries.\n");
         return g_term_signal == 0;
@@ -791,7 +799,7 @@ static bool handle_list(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN], const cha
     return g_term_signal == 0;
 }
 
-static bool handle_view(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
+static bool handle_view(CpassSession *session) {
     char id_buf[32];
     printf("Enter entry ID to decrypt: ");
     fflush(stdout);
@@ -814,7 +822,7 @@ static bool handle_view(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
     memset(entry, 0, sizeof(*entry));
 
     bool keep_running = true;
-    bool ok = db_get_entry(db, dek, id, entry);
+    bool ok = session_get_entry(session, id, entry);
 
     if (g_term_signal != 0) {
         keep_running = false;
@@ -896,7 +904,7 @@ static bool prompt_edit_field(const char *label,
     return true;
 }
 
-static bool handle_edit(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
+static bool handle_edit(CpassSession *session) {
     char id_buf[32];
     printf("Enter entry ID to edit: ");
     fflush(stdout);
@@ -923,7 +931,7 @@ static bool handle_edit(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
     memset(upd, 0, sizeof(*upd));
 
     bool keep_running = true;
-    if (!db_get_entry(db, dek, id, cur)) {
+    if (!session_get_entry(session, id, cur)) {
         printf("Entry #%" PRId64 " not found or decryption failed.\n", id);
         goto cleanup;
     }
@@ -996,7 +1004,7 @@ static bool handle_edit(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
     }
 
     bool updated = false;
-    if (db_update_entry(db, dek, upd, &updated) && updated) {
+    if (session_update_entry(session, upd, &updated) && updated) {
         printf("Updated entry #%" PRId64 " ('", upd->id);
         print_sanitized(upd->title);
         printf("').\n");
@@ -1013,7 +1021,7 @@ cleanup:
     return keep_running && g_term_signal == 0 && !g_timed_out;
 }
 
-static bool handle_delete(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
+static bool handle_delete(CpassSession *session) {
     char id_buf[32];
     printf("Enter entry ID to delete: ");
     fflush(stdout);
@@ -1036,7 +1044,7 @@ static bool handle_delete(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
     memset(summary, 0, sizeof(*summary));
 
     bool keep_running = true;
-    if (!db_get_entry_summary(db, dek, id, summary)) {
+    if (!session_get_entry_summary(session, id, summary)) {
         printf("Entry #%" PRId64 " not found.\n", id);
         goto cleanup;
     }
@@ -1062,7 +1070,7 @@ static bool handle_delete(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
     }
 
     bool deleted = false;
-    bool ok = db_delete_entry(db, id, &deleted);
+    bool ok = session_delete_entry(session, id, &deleted);
     if (ok && deleted) {
         printf("Deleted entry #%" PRId64 ".\n", id);
     } else {
@@ -1137,7 +1145,10 @@ static bool prompt_new_master_password(char *pass1,
                                      out_stream_abort);
 }
 
-static bool handle_change_master_password(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
+static bool handle_change_master_password(CpassSession *session,
+                                         const char *vault_path,
+                                         bool use_agent,
+                                         const char *sock_path) {
     char *old_pass = sodium_malloc(MAX_PASS_LEN);
     char *new_pass1 = sodium_malloc(MAX_PASS_LEN);
     char *new_pass2 = sodium_malloc(MAX_PASS_LEN);
@@ -1165,12 +1176,26 @@ static bool handle_change_master_password(sqlite3 *db, const uint8_t dek[VAULT_K
         goto cleanup;
     }
 
+    uint8_t old_salt[VAULT_SALT_LEN];
+    uint8_t old_vid[AGENT_VAULT_ID_LEN];
+    bool have_old_vid = (use_agent &&
+                         session_get_vault_salt(session, old_salt) &&
+                         agent_compute_vault_id(vault_path, old_salt, old_vid));
+    crypto_wipe(old_salt, sizeof(old_salt));
+
     printf("Re-wrapping DEK with new master password...\n");
-    if (db_change_master_password(db, old_pass, new_pass1, dek)) {
+    if (session_change_master_password(session, old_pass, new_pass1)) {
         printf("Master password updated.\n");
+        if (use_agent) {
+            if (have_old_vid) {
+                (void)agent_lock_vault(sock_path, old_vid);
+            }
+            (void)session_cache_in_agent(session, vault_path, sock_path);
+        }
     } else {
         printf("Failed to update master password (incorrect current password).\n");
     }
+    crypto_wipe(old_vid, sizeof(old_vid));
 
 cleanup:
     free_secret(new_pass2);
@@ -1179,8 +1204,7 @@ cleanup:
     return keep_running && g_term_signal == 0 && !g_timed_out;
 }
 
-static bool exec_export_backup(sqlite3 *db,
-                               const uint8_t dek[VAULT_KEY_LEN],
+static bool exec_export_backup(CpassSession *session,
                                const char *path,
                                bool *out_stream_abort,
                                bool *out_success) {
@@ -1214,7 +1238,7 @@ static bool exec_export_backup(sqlite3 *db,
     size_t exported = 0;
     char err[256];
     err[0] = '\0';
-    if (transfer_export_cpass(db, dek, path, pass1, &exported, err, sizeof(err))) {
+    if (session_export_cpass(session, path, pass1, &exported, err, sizeof(err))) {
         printf("Exported %zu entr%s to '", exported, exported == 1U ? "y" : "ies");
         print_sanitized(path);
         printf("'.\n");
@@ -1231,7 +1255,7 @@ cleanup:
     return keep_running && g_term_signal == 0 && !g_timed_out;
 }
 
-static bool handle_export(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
+static bool handle_export(CpassSession *session) {
     char path[4096];
     printf("Backup output path (.cpass): ");
     fflush(stdout);
@@ -1247,11 +1271,10 @@ static bool handle_export(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
     bool stream_abort = false;
     bool success = false;
     (void)success;
-    return exec_export_backup(db, dek, path, &stream_abort, &success);
+    return exec_export_backup(session, path, &stream_abort, &success);
 }
 
-static bool exec_import_file(sqlite3 *db,
-                             const uint8_t dek[VAULT_KEY_LEN],
+static bool exec_import_file(CpassSession *session,
                              bool is_csv,
                              const char *path,
                              bool *out_stream_abort,
@@ -1280,7 +1303,7 @@ static bool exec_import_file(sqlite3 *db,
         }
 
         printf("Decrypting and importing backup...\n");
-        bool ok = transfer_import_cpass(db, dek, path, pass, &stats, err, sizeof(err));
+        bool ok = session_import_cpass(session, path, pass, &stats, err, sizeof(err));
         free_secret(pass);
 
         if (ok) {
@@ -1295,7 +1318,7 @@ static bool exec_import_file(sqlite3 *db,
             fprintf(stderr, "\n");
         }
     } else {
-        if (transfer_import_csv(db, dek, path, &stats, err, sizeof(err))) {
+        if (session_import_csv(session, path, &stats, err, sizeof(err))) {
             printf("Imported %zu entr%s (%zu skipped).\n",
                    stats.imported,
                    stats.imported == 1U ? "y" : "ies",
@@ -1314,7 +1337,7 @@ static bool exec_import_file(sqlite3 *db,
     return g_term_signal == 0 && !g_timed_out;
 }
 
-static bool handle_import(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
+static bool handle_import(CpassSession *session) {
     char fmt[16];
     printf("Import format ([1] Encrypted .cpass  [2] Plaintext CSV): ");
     fflush(stdout);
@@ -1345,7 +1368,7 @@ static bool handle_import(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
     bool stream_abort = false;
     bool success = false;
     (void)success;
-    return exec_import_file(db, dek, is_csv, path, &stream_abort, &success);
+    return exec_import_file(session, is_csv, path, &stream_abort, &success);
 }
 
 typedef enum {
@@ -1354,8 +1377,15 @@ typedef enum {
     CMD_GET,
     CMD_TOTP,
     CMD_EXPORT,
-    CMD_IMPORT
+    CMD_IMPORT,
+    CMD_AGENT
 } CliCommand;
+
+typedef enum {
+    AGENT_SUB_STATUS = 0,
+    AGENT_SUB_LOCK,
+    AGENT_SUB_STOP
+} AgentSubCmd;
 
 typedef enum {
     IMPORT_FMT_AUTO = 0,
@@ -1368,9 +1398,11 @@ typedef struct {
     const char  *vault_override;
     bool         show_help;
     bool         reveal;
+    bool         no_agent;
     int          gen_len;
     const char  *target;
     CliImportFmt import_fmt;
+    AgentSubCmd  agent_sub;
 } CliOptions;
 
 static bool ascii_streq_ci(const char *a, const char *b) {
@@ -1410,13 +1442,15 @@ static void print_usage(const char *prog) {
     printf("  %s totp <query> [--reveal]         Copy (or reveal) TOTP code for single match\n", prog);
     printf("  %s export <file>                   Export encrypted .cpass backup\n", prog);
     printf("  %s import <file> [--format cpass|csv]\n", prog);
-    printf("                                     Import encrypted .cpass backup or plaintext CSV\n\n");
+    printf("                                     Import encrypted .cpass backup or plaintext CSV\n");
+    printf("  %s agent [status|lock|stop]        Query, lock, or stop cpass-agent\n\n", prog);
     printf("Options:\n");
     printf("  --vault <path>       Path to vault database (default: $XDG_DATA_HOME/cpass/vault.db)\n");
     printf("  --timeout <seconds>  Idle auto-lock timeout in seconds (0 disables, default: %d)\n",
            DEFAULT_IDLE_TIMEOUT_SEC);
     printf("  --reveal             Print generated/fetched secret to stdout instead of clipboard\n");
     printf("  --format <type>      Import format: cpass or csv (auto-detected from .csv extension)\n");
+    printf("  --no-agent           Disable cpass-agent key caching (or set CPASS_NO_AGENT=1)\n");
     printf("  -h, --help           Show this help message and exit\n");
 }
 
@@ -1432,6 +1466,11 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
         if (vault_parse_nonneg_int(env_timeout, MAX_IDLE_TIMEOUT_SEC, &val)) {
             g_idle_timeout_sec = val;
         }
+    }
+
+    const char *env_no_agent = getenv("CPASS_NO_AGENT");
+    if (env_no_agent && strcmp(env_no_agent, "1") == 0) {
+        out_opts->no_agent = true;
     }
 
     const char *pos[4];
@@ -1475,6 +1514,8 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
             g_idle_timeout_sec = val;
         } else if (strcmp(arg, "--reveal") == 0) {
             out_opts->reveal = true;
+        } else if (strcmp(arg, "--no-agent") == 0) {
+            out_opts->no_agent = true;
         } else if (strcmp(arg, "--format") == 0 || strncmp(arg, "--format=", 9) == 0) {
             const char *fval = NULL;
             if (strncmp(arg, "--format=", 9) == 0) {
@@ -1552,6 +1593,22 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
             return false;
         }
         out_opts->target = pos[1];
+    } else if (strcmp(sub, "agent") == 0) {
+        out_opts->cmd = CMD_AGENT;
+        if (out_opts->reveal || has_format_flag || pos_count > 2U) {
+            fprintf(stderr, "Usage: cpass agent [status|lock|stop]\n");
+            return false;
+        }
+        if (pos_count == 1U || strcmp(pos[1], "status") == 0) {
+            out_opts->agent_sub = AGENT_SUB_STATUS;
+        } else if (strcmp(pos[1], "lock") == 0) {
+            out_opts->agent_sub = AGENT_SUB_LOCK;
+        } else if (strcmp(pos[1], "stop") == 0) {
+            out_opts->agent_sub = AGENT_SUB_STOP;
+        } else {
+            fprintf(stderr, "Usage: cpass agent [status|lock|stop]\n");
+            return false;
+        }
     } else {
         fprintf(stderr, "Unknown subcommand: %s\n", sub);
         return false;
@@ -1560,18 +1617,17 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
     return true;
 }
 
-static bool resolve_single_entry(sqlite3 *db,
-                                 const uint8_t dek[VAULT_KEY_LEN],
+static bool resolve_single_entry(CpassSession *session,
                                  const char *query,
                                  VaultEntry *out_entry) {
     int64_t exact_id = 0;
-    if (vault_parse_entry_id(query, &exact_id) && db_get_entry(db, dek, exact_id, out_entry)) {
+    if (vault_parse_entry_id(query, &exact_id) && session_get_entry(session, exact_id, out_entry)) {
         return true;
     }
 
     VaultSummary *list = NULL;
     size_t count = 0;
-    if (!db_list_entries(db, dek, query, &list, &count)) {
+    if (!session_list_entries(session, query, &list, &count)) {
         fprintf(stderr, "Error reading vault entries.\n");
         return false;
     }
@@ -1598,11 +1654,50 @@ static bool resolve_single_entry(sqlite3 *db,
     crypto_wipe(list, count * sizeof(VaultSummary));
     free(list);
 
-    if (!db_get_entry(db, dek, matched_id, out_entry)) {
+    if (!session_get_entry(session, matched_id, out_entry)) {
         fprintf(stderr, "Failed to decrypt matching entry #%" PRId64 ".\n", matched_id);
         return false;
     }
     return true;
+}
+
+static int run_cmd_agent(const CliOptions *opts) {
+    if (opts->no_agent) {
+        fprintf(stderr, "Agent communication disabled (--no-agent / CPASS_NO_AGENT=1).\n");
+        return 1;
+    }
+
+    char sock_path[108];
+    if (!agent_default_socket_path(sock_path, sizeof(sock_path))) {
+        fprintf(stderr,
+                "Error: cannot resolve agent socket path (ensure XDG_RUNTIME_DIR is set or set CPASS_AGENT_SOCK).\n");
+        return 1;
+    }
+
+    if (opts->agent_sub == AGENT_SUB_STATUS) {
+        AgentStatusInfo info;
+        if (!agent_ping(sock_path, &info)) {
+            fprintf(stderr, "cpass-agent is not running.\n");
+            return 1;
+        }
+        printf("cpass-agent running (PID %u): cached_vaults=%u idle_timeout=%us max_ttl=%us\n",
+               info.daemon_pid, info.cached_count, info.idle_timeout_sec, info.max_ttl_sec);
+        return 0;
+    }
+    if (opts->agent_sub == AGENT_SUB_LOCK) {
+        if (!agent_lock_all(sock_path)) {
+            fprintf(stderr, "Failed to lock cpass-agent (is it running?).\n");
+            return 1;
+        }
+        printf("All cached vault keys wiped.\n");
+        return 0;
+    }
+    if (!agent_shutdown(sock_path)) {
+        fprintf(stderr, "Failed to stop cpass-agent (is it running?).\n");
+        return 1;
+    }
+    printf("cpass-agent stopped.\n");
+    return 0;
 }
 
 static int run_cmd_gen(const CliOptions *opts) {
@@ -1628,9 +1723,7 @@ static int run_cmd_gen(const CliOptions *opts) {
     return rc;
 }
 
-static int run_cmd_get_or_totp(sqlite3 *db,
-                               const uint8_t dek[VAULT_KEY_LEN],
-                               const CliOptions *opts) {
+static int run_cmd_get_or_totp(CpassSession *session, const CliOptions *opts) {
     VaultEntry *entry = sodium_malloc(sizeof(*entry));
     if (!entry) {
         fprintf(stderr, "Fatal: out of locked memory.\n");
@@ -1639,7 +1732,7 @@ static int run_cmd_get_or_totp(sqlite3 *db,
     memset(entry, 0, sizeof(*entry));
 
     int rc = 1;
-    if (!resolve_single_entry(db, dek, opts->target, entry)) {
+    if (!resolve_single_entry(session, opts->target, entry)) {
         goto cleanup;
     }
 
@@ -1693,8 +1786,7 @@ cleanup:
     return rc;
 }
 
-static bool unlock_existing_vault(sqlite3 *db,
-                                  uint8_t *master_key,
+static bool unlock_existing_vault(CpassSession *session,
                                   char *pass1,
                                   int *out_exit_code) {
     bool unlocked = false;
@@ -1715,7 +1807,7 @@ static bool unlock_existing_vault(sqlite3 *db,
             continue;
         }
 
-        unlocked = db_unlock_vault(db, pass1, master_key);
+        unlocked = session_unlock(session, pass1);
         crypto_wipe(pass1, MAX_PASS_LEN);
 
         if (g_term_signal != 0) {
@@ -1768,6 +1860,12 @@ int main(int argc, char **argv) {
         clipboard_reap_cleaner(false);
         return gen_rc;
     }
+    if (opts.cmd == CMD_AGENT) {
+        int agent_rc = run_cmd_agent(&opts);
+        cleanup_signal_pipe();
+        clipboard_reap_cleaner(false);
+        return agent_rc;
+    }
 
     char default_vault_path[4096];
     const char *vault_path = opts.vault_override;
@@ -1779,43 +1877,40 @@ int main(int argc, char **argv) {
         vault_path = default_vault_path;
     }
 
-    sqlite3 *db = NULL;
-    if (!db_open(vault_path, &db)) {
-        fprintf(stderr, "Fatal: failed to open %s.\n", vault_path);
-        cleanup_signal_pipe();
-        return 1;
-    }
+    char sock_path[108];
+    bool use_agent = (!opts.no_agent && agent_default_socket_path(sock_path, sizeof(sock_path)));
 
+    CpassSession session;
+    session_init(&session, g_idle_timeout_sec);
     bool initialized = false;
-    if (!db_is_initialized(db, &initialized)) {
-        fprintf(stderr, "Fatal: failed to inspect vault metadata.\n");
-        db_close(db);
+    if (!session_open(&session, vault_path, &initialized)) {
+        fprintf(stderr, "Fatal: failed to open or inspect %s.\n", vault_path);
         cleanup_signal_pipe();
         return 1;
     }
+    g_active_session = &session;
 
     if (!initialized && opts.cmd != CMD_INTERACTIVE) {
         fprintf(stderr, "Vault '%s' is not initialized. Run 'cpass' interactively first to create it.\n",
                 vault_path);
-        db_close(db);
+        g_active_session = NULL;
+        session_lock(&session);
         cleanup_signal_pipe();
         return 1;
     }
 
-    uint8_t *master_key = sodium_malloc(VAULT_KEY_LEN);
     char *pass1 = sodium_malloc(MAX_PASS_LEN);
     char *pass2 = sodium_malloc(MAX_PASS_LEN);
-    if (!master_key || !pass1 || !pass2) {
+    if (!pass1 || !pass2) {
         fprintf(stderr, "Fatal: failed to allocate locked memory.\n");
         free_secret(pass2);
         free_secret(pass1);
-        free_secret(master_key);
-        db_close(db);
+        g_active_session = NULL;
+        session_lock(&session);
         cleanup_signal_pipe();
         return 1;
     }
 
-    memset(master_key, 0, VAULT_KEY_LEN);
     memset(pass1, 0, MAX_PASS_LEN);
     memset(pass2, 0, MAX_PASS_LEN);
 
@@ -1838,7 +1933,7 @@ int main(int argc, char **argv) {
         pass2 = NULL;
 
         printf("Deriving KEK and initializing DEK with Argon2id...\n");
-        bool ok = db_init_vault(db, pass1, master_key);
+        bool ok = session_create(&session, pass1);
         free_secret(pass1);
         pass1 = NULL;
 
@@ -1849,36 +1944,44 @@ int main(int argc, char **argv) {
             exit_code = (g_term_signal != 0) ? (128 + (int)g_term_signal) : 1;
             goto shutdown;
         }
+        if (use_agent) {
+            (void)session_cache_in_agent(&session, vault_path, sock_path);
+        }
         printf("Vault initialized and unlocked.\n");
     } else {
         free_secret(pass2);
         pass2 = NULL;
 
-        bool ok = unlock_existing_vault(db, master_key, pass1, &exit_code);
-        free_secret(pass1);
-        pass1 = NULL;
-        if (!ok) {
-            goto shutdown;
+        if (use_agent && session_unlock_via_agent(&session, vault_path, sock_path)) {
+            free_secret(pass1);
+            pass1 = NULL;
+            if (opts.cmd == CMD_INTERACTIVE) {
+                printf("Vault unlocked via cpass-agent.\n");
+            }
+        } else {
+            bool ok = unlock_existing_vault(&session, pass1, &exit_code);
+            free_secret(pass1);
+            pass1 = NULL;
+            if (!ok) {
+                goto shutdown;
+            }
+            if (use_agent) {
+                (void)session_cache_in_agent(&session, vault_path, sock_path);
+            }
+            if (opts.cmd == CMD_INTERACTIVE) {
+                printf("Vault unlocked.\n");
+            }
         }
-        if (opts.cmd == CMD_INTERACTIVE) {
-            printf("Vault unlocked.\n");
-        }
-    }
-
-    if (sodium_mprotect_readonly(master_key) != 0) {
-        fprintf(stderr, "Fatal: failed to protect master key memory read-only.\n");
-        exit_code = 1;
-        goto shutdown;
     }
 
     if (opts.cmd == CMD_GET || opts.cmd == CMD_TOTP) {
-        exit_code = run_cmd_get_or_totp(db, master_key, &opts);
+        exit_code = run_cmd_get_or_totp(&session, &opts);
         goto shutdown;
     }
     if (opts.cmd == CMD_EXPORT) {
         bool stream_abort = false;
         bool success = false;
-        (void)exec_export_backup(db, master_key, opts.target, &stream_abort, &success);
+        (void)exec_export_backup(&session, opts.target, &stream_abort, &success);
         if (g_term_signal != 0) {
             exit_code = 128 + (int)g_term_signal;
         } else if (g_timed_out) {
@@ -1893,7 +1996,7 @@ int main(int argc, char **argv) {
                       (opts.import_fmt == IMPORT_FMT_AUTO && ends_with_ci(opts.target, ".csv"));
         bool stream_abort = false;
         bool success = false;
-        (void)exec_import_file(db, master_key, is_csv, opts.target, &stream_abort, &success);
+        (void)exec_import_file(&session, is_csv, opts.target, &stream_abort, &success);
         if (g_term_signal != 0) {
             exit_code = 128 + (int)g_term_signal;
         } else if (g_timed_out) {
@@ -1931,11 +2034,11 @@ int main(int argc, char **argv) {
         }
 
         if (strcmp(cmd, "1") == 0) {
-            if (!handle_add(db, master_key)) {
+            if (!handle_add(&session)) {
                 break;
             }
         } else if (strcmp(cmd, "2") == 0) {
-            if (!handle_list(db, master_key, NULL)) {
+            if (!handle_list(&session, NULL)) {
                 break;
             }
         } else if (strcmp(cmd, "3") == 0) {
@@ -1958,19 +2061,19 @@ int main(int argc, char **argv) {
                 printf("Search term too long (maximum %zu characters).\n", sizeof(query) - 1U);
                 continue;
             }
-            if (!handle_list(db, master_key, query)) {
+            if (!handle_list(&session, query)) {
                 break;
             }
         } else if (strcmp(cmd, "4") == 0) {
-            if (!handle_view(db, master_key)) {
+            if (!handle_view(&session)) {
                 break;
             }
         } else if (strcmp(cmd, "5") == 0) {
-            if (!handle_edit(db, master_key)) {
+            if (!handle_edit(&session)) {
                 break;
             }
         } else if (strcmp(cmd, "6") == 0) {
-            if (!handle_delete(db, master_key)) {
+            if (!handle_delete(&session)) {
                 break;
             }
         } else if (strcmp(cmd, "7") == 0) {
@@ -1986,15 +2089,15 @@ int main(int argc, char **argv) {
                 break;
             }
         } else if (strcmp(cmd, "8") == 0) {
-            if (!handle_change_master_password(db, master_key)) {
+            if (!handle_change_master_password(&session, vault_path, use_agent, sock_path)) {
                 break;
             }
         } else if (strcmp(cmd, "9") == 0) {
-            if (!handle_export(db, master_key)) {
+            if (!handle_export(&session)) {
                 break;
             }
         } else if (strcmp(cmd, "10") == 0) {
-            if (!handle_import(db, master_key)) {
+            if (!handle_import(&session)) {
                 break;
             }
         } else if (strcmp(cmd, "0") == 0) {
@@ -2008,8 +2111,8 @@ shutdown:
     free_secret(pass2);
     free_secret(pass1);
     int sig = (int)g_term_signal;
-    free_secret(master_key);
-    db_close(db);
+    g_active_session = NULL;
+    session_lock(&session);
     cleanup_signal_pipe();
     clipboard_reap_cleaner(false);
 

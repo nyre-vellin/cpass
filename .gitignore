@@ -23,3 +23,5 @@ build/
 
 cpass-tui
 cpass-tui-debug
+cpass-agent
+cpass-agent-debug

@@ -1,0 +1,40 @@
+[Unit]
+Description=cpass vault key-caching agent
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/cpass-agent --foreground --idle-timeout 900 --max-ttl 3600
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=5s
+RuntimeDirectory=cpass
+RuntimeDirectoryMode=0700
+UMask=0077
+
+# Security hardening (Fedora / systemd --user)
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @mount @raw-io @reboot @swap @obsolete @debug @cpu-emulation @module @clock
+CapabilityBoundingSet=
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

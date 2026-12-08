@@ -2,12 +2,14 @@
 
 A hardened, offline CLI password manager written in C11, backed by SQLite and libsodium.
 
-## Architecture & Module Layout (v1.1)
+## Architecture & Module Layout
 
-`cpass` separates its UI-free core library from the CLI frontend:
+`cpass` separates its UI-free core library from its CLI, TUI, and key-caching agent frontends:
 
-- **Core library (`build/libcpass.a`):** Built from `src/crypto.c`, `src/db.c`, `src/clipboard.c`, `src/vault.c`, `src/totp.c`, and `src/transfer.c` (`build/debug/libcpass.a` in debug/sanitizer builds).
+- **Core library (`build/libcpass.a`):** Built from `src/crypto.c`, `src/db.c`, `src/clipboard.c`, `src/vault.c`, `src/totp.c`, `src/transfer.c`, `src/runtime.c`, `src/session.c`, and `src/agent_client.c` (`build/debug/libcpass.a` in debug/sanitizer builds).
 - **CLI frontend (`src/main.c`):** Handles argument/subcommand parsing, process/terminal/signal hardening, interactive prompts, and sanitized terminal rendering.
+- **Terminal UI (`tui/`):** Optional zero-dependency raw ANSI/VT100 frontend (`cpass-tui`).
+- **Key-caching agent (`agent/agent_main.c`):** Optional Unix-domain-socket DEK cache daemon (`cpass-agent`).
 
 ## Overview & Security Design (v3 Vault + v1.1 Features)
 
@@ -53,7 +55,7 @@ Optional clipboard utilities (for copying secrets without printing to terminal s
 
 ## Build, Install & Test
 
-Build the static core library (`build/libcpass.a`) and hardened release binary (`cpass` with `-O2 -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE -pie -Wl,-z,relro,-z,now`):
+Build the static core library (`build/libcpass.a`) and hardened release binary (`cpass` with `-O3 -flto=auto -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE -pie -Wl,-z,relro,-z,now`):
 
 ```sh
 make
@@ -71,24 +73,26 @@ Build the sanitizer-instrumented debug binary (`cpass_debug` and `build/debug/li
 make debug
 ```
 
-Build and run the unit test suites (`build/test/test_vault` and `build/test/test_tui`, linked against `build/debug/libcpass.a` under ASan + UBSan):
+Build and run the unit test suites (`test_vault`, `test_tui`, and `test_agent`, linked against `build/debug/libcpass.a` under ASan + UBSan):
 
 ```sh
 make test
 ```
 
-Build the optional zero-dependency TUI binary (`cpass-tui`, and `cpass-tui-debug` for sanitizer builds):
+Build the optional zero-dependency TUI (`cpass-tui`, `cpass-tui-debug`) and key-caching agent (`cpass-agent`, `cpass-agent-debug`) binaries:
 
 ```sh
 make tui
+make agent
 make tui-debug
+make agent-debug
 ```
 
 Install and uninstall (`PREFIX` defaults to `$(HOME)/.local`, installing to `$(DESTDIR)$(PREFIX)/bin/`):
 
 ```sh
 make install
-make NATIVE=1 install install-tui
+make NATIVE=1 install install-tui install-agent
 make uninstall
 ```
 
@@ -119,6 +123,7 @@ cpass get <query> [--reveal]              # Match ID or title/username/URL; copy
 cpass totp <query> [--reveal]             # Match single entry; copy or print TOTP + remaining time
 cpass export <file>                       # Prompt for backup passphrase and export encrypted .cpass
 cpass import <file> [--format cpass|csv]  # Import encrypted .cpass backup or plaintext CSV
+cpass agent [status|lock|stop]            # Inspect, lock, or stop the cpass-agent daemon
 ```
 
 - By default, `gen`, `get`, and `totp` copy the secret to the clipboard with a 30-second auto-clear (`--reveal` prints to stdout instead).
@@ -131,10 +136,13 @@ cpass import <file> [--format cpass|csv]  # Import encrypted .cpass backup or pl
 | --- | --- | --- |
 | `--vault <path>`, `--vault=<path>` | Override path to the SQLite vault file | `$XDG_DATA_HOME/cpass/vault.db` |
 | `--timeout <seconds>`, `--timeout=<seconds>` | Idle auto-lock timeout in seconds (`0` disables, max `86400`) | `300` |
+| `--no-agent` | Disable `cpass-agent` key caching for this invocation | Agent enabled |
 | `--reveal` | Print generated/fetched secret to stdout (`gen`, `get`, `totp`) | Copy to clipboard |
 | `--format <cpass\|csv>`, `--format=<type>` | Specify import format (`import`) | Auto-detect (`.csv` -> CSV, else `.cpass`) |
 | `-h`, `--help` | Show CLI usage and exit | — |
 | `CPASS_TIMEOUT` | Environment fallback for `--timeout` (`0`..`86400`; overridden by `--timeout`) | `300` |
+| `CPASS_NO_AGENT` | Set to `1` to disable `cpass-agent` communication | Unset |
+| `CPASS_AGENT_SOCK` | Override Unix domain socket path for `cpass-agent` (must be absolute) | `$XDG_RUNTIME_DIR/cpass/agent.sock` |
 
 ### Interactive Menu
 
@@ -154,7 +162,7 @@ New vaults require a master password of at least 8 characters. Existing vaults a
 
 ## Terminal UI (`cpass-tui`)
 
-`cpass-tui` is an optional full-screen raw ANSI/VT100 frontend linked directly against `build/libcpass.a`. It accepts `--vault <path>`, `--timeout <seconds>` (fallback `CPASS_TIMEOUT`, default `300`), and `-h`/`--help`.
+`cpass-tui` is an optional full-screen raw ANSI/VT100 frontend linked directly against `build/libcpass.a`. It accepts `--vault <path>`, `--timeout <seconds>` (fallback `CPASS_TIMEOUT`, default `300`), `--no-agent` (fallback `CPASS_NO_AGENT=1`), and `-h`/`--help`. When `cpass-agent` is running with a cached DEK, `cpass-tui` unlocks cleanly without prompting for the master password; pressing `L` evicts the vault from `cpass-agent` and requires manual unlock.
 
 ### Build & Install
 
@@ -189,6 +197,36 @@ make NATIVE=1 install install-tui
 - **Locked Memory (`sodium_malloc`):** Master password prompts, the on-demand `VaultEntry` inspection buffer, add/edit modal form buffers, and quick-generated passwords live in `sodium_malloc()` pages and are wiped immediately on submit, cancel, navigation, lock, signal, or timeout.
 - **Flicker-Free Single-Syscall Rendering (DEC 2026):** Frames assemble in a preallocated 64 KiB `FrameBuf` bracketed with DEC Mode 2026 synchronized updates (`\x1b[?2026h` ... `\x1b[?2026l`), flushed atomically, and wiped after each write.
 - **Idle Auto-Lock & Zero-Idle-CPU Polling:** `poll()` sleeps for `session_remaining_ms()` (or 1 s intervals only while a live TOTP code is visible) and immediately locks the vault, restores the terminal, and wipes memory on expiry or `SIGINT`/`SIGTERM`/`SIGHUP`.
+
+## Key-Caching Agent (`cpass-agent`)
+
+`cpass-agent` is an optional zero-dependency background key-caching daemon over Unix domain sockets that eliminates repeated Argon2id waits on `cpass` CLI and `cpass-tui` invocations while keeping cached keys strictly in guarded memory.
+
+### Agent CLI & `systemd --user` Setup
+
+```sh
+make NATIVE=1 install install-tui install-agent
+install -Dm0644 contrib/cpass-agent.service ~/.config/systemd/user/cpass-agent.service
+systemctl --user daemon-reload
+systemctl --user enable --now cpass-agent.service
+```
+
+Manual management via `cpass` or `cpass-agent`:
+
+```sh
+cpass-agent --daemon                         # Start detached in background
+cpass-agent --idle-timeout 900 --max-ttl 3600 --foreground
+cpass agent status                           # Show cached vault count, TTLs, and PID
+cpass agent lock                             # Wipe all cached DEKs without stopping daemon
+cpass agent stop                             # Wipe memory, remove socket, and shut down
+```
+
+### Agent Security Guarantees
+
+- **Zero Disk Persistence:** Cached `DEK`s never touch disk, swap, or SQLite; daemon crash or restart requires one normal master-password unlock.
+- **No-Access Guarded Memory:** Each cached `DEK` lives in its own `sodium_malloc()` allocation locked with `sodium_mprotect_noaccess()` when idle and flipped to `sodium_mprotect_readonly()` only for the duration of an authorized `GET_DEK` transfer.
+- **Kernel Peer Authentication (`SO_PEERCRED`):** The socket lives inside `$XDG_RUNTIME_DIR/cpass/` (`0700` dir, `0600` socket, exclusive `flock()` lock; never falls back to `/tmp`), and every connection verifies peer `uid == geteuid()`.
+- **Domain-Bound Cache Keys & Automatic Eviction:** Vaults are keyed by `BLAKE2b(realpath(vault_path) || meta.salt)`. Slots hold at most 4 vaults with LRU eviction, per-vault idle timeout (default `900s`), hard max TTL (default `3600s`), automatic eviction on `L` lock in `cpass-tui`, and seamless invalidation/re-caching upon master password rotation.
 
 ## License
 
