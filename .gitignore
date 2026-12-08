@@ -11,3 +11,13 @@ cpass_debug
 *.o
 *.d
 build/
+
+# KDE / editor metadata files
+.directory
+*~
+*.swp
+*.swo
+.kate-swp
+.vscode/
+.idea/
+

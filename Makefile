@@ -26,7 +26,10 @@ TARGET      := cpass
 DBG_TARGET  := cpass_debug
 TEST_TARGET := build/test/test_vault
 
-.PHONY: all debug test clean
+PREFIX      ?= $(HOME)/.local
+BINDIR      := $(DESTDIR)$(PREFIX)/bin
+
+.PHONY: all debug test install uninstall clean
 
 all: $(TARGET)
 
@@ -55,6 +58,13 @@ $(TEST_TARGET): $(TEST_OBJS)
 build/test/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(DBG_CFLAGS) -c $< -o $@
+
+install: $(TARGET)
+	install -d "$(BINDIR)"
+	install -m 0755 $(TARGET) "$(BINDIR)/$(TARGET)"
+
+uninstall:
+	rm -f "$(BINDIR)/$(TARGET)"
 
 clean:
 	rm -f $(OBJS) $(DEPS) $(TARGET) $(DBG_TARGET)
