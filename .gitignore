@@ -21,3 +21,5 @@ build/
 .vscode/
 .idea/
 
+cpass-tui
+cpass-tui-debug

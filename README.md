@@ -71,16 +71,24 @@ Build the sanitizer-instrumented debug binary (`cpass_debug` and `build/debug/li
 make debug
 ```
 
-Build and run the unit test suite (`build/test/test_vault` linked against `build/debug/libcpass.a` under ASan + UBSan):
+Build and run the unit test suites (`build/test/test_vault` and `build/test/test_tui`, linked against `build/debug/libcpass.a` under ASan + UBSan):
 
 ```sh
 make test
 ```
 
-Install and uninstall (`PREFIX` defaults to `$(HOME)/.local`, installing to `$(DESTDIR)$(PREFIX)/bin/cpass`):
+Build the optional zero-dependency TUI binary (`cpass-tui`, and `cpass-tui-debug` for sanitizer builds):
+
+```sh
+make tui
+make tui-debug
+```
+
+Install and uninstall (`PREFIX` defaults to `$(HOME)/.local`, installing to `$(DESTDIR)$(PREFIX)/bin/`):
 
 ```sh
 make install
+make NATIVE=1 install install-tui
 make uninstall
 ```
 
@@ -143,6 +151,44 @@ New vaults require a master password of at least 8 characters. Existing vaults a
 - `[9] Export` — Export all entries into an encrypted `.cpass` backup with a confirmed backup password
 - `[10] Import` — Import entries from an encrypted `.cpass` backup or plaintext CSV (Bitwarden, Firefox, KeePassXC, generic)
 - `[0] Lock & Exit` — Wipe locked memory, truncate WAL, and exit
+
+## Terminal UI (`cpass-tui`)
+
+`cpass-tui` is an optional full-screen raw ANSI/VT100 frontend linked directly against `build/libcpass.a`. It accepts `--vault <path>`, `--timeout <seconds>` (fallback `CPASS_TIMEOUT`, default `300`), and `-h`/`--help`.
+
+### Build & Install
+
+```sh
+make tui
+make NATIVE=1 install install-tui
+```
+
+### Keybindings
+
+| Key | Mode / Action |
+| --- | --- |
+| `j` / `Down`, `k` / `Up` | Move selection down / up |
+| `g` / `Home`, `G` / `End` | Jump to first / last entry |
+| `Ctrl+D` / `Ctrl+U`, `PgDn` / `PgUp` | Half-page / full-page scroll |
+| `/` | Focus live case-insensitive filter (`Backspace`, `Ctrl+U`, `Enter`/`Esc` to nav, second `Esc` clears) |
+| `Enter` / `l` / `Right` | Decrypt and inspect selected entry (with live TOTP countdown) |
+| `h` / `Left` / `Esc` | Close inspected entry and wipe plaintext from RAM |
+| `r` | Toggle password reveal in inspection view |
+| `y` / `u` / `t` | Copy password / username / TOTP to clipboard (`30s` auto-clear) |
+| `a` | Add entry modal (`Tab`/`Down`, `Shift+Tab`/`Up`, `Ctrl+G` gen 24-char pw, `Ctrl+R` mask, `Ctrl+S` save, `Esc` cancel) |
+| `e` | Edit selected entry modal |
+| `d` | Delete selected entry confirmation (`y`/`Y` confirms; any other key cancels) |
+| `p` | Generate 24-char random password and copy to clipboard |
+| `L` | Lock vault, wipe in-memory cache, and return to unlock prompt |
+| `Ctrl+L` | Force full screen redraw |
+| `q` / `Ctrl+C` | Lock vault, wipe memory, restore terminal, and exit |
+
+### TUI Security Guarantees
+
+- **Zero External UI Dependencies:** Built strictly on POSIX `termios`/`poll`/raw ANSI escapes with no `ncurses` or external UI libraries; untrusted vault strings are sanitized (`vault_utf8_next_cp()`, `vault_is_disallowed_cp()`, `wcwidth()`) to neutralize escape sequences, C1 controls, and BiDi overrides.
+- **Locked Memory (`sodium_malloc`):** Master password prompts, the on-demand `VaultEntry` inspection buffer, add/edit modal form buffers, and quick-generated passwords live in `sodium_malloc()` pages and are wiped immediately on submit, cancel, navigation, lock, signal, or timeout.
+- **Flicker-Free Single-Syscall Rendering (DEC 2026):** Frames assemble in a preallocated 64 KiB `FrameBuf` bracketed with DEC Mode 2026 synchronized updates (`\x1b[?2026h` ... `\x1b[?2026l`), flushed atomically, and wiped after each write.
+- **Idle Auto-Lock & Zero-Idle-CPU Polling:** `poll()` sleeps for `session_remaining_ms()` (or 1 s intervals only while a live TOTP code is visible) and immediately locks the vault, restores the terminal, and wipes memory on expiry or `SIGINT`/`SIGTERM`/`SIGHUP`.
 
 ## License
 

@@ -24,8 +24,14 @@ jobs:
       - name: Build release binary
         run: make
 
+      - name: Build TUI release binary
+        run: make tui
+
       - name: Build debug binary
         run: make debug
+
+      - name: Build TUI debug binary
+        run: make tui-debug
 
       - name: Run test suite
         run: make test

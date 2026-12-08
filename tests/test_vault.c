@@ -3,6 +3,8 @@
 #include "clipboard.h"
 #include "crypto.h"
 #include "db.h"
+#include "runtime.h"
+#include "session.h"
 #include "totp.h"
 #include "transfer.h"
 #include "vault.h"
@@ -14,12 +16,12 @@
 #include <unistd.h>
 
 #define ASSERT_TRUE(expr)                                                                   \
-    do {                                                                                    \
-        if (!(expr)) {                                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr);                 \
-            abort();                                                                        \
-        }                                                                                   \
-    } while (0)
+do {                                                                                    \
+    if (!(expr)) {                                                                      \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr);                 \
+        abort();                                                                        \
+    }                                                                                   \
+} while (0)
 
 typedef struct {
     uint8_t *data;
@@ -630,65 +632,65 @@ static void test_totp_rfc6238_and_parsing(void) {
     };
 
     const char *spec_sha1 =
-        "otpauth://totp/RFC6238:sha1?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA1&digits=8&period=30";
-    const char *spec_sha256 =
+    "otpauth://totp/RFC6238:sha1?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA1&digits=8&period=30";
+        const char *spec_sha256 =
         "otpauth://totp/RFC6238:sha256?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA%3D%3D%3D%3D&algorithm=sha256&digits=8&period=30";
     const char *spec_sha512 =
-        "otpauth://totp/RFC6238:sha512?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA=&algorithm=SHA512&digits=8&period=30";
+    "otpauth://totp/RFC6238:sha512?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA=&algorithm=SHA512&digits=8&period=30";
 
-    char code[16];
-    uint32_t rem = 0;
-    for (size_t i = 0; i < sizeof(times) / sizeof(times[0]); i++) {
-        ASSERT_TRUE(totp_generate(spec_sha1, times[i], code, sizeof(code), &rem));
-        ASSERT_TRUE(strcmp(code, sha1_expected[i]) == 0);
-        ASSERT_TRUE(rem == expected_rem[i]);
+        char code[16];
+        uint32_t rem = 0;
+        for (size_t i = 0; i < sizeof(times) / sizeof(times[0]); i++) {
+            ASSERT_TRUE(totp_generate(spec_sha1, times[i], code, sizeof(code), &rem));
+            ASSERT_TRUE(strcmp(code, sha1_expected[i]) == 0);
+            ASSERT_TRUE(rem == expected_rem[i]);
 
-        ASSERT_TRUE(totp_generate(spec_sha256, times[i], code, sizeof(code), &rem));
-        ASSERT_TRUE(strcmp(code, sha256_expected[i]) == 0);
-        ASSERT_TRUE(rem == expected_rem[i]);
+            ASSERT_TRUE(totp_generate(spec_sha256, times[i], code, sizeof(code), &rem));
+            ASSERT_TRUE(strcmp(code, sha256_expected[i]) == 0);
+            ASSERT_TRUE(rem == expected_rem[i]);
 
-        ASSERT_TRUE(totp_generate(spec_sha512, times[i], code, sizeof(code), &rem));
-        ASSERT_TRUE(strcmp(code, sha512_expected[i]) == 0);
-        ASSERT_TRUE(rem == expected_rem[i]);
-    }
+            ASSERT_TRUE(totp_generate(spec_sha512, times[i], code, sizeof(code), &rem));
+            ASSERT_TRUE(strcmp(code, sha512_expected[i]) == 0);
+            ASSERT_TRUE(rem == expected_rem[i]);
+        }
 
-    /* Base32 edge cases: lowercase, spaces, hyphens, optional padding */
-    char c1[16], c2[16];
-    ASSERT_TRUE(totp_generate("JBSWY3DPEHPK3PXP", 1700000000, c1, sizeof(c1), &rem));
-    ASSERT_TRUE(totp_generate("jbsw y3dp-ehpk 3pxp", 1700000000, c2, sizeof(c2), &rem));
-    ASSERT_TRUE(strcmp(c1, c2) == 0 && strlen(c1) == 6U);
+        /* Base32 edge cases: lowercase, spaces, hyphens, optional padding */
+        char c1[16], c2[16];
+        ASSERT_TRUE(totp_generate("JBSWY3DPEHPK3PXP", 1700000000, c1, sizeof(c1), &rem));
+        ASSERT_TRUE(totp_generate("jbsw y3dp-ehpk 3pxp", 1700000000, c2, sizeof(c2), &rem));
+        ASSERT_TRUE(strcmp(c1, c2) == 0 && strlen(c1) == 6U);
 
-    /* Unpadded vs padded Base32 */
-    ASSERT_TRUE(totp_generate("MZXW6===", 1700000000, c1, sizeof(c1), NULL));
-    ASSERT_TRUE(totp_generate("mzxw6", 1700000000, c2, sizeof(c2), NULL));
-    ASSERT_TRUE(strcmp(c1, c2) == 0);
+        /* Unpadded vs padded Base32 */
+        ASSERT_TRUE(totp_generate("MZXW6===", 1700000000, c1, sizeof(c1), NULL));
+        ASSERT_TRUE(totp_generate("mzxw6", 1700000000, c2, sizeof(c2), NULL));
+        ASSERT_TRUE(strcmp(c1, c2) == 0);
 
-    /* Normalization */
-    char norm[MAX_TOTP_LEN];
-    ASSERT_TRUE(totp_normalize_spec("otpauth://totp/GitHub:u?secret=jbsw-y3dp%20ehpk3pxp&issuer=GitHub", norm, sizeof(norm)));
-    ASSERT_TRUE(strcmp(norm, "JBSWY3DPEHPK3PXP") == 0);
+        /* Normalization */
+        char norm[MAX_TOTP_LEN];
+        ASSERT_TRUE(totp_normalize_spec("otpauth://totp/GitHub:u?secret=jbsw-y3dp%20ehpk3pxp&issuer=GitHub", norm, sizeof(norm)));
+        ASSERT_TRUE(strcmp(norm, "JBSWY3DPEHPK3PXP") == 0);
 
-    ASSERT_TRUE(totp_normalize_spec("otpauth://totp/Work:u?secret=mzxw6===&algorithm=sha256&digits=8&period=60", norm, sizeof(norm)));
-    ASSERT_TRUE(strcmp(norm, "otpauth://totp/?secret=MZXW6&algorithm=SHA256&digits=8&period=60") == 0);
+        ASSERT_TRUE(totp_normalize_spec("otpauth://totp/Work:u?secret=mzxw6===&algorithm=sha256&digits=8&period=60", norm, sizeof(norm)));
+        ASSERT_TRUE(strcmp(norm, "otpauth://totp/?secret=MZXW6&algorithm=SHA256&digits=8&period=60") == 0);
 
-    /* Invalid spec rejection */
-    ASSERT_TRUE(!totp_validate_spec(NULL));
-    ASSERT_TRUE(!totp_validate_spec(""));
-    ASSERT_TRUE(!totp_validate_spec("   ---==="));
-    ASSERT_TRUE(!totp_validate_spec("0189ABCD"));
-    ASSERT_TRUE(!totp_validate_spec("MZXW=6=="));
-    ASSERT_TRUE(!totp_validate_spec("MZXW6=="));
-    ASSERT_TRUE(!totp_validate_spec("A"));
-    ASSERT_TRUE(!totp_validate_spec("otpauth://hotp/Test?secret=JBSWY3DPEHPK3PXP"));
-    ASSERT_TRUE(!totp_validate_spec("otpauth://totp/Test?issuer=NoSecret"));
-    ASSERT_TRUE(!totp_validate_spec("otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&digits=7"));
-    ASSERT_TRUE(!totp_validate_spec("otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&period=14"));
-    ASSERT_TRUE(!totp_validate_spec("otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&period=121"));
-    ASSERT_TRUE(!totp_validate_spec("otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&algorithm=MD5"));
-    ASSERT_TRUE(!totp_generate("JBSWY3DPEHPK3PXP", -1, c1, sizeof(c1), NULL));
-    ASSERT_TRUE(!totp_generate("JBSWY3DPEHPK3PXP", 59, c1, 6U, NULL));
+        /* Invalid spec rejection */
+        ASSERT_TRUE(!totp_validate_spec(NULL));
+        ASSERT_TRUE(!totp_validate_spec(""));
+        ASSERT_TRUE(!totp_validate_spec("   ---==="));
+        ASSERT_TRUE(!totp_validate_spec("0189ABCD"));
+        ASSERT_TRUE(!totp_validate_spec("MZXW=6=="));
+        ASSERT_TRUE(!totp_validate_spec("MZXW6=="));
+        ASSERT_TRUE(!totp_validate_spec("A"));
+        ASSERT_TRUE(!totp_validate_spec("otpauth://hotp/Test?secret=JBSWY3DPEHPK3PXP"));
+        ASSERT_TRUE(!totp_validate_spec("otpauth://totp/Test?issuer=NoSecret"));
+        ASSERT_TRUE(!totp_validate_spec("otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&digits=7"));
+        ASSERT_TRUE(!totp_validate_spec("otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&period=14"));
+        ASSERT_TRUE(!totp_validate_spec("otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&period=121"));
+        ASSERT_TRUE(!totp_validate_spec("otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&algorithm=MD5"));
+        ASSERT_TRUE(!totp_generate("JBSWY3DPEHPK3PXP", -1, c1, sizeof(c1), NULL));
+        ASSERT_TRUE(!totp_generate("JBSWY3DPEHPK3PXP", 59, c1, 6U, NULL));
 
-    printf("PASS: test_totp_rfc6238_and_parsing\n");
+        printf("PASS: test_totp_rfc6238_and_parsing\n");
 }
 
 static void test_totp_vault_backward_compat(void) {
@@ -928,10 +930,10 @@ static void test_transfer_cpass_and_csv(void) {
     char csv_path[512];
     snprintf(csv_path, sizeof(csv_path), "%s/import.csv", dir);
     const char bw_csv[] =
-        "\xEF\xBB\xBF"
-        "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\r\n"
-        "Work,0,login,\"ACME, Inc\",\"Line1\r\nHe said \"\"hi\"\"\",,0,https://acme.example,bwuser,bwpass,otpauth://totp/ACME?secret=mzxw6===\r\n"
-        "Work,0,login,\"\",skipped-no-url,,0,,nouser,nopass,\r\n";
+    "\xEF\xBB\xBF"
+    "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\r\n"
+    "Work,0,login,\"ACME, Inc\",\"Line1\r\nHe said \"\"hi\"\"\",,0,https://acme.example,bwuser,bwpass,otpauth://totp/ACME?secret=mzxw6===\r\n"
+    "Work,0,login,\"\",skipped-no-url,,0,,nouser,nopass,\r\n";
     write_raw_file(csv_path, bw_csv, sizeof(bw_csv) - 1U);
     ASSERT_TRUE(transfer_import_csv(dst_db, dst_dek, csv_path, &stats, err, sizeof(err)));
     ASSERT_TRUE(stats.imported == 1U && stats.skipped == 1U);
@@ -947,9 +949,9 @@ static void test_transfer_cpass_and_csv(void) {
 
     /* CSV Import: Firefox (empty title falls back to URL hostname) */
     const char ff_csv[] =
-        "\"url\",\"username\",\"password\",\"httpRealm\",\"formActionOrigin\",\"guid\"\n"
-        "\"https://user@portal.example.org:8443/login\",\"ffuser\",\"ffpass\",\"\",\"\",\"1\"\n"
-        "\"http://[::1]:8080/\",\"v6user\",\"v6pass\",\"\",\"\",\"2\"\n";
+    "\"url\",\"username\",\"password\",\"httpRealm\",\"formActionOrigin\",\"guid\"\n"
+    "\"https://user@portal.example.org:8443/login\",\"ffuser\",\"ffpass\",\"\",\"\",\"1\"\n"
+    "\"http://[::1]:8080/\",\"v6user\",\"v6pass\",\"\",\"\",\"2\"\n";
     write_raw_file(csv_path, ff_csv, sizeof(ff_csv) - 1U);
     ASSERT_TRUE(transfer_import_csv(dst_db, dst_dek, csv_path, &stats, err, sizeof(err)));
     ASSERT_TRUE(stats.imported == 2U && stats.skipped == 0U);
@@ -961,9 +963,9 @@ static void test_transfer_cpass_and_csv(void) {
 
     /* CSV Import: KeePassXC (control-char sanitization + dedup against existing GitHub) */
     const char kp_csv[] =
-        "Group,Title,Username,Password,URL,Notes,TOTP\n"
-        "Root,GitHub,alice,gh-pass-1,https://github.com,dup,JBSWY3DPEHPK3PXP\n"
-        "Root,Esc\x1b[31mTest,kpuser,kppass,https://kp.example,bad\x1b[0mnote,\n";
+    "Group,Title,Username,Password,URL,Notes,TOTP\n"
+    "Root,GitHub,alice,gh-pass-1,https://github.com,dup,JBSWY3DPEHPK3PXP\n"
+    "Root,Esc\x1b[31mTest,kpuser,kppass,https://kp.example,bad\x1b[0mnote,\n";
     write_raw_file(csv_path, kp_csv, sizeof(kp_csv) - 1U);
     ASSERT_TRUE(transfer_import_csv(dst_db, dst_dek, csv_path, &stats, err, sizeof(err)));
     ASSERT_TRUE(stats.imported == 1U && stats.skipped == 1U);
@@ -998,6 +1000,123 @@ static void test_transfer_cpass_and_csv(void) {
     printf("PASS: test_transfer_cpass_and_csv\n");
 }
 
+static void test_session_and_runtime(void) {
+    /* Signal self-pipe and read-only secret free */
+    ASSERT_TRUE(cpass_signals_install(true));
+    ASSERT_TRUE(cpass_signals_fd() >= 0);
+    ASSERT_TRUE(cpass_signals_term_sig() == 0);
+    ASSERT_TRUE(!cpass_signals_consume_winch());
+    cpass_signals_drain();
+    cpass_signals_cleanup();
+    ASSERT_TRUE(cpass_signals_fd() == -1);
+
+    cpass_secret_free(NULL);
+    uint8_t *ro_buf = sodium_malloc(32U);
+    ASSERT_TRUE(ro_buf != NULL);
+    ASSERT_TRUE(sodium_mprotect_readonly(ro_buf) == 0);
+    cpass_secret_free(ro_buf);
+
+    /* File-backed CpassSession lifecycle */
+    char dir_tmpl[] = "/tmp/cpass_sess_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    ASSERT_TRUE(dir != NULL);
+
+    char vault_path[512];
+    char wal_path[512];
+    snprintf(vault_path, sizeof(vault_path), "%s/sess.db", dir);
+    snprintf(wal_path, sizeof(wal_path), "%s/sess.db-wal", dir);
+
+    CpassSession s;
+    session_init(&s, 300);
+    ASSERT_TRUE(!session_is_unlocked(&s));
+
+    bool initialized = true;
+    ASSERT_TRUE(session_open(&s, vault_path, &initialized) && !initialized);
+
+    /* Locked session must reject all authenticated operations */
+    VaultSummary *list = NULL;
+    size_t count = 0;
+    VaultEntry e;
+    memset(&e, 0, sizeof(e));
+    snprintf(e.title, sizeof(e.title), "Linux");
+    snprintf(e.username, sizeof(e.username), "root");
+    snprintf(e.password, sizeof(e.password), "pw-initial");
+    int64_t eid = 0;
+    bool flag = false;
+
+    ASSERT_TRUE(!session_list_entries(&s, NULL, &list, &count));
+    ASSERT_TRUE(!session_add_entry(&s, &e, &eid));
+    ASSERT_TRUE(!session_get_entry(&s, 1, &e));
+    ASSERT_TRUE(!session_delete_entry(&s, 1, &flag));
+    ASSERT_TRUE(!session_change_master_password(&s, "a", "b"));
+
+    /* Create, CRUD, and rekey */
+    ASSERT_TRUE(session_create(&s, "master-pass-one"));
+    ASSERT_TRUE(session_is_unlocked(&s));
+
+    ASSERT_TRUE(session_add_entry(&s, &e, &eid) && eid == 1);
+    ASSERT_TRUE(session_list_entries(&s, NULL, &list, &count) && count == 1U);
+    crypto_wipe(list, count * sizeof(VaultSummary));
+    free(list);
+
+    VaultEntry got;
+    ASSERT_TRUE(session_get_entry(&s, eid, &got));
+    ASSERT_TRUE(strcmp(got.password, "pw-initial") == 0);
+    crypto_wipe(&got, sizeof(got));
+
+    VaultSummary sum;
+    ASSERT_TRUE(session_get_entry_summary(&s, eid, &sum));
+    ASSERT_TRUE(strcmp(sum.title, "Linux") == 0);
+
+    e.id = eid;
+    snprintf(e.password, sizeof(e.password), "pw-updated");
+    ASSERT_TRUE(session_update_entry(&s, &e, &flag) && flag);
+
+    ASSERT_TRUE(!session_change_master_password(&s, "wrong-pass", "master-pass-two"));
+    ASSERT_TRUE(session_change_master_password(&s, "master-pass-one", "master-pass-two"));
+
+    /* Idempotent lock */
+    session_lock(&s);
+    session_lock(&s);
+    ASSERT_TRUE(!session_is_unlocked(&s));
+    ASSERT_TRUE(!session_list_entries(&s, NULL, &list, &count));
+
+    /* Re-open and unlock with rotated password */
+    ASSERT_TRUE(session_open(&s, vault_path, &initialized) && initialized);
+    ASSERT_TRUE(!session_unlock(&s, "master-pass-one"));
+    ASSERT_TRUE(!session_is_unlocked(&s));
+    ASSERT_TRUE(session_unlock(&s, "master-pass-two"));
+    ASSERT_TRUE(session_is_unlocked(&s));
+
+    ASSERT_TRUE(session_get_entry(&s, eid, &got));
+    ASSERT_TRUE(strcmp(got.password, "pw-updated") == 0);
+    crypto_wipe(&got, sizeof(got));
+
+    ASSERT_TRUE(session_delete_entry(&s, eid, &flag) && flag);
+    session_lock(&s);
+
+    /* Idle timeout auto-lock check (deterministic clock shift, no sleep) */
+    session_init(&s, 1);
+    ASSERT_TRUE(session_open(&s, ":memory:", &initialized) && !initialized);
+    ASSERT_TRUE(session_create(&s, "timeout-pass-123"));
+    ASSERT_TRUE(session_remaining_ms(&s) > 0 && !session_is_expired(&s));
+
+    s.last_activity_ms -= INT64_C(5000);
+    ASSERT_TRUE(session_remaining_ms(&s) == 0 && session_is_expired(&s));
+    ASSERT_TRUE(!session_list_entries(&s, NULL, &list, &count));
+    ASSERT_TRUE(!session_is_unlocked(&s));
+    session_lock(&s);
+
+    /* Disabled timeout */
+    session_init(&s, 0);
+    ASSERT_TRUE(session_remaining_ms(&s) == -1 && !session_is_expired(&s));
+
+    unlink(vault_path);
+    unlink(wal_path);
+    rmdir(dir);
+    printf("PASS: test_session_and_runtime\n");
+}
+
 int main(void) {
     ASSERT_TRUE(crypto_init());
     test_kdf_bounds();
@@ -1010,6 +1129,7 @@ int main(void) {
     test_totp_rfc6238_and_parsing();
     test_totp_vault_backward_compat();
     test_transfer_cpass_and_csv();
+    test_session_and_runtime();
     printf("ALL TESTS PASSED\n");
     return 0;
 }
