@@ -1,9 +1,11 @@
 #define _XOPEN_SOURCE 700
 
+#include "clipboard.h"
 #include "crypto.h"
 #include "db.h"
+#include "totp.h"
+#include "transfer.h"
 #include "vault.h"
-#include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -12,18 +14,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <conio.h>
-#include <direct.h>
 #else
 #include <fcntl.h>
 #include <poll.h>
-#include <pwd.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
-#include <time.h>
 #include <termios.h>
 #include <unistd.h>
 #include <wchar.h>
@@ -36,7 +35,9 @@
 #define MAX_UNLOCK_ATTEMPTS      3
 #define DEFAULT_IDLE_TIMEOUT_SEC 300
 #define MAX_IDLE_TIMEOUT_SEC     86400
-#define CLIPBOARD_CLEAR_SEC      30
+#define GEN_PASS_MIN             8
+#define GEN_PASS_MAX             128
+#define GEN_PASS_DEFAULT         24
 
 typedef enum {
     INPUT_OK = 0,
@@ -54,7 +55,6 @@ static int g_idle_timeout_sec = DEFAULT_IDLE_TIMEOUT_SEC;
 
 #ifndef _WIN32
 static int g_sig_pipe[2] = {-1, -1};
-static pid_t g_clip_cleaner_pid = -1;
 
 static void handle_term_signal(int sig) {
     int saved_errno = errno;
@@ -162,96 +162,8 @@ static void free_secret(void *ptr) {
     }
 }
 
-static bool is_ascii_ctrl(char c) {
-    unsigned char uc = (unsigned char)c;
-    return (uc < 0x20U) || (uc == 0x7FU);
-}
-
-static bool buf_has_ctrl(const char *buf, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        if (is_ascii_ctrl(buf[i])) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool utf8_next_cp(const char *s, size_t *offset, uint32_t *out_cp, bool *out_valid) {
-    const unsigned char *p = (const unsigned char *)s + *offset;
-    if (*p == '\0') {
-        return false;
-    }
-
-    uint32_t cp = 0;
-    size_t seq_len = 1U;
-    bool valid = true;
-
-    unsigned char b0 = p[0];
-    if (b0 < 0x80U) {
-        cp = b0;
-        seq_len = 1U;
-    } else if ((b0 & 0xE0U) == 0xC0U) {
-        if (b0 >= 0xC2U && (p[1] & 0xC0U) == 0x80U) {
-            cp = ((uint32_t)(b0 & 0x1FU) << 6) | (uint32_t)(p[1] & 0x3FU);
-            seq_len = 2U;
-        } else {
-            valid = false;
-        }
-    } else if ((b0 & 0xF0U) == 0xE0U) {
-        if ((p[1] & 0xC0U) == 0x80U && (p[2] & 0xC0U) == 0x80U) {
-            cp = ((uint32_t)(b0 & 0x0FU) << 12) |
-                 ((uint32_t)(p[1] & 0x3FU) << 6) |
-                 (uint32_t)(p[2] & 0x3FU);
-            if (cp >= 0x800U && !(cp >= 0xD800U && cp <= 0xDFFFU)) {
-                seq_len = 3U;
-            } else {
-                valid = false;
-            }
-        } else {
-            valid = false;
-        }
-    } else if ((b0 & 0xF8U) == 0xF0U) {
-        if (b0 <= 0xF4U &&
-            (p[1] & 0xC0U) == 0x80U &&
-            (p[2] & 0xC0U) == 0x80U &&
-            (p[3] & 0xC0U) == 0x80U) {
-            cp = ((uint32_t)(b0 & 0x07U) << 18) |
-                 ((uint32_t)(p[1] & 0x3FU) << 12) |
-                 ((uint32_t)(p[2] & 0x3FU) << 6) |
-                 (uint32_t)(p[3] & 0x3FU);
-            if (cp >= 0x10000U && cp <= 0x10FFFFU) {
-                seq_len = 4U;
-            } else {
-                valid = false;
-            }
-        } else {
-            valid = false;
-        }
-    } else {
-        valid = false;
-    }
-
-    *offset += seq_len;
-    *out_cp = cp;
-    *out_valid = valid;
-    return true;
-}
-
-static bool is_disallowed_cp(uint32_t cp) {
-    if (cp < 0x20U || cp == 0x7FU) {
-        return true;
-    }
-    if (cp >= 0x80U && cp <= 0x9FU) {
-        return true;
-    }
-    if ((cp >= 0x202AU && cp <= 0x202EU) || (cp >= 0x2066U && cp <= 0x2069U)) {
-        return true;
-    }
-    return false;
-}
-
 static size_t cp_display_width(uint32_t cp, bool valid) {
-    if (!valid || is_disallowed_cp(cp)) {
+    if (!valid || vault_is_disallowed_cp(cp)) {
         return 1U;
     }
     if (cp >= 0x20U && cp <= 0x7EU) {
@@ -272,7 +184,7 @@ static size_t sanitized_display_width(const char *s) {
     uint32_t cp = 0;
     bool valid = false;
 
-    while (utf8_next_cp(s, &off, &cp, &valid)) {
+    while (vault_utf8_next_cp(s, &off, &cp, &valid)) {
         total += cp_display_width(cp, valid);
     }
     return total;
@@ -288,10 +200,10 @@ static void print_sanitized(const char *s) {
 
     while (true) {
         size_t prev = off;
-        if (!utf8_next_cp(s, &off, &cp, &valid)) {
+        if (!vault_utf8_next_cp(s, &off, &cp, &valid)) {
             break;
         }
-        if (!valid || is_disallowed_cp(cp)) {
+        if (!valid || vault_is_disallowed_cp(cp)) {
             putchar('?');
         } else {
             fwrite(s + prev, 1U, off - prev, stdout);
@@ -320,14 +232,14 @@ static void print_utf8_col(const char *s, size_t col_width) {
 
     while (true) {
         size_t prev = off;
-        if (!utf8_next_cp(s, &off, &cp, &valid)) {
+        if (!vault_utf8_next_cp(s, &off, &cp, &valid)) {
             break;
         }
         size_t w = cp_display_width(cp, valid);
         if (used + w > limit) {
             break;
         }
-        if (!valid || is_disallowed_cp(cp)) {
+        if (!valid || vault_is_disallowed_cp(cp)) {
             putchar('?');
         } else {
             fwrite(s + prev, 1U, off - prev, stdout);
@@ -398,7 +310,7 @@ static InputStatus read_line(char *buf, size_t size) {
         crypto_wipe(buf, size);
         return INPUT_ERROR;
     }
-    if (buf_has_ctrl(buf, idx)) {
+    if (vault_buf_has_ctrl(buf, idx)) {
         crypto_wipe(buf, size);
         return INPUT_INVALID_CHAR;
     }
@@ -513,7 +425,7 @@ static InputStatus read_line(char *buf, size_t size) {
         return INPUT_ERROR;
     }
 
-    if (buf_has_ctrl(buf, idx)) {
+    if (vault_buf_has_ctrl(buf, idx)) {
         crypto_wipe(buf, size);
         return INPUT_INVALID_CHAR;
     }
@@ -639,248 +551,15 @@ static bool report_bad_input(InputStatus status, const char *label, size_t max_c
     return true;
 }
 
-static bool parse_nonneg_int(const char *str, int max_val, int *out_val) {
-    if (!str || str[0] < '0' || str[0] > '9' || !out_val) {
-        return false;
-    }
-    errno = 0;
-    char *endptr = NULL;
-    long val = strtol(str, &endptr, 10);
-    if (errno != 0 || endptr == str || *endptr != '\0' || val < 0 || val > (long)max_val) {
-        return false;
-    }
-    *out_val = (int)val;
-    return true;
-}
-
-static bool parse_entry_id(const char *str, int64_t *out_id) {
-    if (!str || str[0] < '0' || str[0] > '9' || !out_id) {
-        return false;
-    }
-    errno = 0;
-    char *endptr = NULL;
-    long long val = strtoll(str, &endptr, 10);
-    if (errno != 0 || endptr == str || *endptr != '\0' || val <= 0) {
-        return false;
-    }
-    *out_id = (int64_t)val;
-    return true;
-}
-
-#ifndef _WIN32
-typedef enum {
-    CLIP_NONE = 0,
-    CLIP_WL_COPY,
-    CLIP_XCLIP
-} ClipBackend;
-
-static bool cmd_in_path(const char *cmd) {
-    const char *path_env = getenv("PATH");
-    if (!path_env || path_env[0] == '\0') {
-        return false;
-    }
-
-    size_t cmd_len = strlen(cmd);
-    const char *p = path_env;
-    while (*p != '\0') {
-        const char *colon = strchr(p, ':');
-        size_t dir_len = colon ? (size_t)(colon - p) : strlen(p);
-        if (dir_len > 0 && dir_len + 1U + cmd_len + 1U <= PATH_MAX) {
-            char full[PATH_MAX];
-            memcpy(full, p, dir_len);
-            full[dir_len] = '/';
-            memcpy(full + dir_len + 1U, cmd, cmd_len + 1U);
-            if (access(full, X_OK) == 0) {
-                return true;
-            }
-        }
-        if (!colon) {
-            break;
-        }
-        p = colon + 1;
-    }
-    return false;
-}
-
-static ClipBackend detect_clipboard_backend(void) {
-    const char *wayland = getenv("WAYLAND_DISPLAY");
-    if (wayland && wayland[0] != '\0' && cmd_in_path("wl-copy")) {
-        return CLIP_WL_COPY;
-    }
-    const char *x11 = getenv("DISPLAY");
-    if (x11 && x11[0] != '\0' && cmd_in_path("xclip")) {
-        return CLIP_XCLIP;
-    }
-    return CLIP_NONE;
-}
-
-static void reap_clip_cleaner(bool kill_existing) {
-    if (g_clip_cleaner_pid <= 0) {
-        return;
-    }
-    if (kill_existing) {
-        (void)kill(g_clip_cleaner_pid, SIGTERM);
-        while (waitpid(g_clip_cleaner_pid, NULL, 0) < 0 && errno == EINTR) {
-        }
-        g_clip_cleaner_pid = -1;
-    } else {
-        pid_t rc = waitpid(g_clip_cleaner_pid, NULL, WNOHANG);
-        if (rc == g_clip_cleaner_pid || (rc < 0 && errno == ECHILD)) {
-            g_clip_cleaner_pid = -1;
-        }
-    }
-}
-
-static void reset_child_fds_and_signals(void) {
-    struct sigaction sa_dfl;
-    memset(&sa_dfl, 0, sizeof(sa_dfl));
-    sa_dfl.sa_handler = SIG_DFL;
-    (void)sigaction(SIGPIPE, &sa_dfl, NULL);
-    (void)sigaction(SIGINT, &sa_dfl, NULL);
-    (void)sigaction(SIGTERM, &sa_dfl, NULL);
-    (void)sigaction(SIGHUP, &sa_dfl, NULL);
-
-    sigset_t empty;
-    sigemptyset(&empty);
-    (void)sigprocmask(SIG_SETMASK, &empty, NULL);
-}
-
-static void close_fds_from(int min_fd) {
-    long max_fd = sysconf(_SC_OPEN_MAX);
-    if (max_fd < 0 || max_fd > 4096) {
-        max_fd = 4096;
-    }
-    for (int fd = min_fd; fd < (int)max_fd; fd++) {
-        (void)close(fd);
-    }
-}
-
-static bool write_all_fd(int fd, const char *buf, size_t len) {
-    size_t written = 0;
-    while (written < len) {
-        ssize_t n = write(fd, buf + written, len - written);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        written += (size_t)n;
-    }
-    return true;
-}
-
-static bool clipboard_copy_secret(const char *secret) {
-    ClipBackend backend = detect_clipboard_backend();
-    if (backend == CLIP_NONE) {
-        return false;
-    }
-
-    reap_clip_cleaner(true);
-
-    int pipefd[2];
-    if (pipe(pipefd) != 0) {
-        return false;
-    }
-    (void)fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
-    (void)fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return false;
-    }
-
-    if (pid == 0) {
-        reset_child_fds_and_signals();
-        if (dup2(pipefd[0], STDIN_FILENO) < 0) {
-            _exit(127);
-        }
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            (void)dup2(devnull, STDOUT_FILENO);
-            (void)dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) {
-                close(devnull);
-            }
-        }
-        close_fds_from(STDERR_FILENO + 1);
-
-        if (backend == CLIP_WL_COPY) {
-            char *argv[] = {"wl-copy", NULL};
-            execvp(argv[0], argv);
-        } else {
-            char *argv[] = {"xclip", "-selection", "clipboard", "-in", NULL};
-            execvp(argv[0], argv);
-        }
-        _exit(127);
-    }
-
-    close(pipefd[0]);
-    bool wrote = write_all_fd(pipefd[1], secret, strlen(secret));
-    close(pipefd[1]);
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            return false;
-        }
-    }
-    if (!wrote || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        return false;
-    }
-
-    pid_t cleaner = fork();
-    if (cleaner == 0) {
-        reset_child_fds_and_signals();
-        (void)setsid();
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            (void)dup2(devnull, STDIN_FILENO);
-            (void)dup2(devnull, STDOUT_FILENO);
-            (void)dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) {
-                close(devnull);
-            }
-        }
-        close_fds_from(STDERR_FILENO + 1);
-
-        const char *clear_cmd = (backend == CLIP_WL_COPY)
-            ? "sleep 30 && wl-copy --clear >/dev/null 2>&1"
-            : "sleep 30 && xclip -selection clipboard -in </dev/null >/dev/null 2>&1";
-        execl("/bin/sh", "sh", "-c", clear_cmd, (char *)NULL);
-        _exit(127);
-    }
-
-    if (cleaner > 0) {
-        g_clip_cleaner_pid = cleaner;
-    }
-    return true;
-}
-
-static bool clipboard_available(void) {
-    return detect_clipboard_backend() != CLIP_NONE;
-}
-#else
-static void reap_clip_cleaner(bool kill_existing) {
-    (void)kill_existing;
-}
-
-static bool clipboard_copy_secret(const char *secret) {
-    (void)secret;
-    return false;
-}
-
-static bool clipboard_available(void) {
-    return false;
-}
-#endif
-
-static bool present_secret_password(const char *password) {
+static bool present_entry_actions(const char *password, const char *totp_code) {
     if (clipboard_available()) {
-        printf("Password action: [c] Copy to clipboard (auto-clears in %ds)  [r] Reveal  [Enter] Skip: ",
-               CLIPBOARD_CLEAR_SEC);
+        if (totp_code) {
+            printf("Action: [c] Copy password  [t] Copy TOTP  [r] Reveal password  [Enter] Skip (auto-clears in %ds): ",
+                   CLIPBOARD_CLEAR_SEC);
+        } else {
+            printf("Password action: [c] Copy to clipboard (auto-clears in %ds)  [r] Reveal  [Enter] Skip: ",
+                   CLIPBOARD_CLEAR_SEC);
+        }
         fflush(stdout);
 
         char choice[8];
@@ -908,6 +587,15 @@ static bool present_secret_password(const char *password) {
             }
             return true;
         }
+        if (totp_code && (choice[0] == 't' || choice[0] == 'T')) {
+            if (clipboard_copy_secret(totp_code)) {
+                printf("TOTP code copied to clipboard (will auto-clear in %d seconds).\n",
+                       CLIPBOARD_CLEAR_SEC);
+            } else {
+                printf("Clipboard copy failed.\n");
+            }
+            return true;
+        }
         if (choice[0] == 'r' || choice[0] == 'R') {
             printf("Password: ");
             print_sanitized(password);
@@ -929,6 +617,46 @@ static bool present_secret_password(const char *password) {
         printf("\n");
     }
     return true;
+}
+
+static bool present_secret_password(const char *password) {
+    return present_entry_actions(password, NULL);
+}
+
+static bool prompt_totp_spec(char *out_totp, size_t out_cap, bool *out_keep_running) {
+    char *raw = sodium_malloc(512U);
+    if (!raw) {
+        fprintf(stderr, "Error: out of locked memory.\n");
+        return false;
+    }
+    memset(raw, 0, 512U);
+
+    for (;;) {
+        InputStatus st = read_password("TOTP secret or otpauth:// URI (optional, Enter to skip): ",
+                                       raw,
+                                       512U);
+        if (st != INPUT_OK) {
+            *out_keep_running = report_bad_input(st, "TOTP", 511U);
+            if (!*out_keep_running) {
+                free_secret(raw);
+                return false;
+            }
+            crypto_wipe(raw, 512U);
+            continue;
+        }
+        if (raw[0] == '\0') {
+            out_totp[0] = '\0';
+            free_secret(raw);
+            return true;
+        }
+        if (!totp_normalize_spec(raw, out_totp, out_cap)) {
+            crypto_wipe(raw, 512U);
+            printf("Invalid TOTP secret or otpauth:// URI. Try again or press Enter to skip.\n");
+            continue;
+        }
+        free_secret(raw);
+        return true;
+    }
 }
 
 static bool handle_add(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
@@ -999,6 +727,10 @@ static bool handle_add(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
         goto cleanup;
     }
 
+    if (!prompt_totp_spec(entry->totp, sizeof(entry->totp), &keep_running)) {
+        goto cleanup;
+    }
+
     int64_t new_id = 0;
     bool saved = db_add_entry(db, dek, entry, &new_id);
     if (saved) {
@@ -1021,6 +753,21 @@ cleanup:
     return keep_running;
 }
 
+static void print_summary_table(const VaultSummary *list, size_t count) {
+    printf("\n%-5s | %-22s | %-24s | %s\n", "ID", "Title", "Username", "URL");
+    printf("------+------------------------+--------------------------+--------------------\n");
+    for (size_t i = 0; i < count; i++) {
+        printf("%-5" PRId64 " | ", list[i].id);
+        print_utf8_col(list[i].title, 22U);
+        printf(" | ");
+        print_utf8_col(list[i].username, 24U);
+        printf(" | ");
+        print_sanitized(list[i].url);
+        printf("\n");
+    }
+    printf("\n");
+}
+
 static bool handle_list(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN], const char *filter) {
     VaultSummary *list = NULL;
     size_t count = 0;
@@ -1037,18 +784,7 @@ static bool handle_list(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN], const cha
         return g_term_signal == 0;
     }
 
-    printf("\n%-5s | %-22s | %-24s | %s\n", "ID", "Title", "Username", "URL");
-    printf("------+------------------------+--------------------------+--------------------\n");
-    for (size_t i = 0; i < count; i++) {
-        printf("%-5" PRId64 " | ", list[i].id);
-        print_utf8_col(list[i].title, 22U);
-        printf(" | ");
-        print_utf8_col(list[i].username, 24U);
-        printf(" | ");
-        print_sanitized(list[i].url);
-        printf("\n");
-    }
-    printf("\n");
+    print_summary_table(list, count);
 
     crypto_wipe(list, count * sizeof(VaultSummary));
     free(list);
@@ -1065,7 +801,7 @@ static bool handle_view(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
     }
 
     int64_t id = 0;
-    if (!parse_entry_id(id_buf, &id)) {
+    if (!vault_parse_entry_id(id_buf, &id)) {
         printf("Invalid entry ID.\n");
         return true;
     }
@@ -1103,9 +839,31 @@ static bool handle_view(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
         print_sanitized(entry->notes);
         printf("\n");
     }
+
+    char totp_code[16];
+    memset(totp_code, 0, sizeof(totp_code));
+    bool has_totp_code = false;
+    if (entry->totp[0] != '\0') {
+        uint32_t rem_sec = 0;
+        time_t now = time(NULL);
+        if (now >= 0 && totp_generate(entry->totp, (int64_t)now, totp_code, sizeof(totp_code), &rem_sec)) {
+            size_t clen = strlen(totp_code);
+            if (clen == 6U) {
+                printf("TOTP:     %.3s %.3s (%us left)\n", totp_code, totp_code + 3U, rem_sec);
+            } else if (clen == 8U) {
+                printf("TOTP:     %.4s %.4s (%us left)\n", totp_code, totp_code + 4U, rem_sec);
+            } else {
+                printf("TOTP:     %s (%us left)\n", totp_code, rem_sec);
+            }
+            has_totp_code = true;
+        } else {
+            printf("TOTP:     [invalid TOTP configuration]\n");
+        }
+    }
     printf("----------------\n");
 
-    keep_running = present_secret_password(entry->password);
+    keep_running = present_entry_actions(entry->password, has_totp_code ? totp_code : NULL);
+    crypto_wipe(totp_code, sizeof(totp_code));
 
 cleanup:
     free_secret(entry);
@@ -1148,7 +906,7 @@ static bool handle_edit(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
     }
 
     int64_t id = 0;
-    if (!parse_entry_id(id_buf, &id)) {
+    if (!vault_parse_entry_id(id_buf, &id)) {
         printf("Invalid entry ID.\n");
         return true;
     }
@@ -1214,6 +972,29 @@ static bool handle_edit(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
         goto cleanup;
     }
 
+    if (cur->totp[0] == '\0') {
+        if (!prompt_totp_spec(upd->totp, sizeof(upd->totp), &keep_running)) {
+            goto cleanup;
+        }
+    } else {
+        printf("TOTP is configured. [k] Keep  [u] Update  [c] Clear: ");
+        fflush(stdout);
+        st = read_line(choice, sizeof(choice));
+        if (st != INPUT_OK) {
+            keep_running = report_bad_input(st, "Choice", sizeof(choice) - 1U);
+            goto cleanup;
+        }
+        if (choice[0] == 'u' || choice[0] == 'U') {
+            if (!prompt_totp_spec(upd->totp, sizeof(upd->totp), &keep_running)) {
+                goto cleanup;
+            }
+        } else if (choice[0] == 'c' || choice[0] == 'C') {
+            upd->totp[0] = '\0';
+        } else {
+            memcpy(upd->totp, cur->totp, sizeof(upd->totp));
+        }
+    }
+
     bool updated = false;
     if (db_update_entry(db, dek, upd, &updated) && updated) {
         printf("Updated entry #%" PRId64 " ('", upd->id);
@@ -1242,7 +1023,7 @@ static bool handle_delete(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
     }
 
     int64_t id = 0;
-    if (!parse_entry_id(id_buf, &id)) {
+    if (!vault_parse_entry_id(id_buf, &id)) {
         printf("Invalid entry ID.\n");
         return true;
     }
@@ -1293,15 +1074,18 @@ cleanup:
     return keep_running && g_term_signal == 0 && !g_timed_out;
 }
 
-static bool prompt_new_master_password(char *pass1,
-                                       char *pass2,
-                                       size_t cap,
-                                       bool *out_stream_abort) {
+static bool prompt_confirmed_password(const char *prompt1,
+                                      const char *prompt2,
+                                      const char *label,
+                                      char *pass1,
+                                      char *pass2,
+                                      size_t cap,
+                                      bool *out_stream_abort) {
     *out_stream_abort = false;
     for (int attempt = 0; attempt < MAX_UNLOCK_ATTEMPTS; attempt++) {
-        InputStatus st1 = read_password("Set master password: ", pass1, cap);
+        InputStatus st1 = read_password(prompt1, pass1, cap);
         if (st1 != INPUT_OK) {
-            if (!report_bad_input(st1, "Master password", cap - 1U)) {
+            if (!report_bad_input(st1, label, cap - 1U)) {
                 *out_stream_abort = true;
                 return false;
             }
@@ -1310,15 +1094,15 @@ static bool prompt_new_master_password(char *pass1,
         }
 
         if (strlen(pass1) < MIN_MASTER_PASS_LEN) {
-            printf("Master password must be at least %u characters.\n", MIN_MASTER_PASS_LEN);
+            printf("%s must be at least %u characters.\n", label, MIN_MASTER_PASS_LEN);
             crypto_wipe(pass1, cap);
             continue;
         }
 
-        InputStatus st2 = read_password("Confirm master password: ", pass2, cap);
+        InputStatus st2 = read_password(prompt2, pass2, cap);
         if (st2 != INPUT_OK) {
             crypto_wipe(pass1, cap);
-            if (!report_bad_input(st2, "Master password", cap - 1U)) {
+            if (!report_bad_input(st2, label, cap - 1U)) {
                 *out_stream_abort = true;
                 return false;
             }
@@ -1336,8 +1120,21 @@ static bool prompt_new_master_password(char *pass1,
         return true;
     }
 
-    printf("Too many failed master password attempts.\n");
+    printf("Too many failed password attempts.\n");
     return false;
+}
+
+static bool prompt_new_master_password(char *pass1,
+                                       char *pass2,
+                                       size_t cap,
+                                       bool *out_stream_abort) {
+    return prompt_confirmed_password("Set master password: ",
+                                     "Confirm master password: ",
+                                     "Master password",
+                                     pass1,
+                                     pass2,
+                                     cap,
+                                     out_stream_abort);
 }
 
 static bool handle_change_master_password(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
@@ -1382,166 +1179,269 @@ cleanup:
     return keep_running && g_term_signal == 0 && !g_timed_out;
 }
 
-#ifndef _WIN32
-static bool ensure_dir_exists(const char *path, bool enforce_private_0700) {
-    struct stat st;
-    if (lstat(path, &st) == 0) {
-        if (!S_ISDIR(st.st_mode)) {
-            fprintf(stderr, "Fatal: '%s' exists and is not a directory.\n", path);
-            return false;
+static bool exec_export_backup(sqlite3 *db,
+                               const uint8_t dek[VAULT_KEY_LEN],
+                               const char *path,
+                               bool *out_stream_abort,
+                               bool *out_success) {
+    *out_stream_abort = false;
+    *out_success = false;
+
+    char *pass1 = sodium_malloc(MAX_PASS_LEN);
+    char *pass2 = sodium_malloc(MAX_PASS_LEN);
+    if (!pass1 || !pass2) {
+        fprintf(stderr, "Error: out of locked memory.\n");
+        free_secret(pass1);
+        free_secret(pass2);
+        return true;
+    }
+    memset(pass1, 0, MAX_PASS_LEN);
+    memset(pass2, 0, MAX_PASS_LEN);
+
+    bool keep_running = true;
+    if (!prompt_confirmed_password("Set backup password: ",
+                                    "Confirm backup password: ",
+                                    "Backup password",
+                                    pass1,
+                                    pass2,
+                                    MAX_PASS_LEN,
+                                    out_stream_abort)) {
+        keep_running = !(*out_stream_abort) && g_term_signal == 0 && !g_timed_out;
+        goto cleanup;
+    }
+
+    printf("Encrypting backup with Argon2id...\n");
+    size_t exported = 0;
+    char err[256];
+    err[0] = '\0';
+    if (transfer_export_cpass(db, dek, path, pass1, &exported, err, sizeof(err))) {
+        printf("Exported %zu entr%s to '", exported, exported == 1U ? "y" : "ies");
+        print_sanitized(path);
+        printf("'.\n");
+        *out_success = true;
+    } else {
+        fprintf(stderr, "Export failed: ");
+        print_sanitized(err[0] != '\0' ? err : "unknown error");
+        fprintf(stderr, "\n");
+    }
+
+cleanup:
+    free_secret(pass2);
+    free_secret(pass1);
+    return keep_running && g_term_signal == 0 && !g_timed_out;
+}
+
+static bool handle_export(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
+    char path[4096];
+    printf("Backup output path (.cpass): ");
+    fflush(stdout);
+    InputStatus st = read_line(path, sizeof(path));
+    if (st != INPUT_OK) {
+        return report_bad_input(st, "Output path", sizeof(path) - 1U);
+    }
+    if (path[0] == '\0') {
+        printf("Export cancelled.\n");
+        return true;
+    }
+
+    bool stream_abort = false;
+    bool success = false;
+    (void)success;
+    return exec_export_backup(db, dek, path, &stream_abort, &success);
+}
+
+static bool exec_import_file(sqlite3 *db,
+                             const uint8_t dek[VAULT_KEY_LEN],
+                             bool is_csv,
+                             const char *path,
+                             bool *out_stream_abort,
+                             bool *out_success) {
+    *out_stream_abort = false;
+    *out_success = false;
+
+    TransferStats stats = {0, 0};
+    char err[256];
+    err[0] = '\0';
+
+    if (!is_csv) {
+        char *pass = sodium_malloc(MAX_PASS_LEN);
+        if (!pass) {
+            fprintf(stderr, "Error: out of locked memory.\n");
+            return true;
+        }
+        memset(pass, 0, MAX_PASS_LEN);
+
+        InputStatus st = read_password("Backup password: ", pass, MAX_PASS_LEN);
+        if (st != INPUT_OK) {
+            bool keep = report_bad_input(st, "Backup password", MAX_PASS_LEN - 1U);
+            *out_stream_abort = !keep;
+            free_secret(pass);
+            return keep && g_term_signal == 0 && !g_timed_out;
+        }
+
+        printf("Decrypting and importing backup...\n");
+        bool ok = transfer_import_cpass(db, dek, path, pass, &stats, err, sizeof(err));
+        free_secret(pass);
+
+        if (ok) {
+            printf("Imported %zu entr%s (%zu skipped).\n",
+                   stats.imported,
+                   stats.imported == 1U ? "y" : "ies",
+                   stats.skipped);
+            *out_success = true;
+        } else {
+            fprintf(stderr, "Import failed: ");
+            print_sanitized(err[0] != '\0' ? err : "unknown error");
+            fprintf(stderr, "\n");
         }
     } else {
-        if (errno != ENOENT) {
-            fprintf(stderr, "Fatal: cannot access '%s': %s\n", path, strerror(errno));
-            return false;
-        }
-        if (mkdir(path, 0700) != 0 && errno != EEXIST) {
-            fprintf(stderr, "Fatal: failed to create directory '%s': %s\n", path, strerror(errno));
-            return false;
+        if (transfer_import_csv(db, dek, path, &stats, err, sizeof(err))) {
+            printf("Imported %zu entr%s (%zu skipped).\n",
+                   stats.imported,
+                   stats.imported == 1U ? "y" : "ies",
+                   stats.skipped);
+            printf("WARNING: Plaintext CSV files expose unencrypted passwords. Securely delete '");
+            print_sanitized(path);
+            printf("' now.\n");
+            *out_success = true;
+        } else {
+            fprintf(stderr, "CSV import failed: ");
+            print_sanitized(err[0] != '\0' ? err : "unknown error");
+            fprintf(stderr, "\n");
         }
     }
 
-    if (enforce_private_0700) {
-        int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-        if (fd < 0) {
-            fprintf(stderr, "Fatal: cannot open vault directory '%s': %s\n", path, strerror(errno));
-            return false;
-        }
-        if (fstat(fd, &st) != 0) {
-            close(fd);
-            return false;
-        }
-        if (st.st_uid != getuid()) {
-            fprintf(stderr, "Fatal: vault directory '%s' is not owned by current user.\n", path);
-            close(fd);
-            return false;
-        }
-        if ((st.st_mode & 0777) != 0700 && fchmod(fd, 0700) != 0) {
-            fprintf(stderr, "Fatal: failed to enforce 0700 on '%s': %s\n", path, strerror(errno));
-            close(fd);
-            return false;
-        }
-        close(fd);
-    }
-    return true;
+    return g_term_signal == 0 && !g_timed_out;
 }
 
-static bool mkdir_p_parents(const char *dir_path) {
-    char tmp[PATH_MAX];
-    size_t len = strlen(dir_path);
-    if (len == 0 || len >= sizeof(tmp)) {
-        return false;
+static bool handle_import(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN]) {
+    char fmt[16];
+    printf("Import format ([1] Encrypted .cpass  [2] Plaintext CSV): ");
+    fflush(stdout);
+    InputStatus st = read_line(fmt, sizeof(fmt));
+    if (st != INPUT_OK) {
+        return report_bad_input(st, "Format", sizeof(fmt) - 1U);
     }
-    memcpy(tmp, dir_path, len + 1U);
 
-    for (size_t i = 1U; i < len; i++) {
-        if (tmp[i] == '/') {
-            tmp[i] = '\0';
-            if (!ensure_dir_exists(tmp, false)) {
-                return false;
-            }
-            tmp[i] = '/';
-        }
+    bool is_cpass = (strcmp(fmt, "1") == 0 || strcmp(fmt, "cpass") == 0 || strcmp(fmt, "CPASS") == 0);
+    bool is_csv = (strcmp(fmt, "2") == 0 || strcmp(fmt, "csv") == 0 || strcmp(fmt, "CSV") == 0);
+    if (!is_cpass && !is_csv) {
+        printf("Unknown import format.\n");
+        return true;
     }
-    return ensure_dir_exists(tmp, false);
+
+    char path[4096];
+    printf("Input file path: ");
+    fflush(stdout);
+    st = read_line(path, sizeof(path));
+    if (st != INPUT_OK) {
+        return report_bad_input(st, "Input path", sizeof(path) - 1U);
+    }
+    if (path[0] == '\0') {
+        printf("Import cancelled.\n");
+        return true;
+    }
+
+    bool stream_abort = false;
+    bool success = false;
+    (void)success;
+    return exec_import_file(db, dek, is_csv, path, &stream_abort, &success);
 }
 
-static bool resolve_default_vault_path(char *out_path, size_t cap) {
-    char base_dir[PATH_MAX];
-    const char *xdg = getenv("XDG_DATA_HOME");
+typedef enum {
+    CMD_INTERACTIVE = 0,
+    CMD_GEN,
+    CMD_GET,
+    CMD_TOTP,
+    CMD_EXPORT,
+    CMD_IMPORT
+} CliCommand;
 
-    if (xdg && xdg[0] == '/') {
-        int n = snprintf(base_dir, sizeof(base_dir), "%s", xdg);
-        if (n < 0 || (size_t)n >= sizeof(base_dir)) {
-            fprintf(stderr, "Fatal: XDG_DATA_HOME path too long.\n");
+typedef enum {
+    IMPORT_FMT_AUTO = 0,
+    IMPORT_FMT_CPASS,
+    IMPORT_FMT_CSV
+} CliImportFmt;
+
+typedef struct {
+    CliCommand   cmd;
+    const char  *vault_override;
+    bool         show_help;
+    bool         reveal;
+    int          gen_len;
+    const char  *target;
+    CliImportFmt import_fmt;
+} CliOptions;
+
+static bool ascii_streq_ci(const char *a, const char *b) {
+    while (*a != '\0' && *b != '\0') {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = (unsigned char)(ca + ('a' - 'A'));
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = (unsigned char)(cb + ('a' - 'A'));
+        }
+        if (ca != cb) {
             return false;
         }
-    } else {
-        const char *home = getenv("HOME");
-        if (!home || home[0] == '\0') {
-            struct passwd *pw = getpwuid(getuid());
-            home = pw ? pw->pw_dir : NULL;
-        }
-        if (!home || home[0] != '/') {
-            fprintf(stderr, "Fatal: cannot resolve HOME directory for vault storage.\n");
-            return false;
-        }
-        int n = snprintf(base_dir, sizeof(base_dir), "%s/.local/share", home);
-        if (n < 0 || (size_t)n >= sizeof(base_dir)) {
-            fprintf(stderr, "Fatal: HOME path too long.\n");
-            return false;
-        }
+        a++;
+        b++;
     }
-
-    size_t base_len = strlen(base_dir);
-    while (base_len > 1U && base_dir[base_len - 1U] == '/') {
-        base_dir[--base_len] = '\0';
-    }
-
-    if (!mkdir_p_parents(base_dir)) {
-        return false;
-    }
-
-    char app_dir[PATH_MAX];
-    int n_dir = snprintf(app_dir, sizeof(app_dir), "%s/cpass", base_dir);
-    if (n_dir < 0 || (size_t)n_dir >= sizeof(app_dir)) {
-        fprintf(stderr, "Fatal: vault directory path too long.\n");
-        return false;
-    }
-    if (!ensure_dir_exists(app_dir, true)) {
-        return false;
-    }
-
-    int n_file = snprintf(out_path, cap, "%s/vault.db", app_dir);
-    if (n_file < 0 || (size_t)n_file >= cap) {
-        fprintf(stderr, "Fatal: vault file path too long.\n");
-        return false;
-    }
-    return true;
+    return *a == *b;
 }
-#else
-static bool resolve_default_vault_path(char *out_path, size_t cap) {
-    const char *local_app = getenv("LOCALAPPDATA");
-    if (local_app && local_app[0] != '\0') {
-        char app_dir[1024];
-        int nd = snprintf(app_dir, sizeof(app_dir), "%s\\cpass", local_app);
-        if (nd > 0 && (size_t)nd < sizeof(app_dir)) {
-            (void)_mkdir(app_dir);
-            int nf = snprintf(out_path, cap, "%s\\vault.db", app_dir);
-            return nf > 0 && (size_t)nf < cap;
-        }
+
+static bool ends_with_ci(const char *s, const char *suffix) {
+    size_t slen = strlen(s);
+    size_t suflen = strlen(suffix);
+    if (slen < suflen) {
+        return false;
     }
-    int nf = snprintf(out_path, cap, "vault.db");
-    return nf > 0 && (size_t)nf < cap;
+    return ascii_streq_ci(s + (slen - suflen), suffix);
 }
-#endif
 
 static void print_usage(const char *prog) {
-    printf("Usage: %s [--vault <path>] [--timeout <seconds>] [--help]\n", prog);
+    printf("Usage:\n");
+    printf("  %s [OPTIONS]                       Launch interactive vault session\n", prog);
+    printf("  %s gen [length] [--reveal]         Generate random password (%d..%d, default %d)\n",
+           prog, GEN_PASS_MIN, GEN_PASS_MAX, GEN_PASS_DEFAULT);
+    printf("  %s get <query> [--reveal]          Copy (or reveal) password for single match\n", prog);
+    printf("  %s totp <query> [--reveal]         Copy (or reveal) TOTP code for single match\n", prog);
+    printf("  %s export <file>                   Export encrypted .cpass backup\n", prog);
+    printf("  %s import <file> [--format cpass|csv]\n", prog);
+    printf("                                     Import encrypted .cpass backup or plaintext CSV\n\n");
+    printf("Options:\n");
     printf("  --vault <path>       Path to vault database (default: $XDG_DATA_HOME/cpass/vault.db)\n");
     printf("  --timeout <seconds>  Idle auto-lock timeout in seconds (0 disables, default: %d)\n",
            DEFAULT_IDLE_TIMEOUT_SEC);
+    printf("  --reveal             Print generated/fetched secret to stdout instead of clipboard\n");
+    printf("  --format <type>      Import format: cpass or csv (auto-detected from .csv extension)\n");
+    printf("  -h, --help           Show this help message and exit\n");
 }
 
-static bool parse_cli_args(int argc,
-                           char **argv,
-                           const char **out_vault_override,
-                           bool *out_show_help) {
-    *out_vault_override = NULL;
-    *out_show_help = false;
+static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
+    memset(out_opts, 0, sizeof(*out_opts));
+    out_opts->cmd = CMD_INTERACTIVE;
+    out_opts->gen_len = GEN_PASS_DEFAULT;
+    out_opts->import_fmt = IMPORT_FMT_AUTO;
 
     const char *env_timeout = getenv("CPASS_TIMEOUT");
     if (env_timeout && env_timeout[0] != '\0') {
         int val = 0;
-        if (parse_nonneg_int(env_timeout, MAX_IDLE_TIMEOUT_SEC, &val)) {
+        if (vault_parse_nonneg_int(env_timeout, MAX_IDLE_TIMEOUT_SEC, &val)) {
             g_idle_timeout_sec = val;
         }
     }
 
+    const char *pos[4];
+    size_t pos_count = 0;
+    bool has_format_flag = false;
+
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
-            *out_show_help = true;
+            out_opts->show_help = true;
             return true;
         }
         if (strcmp(arg, "--vault") == 0) {
@@ -1549,16 +1449,16 @@ static bool parse_cli_args(int argc,
                 fprintf(stderr, "Option --vault requires a non-empty path.\n");
                 return false;
             }
-            *out_vault_override = argv[++i];
+            out_opts->vault_override = argv[++i];
         } else if (strncmp(arg, "--vault=", 8) == 0) {
             if (arg[8] == '\0') {
                 fprintf(stderr, "Option --vault= requires a non-empty path.\n");
                 return false;
             }
-            *out_vault_override = arg + 8;
+            out_opts->vault_override = arg + 8;
         } else if (strcmp(arg, "--timeout") == 0) {
             int val = 0;
-            if (i + 1 >= argc || !parse_nonneg_int(argv[i + 1], MAX_IDLE_TIMEOUT_SEC, &val)) {
+            if (i + 1 >= argc || !vault_parse_nonneg_int(argv[i + 1], MAX_IDLE_TIMEOUT_SEC, &val)) {
                 fprintf(stderr, "Option --timeout requires an integer between 0 and %d.\n",
                         MAX_IDLE_TIMEOUT_SEC);
                 return false;
@@ -1567,30 +1467,286 @@ static bool parse_cli_args(int argc,
             i++;
         } else if (strncmp(arg, "--timeout=", 10) == 0) {
             int val = 0;
-            if (!parse_nonneg_int(arg + 10, MAX_IDLE_TIMEOUT_SEC, &val)) {
+            if (!vault_parse_nonneg_int(arg + 10, MAX_IDLE_TIMEOUT_SEC, &val)) {
                 fprintf(stderr, "Option --timeout= requires an integer between 0 and %d.\n",
                         MAX_IDLE_TIMEOUT_SEC);
                 return false;
             }
             g_idle_timeout_sec = val;
-        } else {
+        } else if (strcmp(arg, "--reveal") == 0) {
+            out_opts->reveal = true;
+        } else if (strcmp(arg, "--format") == 0 || strncmp(arg, "--format=", 9) == 0) {
+            const char *fval = NULL;
+            if (strncmp(arg, "--format=", 9) == 0) {
+                fval = arg + 9;
+            } else {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Option --format requires 'cpass' or 'csv'.\n");
+                    return false;
+                }
+                fval = argv[++i];
+            }
+            if (ascii_streq_ci(fval, "cpass")) {
+                out_opts->import_fmt = IMPORT_FMT_CPASS;
+            } else if (ascii_streq_ci(fval, "csv")) {
+                out_opts->import_fmt = IMPORT_FMT_CSV;
+            } else {
+                fprintf(stderr, "Invalid format '%s' (expected 'cpass' or 'csv').\n", fval);
+                return false;
+            }
+            has_format_flag = true;
+        } else if (arg[0] == '-') {
             fprintf(stderr, "Unknown option: %s\n", arg);
             return false;
+        } else {
+            if (pos_count >= sizeof(pos) / sizeof(pos[0])) {
+                fprintf(stderr, "Too many arguments.\n");
+                return false;
+            }
+            pos[pos_count++] = arg;
         }
     }
+
+    if (pos_count == 0) {
+        if (out_opts->reveal || has_format_flag) {
+            fprintf(stderr, "Flag --reveal/--format requires a subcommand.\n");
+            return false;
+        }
+        return true;
+    }
+
+    const char *sub = pos[0];
+    if (strcmp(sub, "gen") == 0) {
+        out_opts->cmd = CMD_GEN;
+        if (has_format_flag || pos_count > 2U) {
+            fprintf(stderr, "Usage: cpass gen [length] [--reveal]\n");
+            return false;
+        }
+        if (pos_count == 2U) {
+            int len = 0;
+            if (!vault_parse_nonneg_int(pos[1], GEN_PASS_MAX, &len) || len < GEN_PASS_MIN) {
+                fprintf(stderr, "Password length must be between %d and %d.\n",
+                        GEN_PASS_MIN, GEN_PASS_MAX);
+                return false;
+            }
+            out_opts->gen_len = len;
+        }
+    } else if (strcmp(sub, "get") == 0 || strcmp(sub, "totp") == 0) {
+        out_opts->cmd = (strcmp(sub, "get") == 0) ? CMD_GET : CMD_TOTP;
+        if (has_format_flag || pos_count != 2U || pos[1][0] == '\0') {
+            fprintf(stderr, "Usage: cpass %s <query> [--reveal]\n", sub);
+            return false;
+        }
+        out_opts->target = pos[1];
+    } else if (strcmp(sub, "export") == 0) {
+        out_opts->cmd = CMD_EXPORT;
+        if (out_opts->reveal || has_format_flag || pos_count != 2U || pos[1][0] == '\0') {
+            fprintf(stderr, "Usage: cpass export <file>\n");
+            return false;
+        }
+        out_opts->target = pos[1];
+    } else if (strcmp(sub, "import") == 0) {
+        out_opts->cmd = CMD_IMPORT;
+        if (out_opts->reveal || pos_count != 2U || pos[1][0] == '\0') {
+            fprintf(stderr, "Usage: cpass import <file> [--format cpass|csv]\n");
+            return false;
+        }
+        out_opts->target = pos[1];
+    } else {
+        fprintf(stderr, "Unknown subcommand: %s\n", sub);
+        return false;
+    }
+
     return true;
+}
+
+static bool resolve_single_entry(sqlite3 *db,
+                                 const uint8_t dek[VAULT_KEY_LEN],
+                                 const char *query,
+                                 VaultEntry *out_entry) {
+    int64_t exact_id = 0;
+    if (vault_parse_entry_id(query, &exact_id) && db_get_entry(db, dek, exact_id, out_entry)) {
+        return true;
+    }
+
+    VaultSummary *list = NULL;
+    size_t count = 0;
+    if (!db_list_entries(db, dek, query, &list, &count)) {
+        fprintf(stderr, "Error reading vault entries.\n");
+        return false;
+    }
+
+    if (count == 0) {
+        fprintf(stderr, "No entries match '");
+        print_sanitized(query);
+        fprintf(stderr, "'.\n");
+        free(list);
+        return false;
+    }
+
+    if (count > 1U) {
+        fprintf(stderr, "Multiple entries match '");
+        print_sanitized(query);
+        fprintf(stderr, "':\n");
+        print_summary_table(list, count);
+        crypto_wipe(list, count * sizeof(VaultSummary));
+        free(list);
+        return false;
+    }
+
+    int64_t matched_id = list[0].id;
+    crypto_wipe(list, count * sizeof(VaultSummary));
+    free(list);
+
+    if (!db_get_entry(db, dek, matched_id, out_entry)) {
+        fprintf(stderr, "Failed to decrypt matching entry #%" PRId64 ".\n", matched_id);
+        return false;
+    }
+    return true;
+}
+
+static int run_cmd_gen(const CliOptions *opts) {
+    char *gen = sodium_malloc((size_t)opts->gen_len + 1U);
+    if (!gen) {
+        fprintf(stderr, "Fatal: failed to allocate locked memory.\n");
+        return 1;
+    }
+
+    crypto_generate_password(gen, (size_t)opts->gen_len);
+    int rc = 0;
+    if (opts->reveal) {
+        printf("%s\n", gen);
+    } else if (clipboard_copy_secret(gen)) {
+        printf("Generated password copied to clipboard (will auto-clear in %d seconds).\n",
+               CLIPBOARD_CLEAR_SEC);
+    } else {
+        fprintf(stderr, "Error: clipboard unavailable or copy failed (pass --reveal to print).\n");
+        rc = 1;
+    }
+
+    free_secret(gen);
+    return rc;
+}
+
+static int run_cmd_get_or_totp(sqlite3 *db,
+                               const uint8_t dek[VAULT_KEY_LEN],
+                               const CliOptions *opts) {
+    VaultEntry *entry = sodium_malloc(sizeof(*entry));
+    if (!entry) {
+        fprintf(stderr, "Fatal: out of locked memory.\n");
+        return 1;
+    }
+    memset(entry, 0, sizeof(*entry));
+
+    int rc = 1;
+    if (!resolve_single_entry(db, dek, opts->target, entry)) {
+        goto cleanup;
+    }
+
+    if (opts->cmd == CMD_GET) {
+        if (opts->reveal) {
+            print_sanitized(entry->password);
+            printf("\n");
+            rc = 0;
+        } else if (clipboard_copy_secret(entry->password)) {
+            printf("Password for '");
+            print_sanitized(entry->title);
+            printf("' (#%" PRId64 ") copied to clipboard (will auto-clear in %d seconds).\n",
+                   entry->id, CLIPBOARD_CLEAR_SEC);
+            rc = 0;
+        } else {
+            fprintf(stderr, "Error: clipboard unavailable or copy failed (pass --reveal to print).\n");
+        }
+    } else {
+        if (entry->totp[0] == '\0') {
+            fprintf(stderr, "Entry #%" PRId64 " ('", entry->id);
+            print_sanitized(entry->title);
+            fprintf(stderr, "') has no TOTP secret configured.\n");
+            goto cleanup;
+        }
+        char code[16];
+        memset(code, 0, sizeof(code));
+        uint32_t rem_sec = 0;
+        time_t now = time(NULL);
+        if (now < 0 || !totp_generate(entry->totp, (int64_t)now, code, sizeof(code), &rem_sec)) {
+            fprintf(stderr, "Error: failed to compute TOTP code for entry #%" PRId64 ".\n", entry->id);
+            crypto_wipe(code, sizeof(code));
+            goto cleanup;
+        }
+        if (opts->reveal) {
+            printf("%s (%us left)\n", code, rem_sec);
+            rc = 0;
+        } else if (clipboard_copy_secret(code)) {
+            printf("TOTP for '");
+            print_sanitized(entry->title);
+            printf("' copied to clipboard (%us left; auto-clears in %d seconds).\n",
+                   rem_sec, CLIPBOARD_CLEAR_SEC);
+            rc = 0;
+        } else {
+            fprintf(stderr, "Error: clipboard unavailable or copy failed (pass --reveal to print).\n");
+        }
+        crypto_wipe(code, sizeof(code));
+    }
+
+cleanup:
+    free_secret(entry);
+    return rc;
+}
+
+static bool unlock_existing_vault(sqlite3 *db,
+                                  uint8_t *master_key,
+                                  char *pass1,
+                                  int *out_exit_code) {
+    bool unlocked = false;
+    for (int attempt = 0; attempt < MAX_UNLOCK_ATTEMPTS; attempt++) {
+        InputStatus st = read_password("Enter master password: ", pass1, MAX_PASS_LEN);
+        if (st != INPUT_OK) {
+            if (!report_bad_input(st, "Master password", MAX_PASS_LEN - 1U)) {
+                if (g_term_signal != 0) {
+                    *out_exit_code = 128 + (int)g_term_signal;
+                } else if (g_timed_out) {
+                    *out_exit_code = 0;
+                } else {
+                    *out_exit_code = 1;
+                }
+                return false;
+            }
+            crypto_wipe(pass1, MAX_PASS_LEN);
+            continue;
+        }
+
+        unlocked = db_unlock_vault(db, pass1, master_key);
+        crypto_wipe(pass1, MAX_PASS_LEN);
+
+        if (g_term_signal != 0) {
+            *out_exit_code = 128 + (int)g_term_signal;
+            return false;
+        }
+        if (unlocked) {
+            return true;
+        }
+
+        int remaining = MAX_UNLOCK_ATTEMPTS - attempt - 1;
+        if (remaining > 0) {
+            printf("Access denied: wrong master password (%d attempt%s remaining).\n",
+                   remaining, remaining == 1 ? "" : "s");
+        }
+    }
+
+    printf("Access denied: maximum unlock attempts exceeded.\n");
+    *out_exit_code = 1;
+    return false;
 }
 
 int main(int argc, char **argv) {
     (void)setlocale(LC_CTYPE, "");
 
-    const char *vault_override = NULL;
-    bool show_help = false;
-    if (!parse_cli_args(argc, argv, &vault_override, &show_help)) {
+    CliOptions opts;
+    if (!parse_cli_args(argc, argv, &opts)) {
         print_usage(argc > 0 ? argv[0] : "cpass");
         return 1;
     }
-    if (show_help) {
+    if (opts.show_help) {
         print_usage(argc > 0 ? argv[0] : "cpass");
         return 0;
     }
@@ -1606,10 +1762,17 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (opts.cmd == CMD_GEN) {
+        int gen_rc = run_cmd_gen(&opts);
+        cleanup_signal_pipe();
+        clipboard_reap_cleaner(false);
+        return gen_rc;
+    }
+
     char default_vault_path[4096];
-    const char *vault_path = vault_override;
+    const char *vault_path = opts.vault_override;
     if (!vault_path) {
-        if (!resolve_default_vault_path(default_vault_path, sizeof(default_vault_path))) {
+        if (!db_default_vault_path(default_vault_path, sizeof(default_vault_path))) {
             cleanup_signal_pipe();
             return 1;
         }
@@ -1626,6 +1789,14 @@ int main(int argc, char **argv) {
     bool initialized = false;
     if (!db_is_initialized(db, &initialized)) {
         fprintf(stderr, "Fatal: failed to inspect vault metadata.\n");
+        db_close(db);
+        cleanup_signal_pipe();
+        return 1;
+    }
+
+    if (!initialized && opts.cmd != CMD_INTERACTIVE) {
+        fprintf(stderr, "Vault '%s' is not initialized. Run 'cpass' interactively first to create it.\n",
+                vault_path);
         db_close(db);
         cleanup_signal_pipe();
         return 1;
@@ -1683,52 +1854,15 @@ int main(int argc, char **argv) {
         free_secret(pass2);
         pass2 = NULL;
 
-        bool unlocked = false;
-        for (int attempt = 0; attempt < MAX_UNLOCK_ATTEMPTS; attempt++) {
-            InputStatus st = read_password("Enter master password: ", pass1, MAX_PASS_LEN);
-            if (st != INPUT_OK) {
-                if (!report_bad_input(st, "Master password", MAX_PASS_LEN - 1U)) {
-                    if (g_term_signal != 0) {
-                        exit_code = 128 + (int)g_term_signal;
-                    } else if (g_timed_out) {
-                        exit_code = 0;
-                    } else {
-                        exit_code = 1;
-                    }
-                    goto shutdown;
-                }
-                crypto_wipe(pass1, MAX_PASS_LEN);
-                continue;
-            }
-
-            printf("Unlocking vault...\n");
-            unlocked = db_unlock_vault(db, pass1, master_key);
-            crypto_wipe(pass1, MAX_PASS_LEN);
-
-            if (g_term_signal != 0) {
-                exit_code = 128 + (int)g_term_signal;
-                goto shutdown;
-            }
-            if (unlocked) {
-                break;
-            }
-
-            int remaining = MAX_UNLOCK_ATTEMPTS - attempt - 1;
-            if (remaining > 0) {
-                printf("Access denied: wrong master password (%d attempt%s remaining).\n",
-                       remaining, remaining == 1 ? "" : "s");
-            }
-        }
-
+        bool ok = unlock_existing_vault(db, master_key, pass1, &exit_code);
         free_secret(pass1);
         pass1 = NULL;
-
-        if (!unlocked) {
-            printf("Access denied: maximum unlock attempts exceeded.\n");
-            exit_code = 1;
+        if (!ok) {
             goto shutdown;
         }
-        printf("Vault unlocked.\n");
+        if (opts.cmd == CMD_INTERACTIVE) {
+            printf("Vault unlocked.\n");
+        }
     }
 
     if (sodium_mprotect_readonly(master_key) != 0) {
@@ -1737,12 +1871,45 @@ int main(int argc, char **argv) {
         goto shutdown;
     }
 
+    if (opts.cmd == CMD_GET || opts.cmd == CMD_TOTP) {
+        exit_code = run_cmd_get_or_totp(db, master_key, &opts);
+        goto shutdown;
+    }
+    if (opts.cmd == CMD_EXPORT) {
+        bool stream_abort = false;
+        bool success = false;
+        (void)exec_export_backup(db, master_key, opts.target, &stream_abort, &success);
+        if (g_term_signal != 0) {
+            exit_code = 128 + (int)g_term_signal;
+        } else if (g_timed_out) {
+            exit_code = 0;
+        } else {
+            exit_code = success ? 0 : 1;
+        }
+        goto shutdown;
+    }
+    if (opts.cmd == CMD_IMPORT) {
+        bool is_csv = (opts.import_fmt == IMPORT_FMT_CSV) ||
+                      (opts.import_fmt == IMPORT_FMT_AUTO && ends_with_ci(opts.target, ".csv"));
+        bool stream_abort = false;
+        bool success = false;
+        (void)exec_import_file(db, master_key, is_csv, opts.target, &stream_abort, &success);
+        if (g_term_signal != 0) {
+            exit_code = 128 + (int)g_term_signal;
+        } else if (g_timed_out) {
+            exit_code = 0;
+        } else {
+            exit_code = success ? 0 : 1;
+        }
+        goto shutdown;
+    }
+
     for (;;) {
         if (g_term_signal != 0 || g_timed_out) {
             break;
         }
 
-        printf("\n[1] Add  [2] List  [3] Search  [4] View  [5] Edit  [6] Delete  [7] Gen password  [8] Change master password  [0] Lock & Exit\n> ");
+        printf("\n[1] Add  [2] List  [3] Search  [4] View  [5] Edit  [6] Delete  [7] Gen password  [8] Change master password  [9] Export  [10] Import  [0] Lock & Exit\n> ");
         fflush(stdout);
 
         char cmd[16];
@@ -1822,6 +1989,14 @@ int main(int argc, char **argv) {
             if (!handle_change_master_password(db, master_key)) {
                 break;
             }
+        } else if (strcmp(cmd, "9") == 0) {
+            if (!handle_export(db, master_key)) {
+                break;
+            }
+        } else if (strcmp(cmd, "10") == 0) {
+            if (!handle_import(db, master_key)) {
+                break;
+            }
         } else if (strcmp(cmd, "0") == 0) {
             break;
         } else {
@@ -1836,7 +2011,7 @@ shutdown:
     free_secret(master_key);
     db_close(db);
     cleanup_signal_pipe();
-    reap_clip_cleaner(false);
+    clipboard_reap_cleaner(false);
 
     if (sig != 0) {
         printf("\nInterrupted; vault locked and memory wiped.\n");
@@ -1848,7 +2023,7 @@ shutdown:
         return 0;
     }
 
-    if (exit_code == 0) {
+    if (opts.cmd == CMD_INTERACTIVE && exit_code == 0) {
         printf("Vault locked and memory wiped.\n");
     }
     return exit_code;

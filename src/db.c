@@ -7,17 +7,23 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <direct.h>
+#else
 #include <fcntl.h>
+#include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 #endif
 
 #define VAULT_FORMAT_VERSION 3
 #define AAD_MAX_LEN          64U
 #define ENTRY_UUID_LEN       16U
 #define META_PACKED_MAX      (3U * 4U + MAX_TITLE_LEN + MAX_USER_LEN + MAX_URL_LEN)
-#define SECRET_PACKED_MAX    (2U * 4U + MAX_PASS_LEN + MAX_NOTES_LEN)
+#define SECRET_PACKED_MAX    (3U * 4U + MAX_PASS_LEN + MAX_NOTES_LEN + MAX_TOTP_LEN)
 
 static const char CANARY_TEXT[]           = "CPASS_VALID_VAULT_V3";
 static const char AAD_DOMAIN_VERIFIER[]   = "CPASS_V3_VERIFIER";
@@ -169,6 +175,11 @@ static bool pack_secret(const VaultEntry *entry,
         crypto_wipe(out_buf, cap);
         return false;
     }
+    if (entry->totp[0] != '\0' &&
+        !pack_field(out_buf, cap, &offset, entry->totp, sizeof(entry->totp))) {
+        crypto_wipe(out_buf, cap);
+        return false;
+    }
     *out_len = offset;
     return true;
 }
@@ -221,14 +232,28 @@ static bool unpack_secret(const uint8_t *pt,
                           char *out_password,
                           size_t pass_cap,
                           char *out_notes,
-                          size_t notes_cap) {
+                          size_t notes_cap,
+                          char *out_totp,
+                          size_t totp_cap) {
+    if (totp_cap > 0) {
+        out_totp[0] = '\0';
+    }
     size_t offset = 0;
     if (!unpack_field(pt, pt_len, &offset, out_password, pass_cap) ||
-        !unpack_field(pt, pt_len, &offset, out_notes, notes_cap) ||
-        offset != pt_len) {
+        !unpack_field(pt, pt_len, &offset, out_notes, notes_cap)) {
         crypto_wipe(out_password, pass_cap);
         crypto_wipe(out_notes, notes_cap);
+        crypto_wipe(out_totp, totp_cap);
         return false;
+    }
+    /* Backward compatibility: existing v3 secret_blobs contain only [password][notes] */
+    if (offset < pt_len) {
+        if (!unpack_field(pt, pt_len, &offset, out_totp, totp_cap) || offset != pt_len) {
+            crypto_wipe(out_password, pass_cap);
+            crypto_wipe(out_notes, notes_cap);
+            crypto_wipe(out_totp, totp_cap);
+            return false;
+        }
     }
     return true;
 }
@@ -391,6 +416,127 @@ static bool verify_v3_schema(sqlite3 *db) {
 }
 
 #ifndef _WIN32
+static bool ensure_dir_exists(const char *path, bool enforce_private_0700) {
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        if (!S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "Fatal: '%s' exists and is not a directory.\n", path);
+            return false;
+        }
+    } else {
+        if (errno != ENOENT) {
+            fprintf(stderr, "Fatal: cannot access '%s': %s\n", path, strerror(errno));
+            return false;
+        }
+        if (mkdir(path, 0700) != 0 && errno != EEXIST) {
+            fprintf(stderr, "Fatal: failed to create directory '%s': %s\n", path, strerror(errno));
+            return false;
+        }
+    }
+
+    if (enforce_private_0700) {
+        int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        if (fd < 0) {
+            fprintf(stderr, "Fatal: cannot open vault directory '%s': %s\n", path, strerror(errno));
+            return false;
+        }
+        if (fstat(fd, &st) != 0) {
+            close(fd);
+            return false;
+        }
+        if (st.st_uid != getuid()) {
+            fprintf(stderr, "Fatal: vault directory '%s' is not owned by current user.\n", path);
+            close(fd);
+            return false;
+        }
+        if ((st.st_mode & 0777) != 0700 && fchmod(fd, 0700) != 0) {
+            fprintf(stderr, "Fatal: failed to enforce 0700 on '%s': %s\n", path, strerror(errno));
+            close(fd);
+            return false;
+        }
+        close(fd);
+    }
+    return true;
+}
+
+static bool mkdir_p_parents(const char *dir_path) {
+    char tmp[PATH_MAX];
+    size_t len = strlen(dir_path);
+    if (len == 0 || len >= sizeof(tmp)) {
+        return false;
+    }
+    memcpy(tmp, dir_path, len + 1U);
+
+    for (size_t i = 1U; i < len; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            if (!ensure_dir_exists(tmp, false)) {
+                return false;
+            }
+            tmp[i] = '/';
+        }
+    }
+    return ensure_dir_exists(tmp, false);
+}
+
+bool db_default_vault_path(char *out_path, size_t cap) {
+    if (!out_path || cap == 0) {
+        return false;
+    }
+
+    char base_dir[PATH_MAX];
+    const char *xdg = getenv("XDG_DATA_HOME");
+
+    if (xdg && xdg[0] == '/') {
+        int n = snprintf(base_dir, sizeof(base_dir), "%s", xdg);
+        if (n < 0 || (size_t)n >= sizeof(base_dir)) {
+            fprintf(stderr, "Fatal: XDG_DATA_HOME path too long.\n");
+            return false;
+        }
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || home[0] == '\0') {
+            struct passwd *pw = getpwuid(getuid());
+            home = pw ? pw->pw_dir : NULL;
+        }
+        if (!home || home[0] != '/') {
+            fprintf(stderr, "Fatal: cannot resolve HOME directory for vault storage.\n");
+            return false;
+        }
+        int n = snprintf(base_dir, sizeof(base_dir), "%s/.local/share", home);
+        if (n < 0 || (size_t)n >= sizeof(base_dir)) {
+            fprintf(stderr, "Fatal: HOME path too long.\n");
+            return false;
+        }
+    }
+
+    size_t base_len = strlen(base_dir);
+    while (base_len > 1U && base_dir[base_len - 1U] == '/') {
+        base_dir[--base_len] = '\0';
+    }
+
+    if (!mkdir_p_parents(base_dir)) {
+        return false;
+    }
+
+    char app_dir[PATH_MAX];
+    int n_dir = snprintf(app_dir, sizeof(app_dir), "%s/cpass", base_dir);
+    if (n_dir < 0 || (size_t)n_dir >= sizeof(app_dir)) {
+        fprintf(stderr, "Fatal: vault directory path too long.\n");
+        return false;
+    }
+    if (!ensure_dir_exists(app_dir, true)) {
+        return false;
+    }
+
+    int n_file = snprintf(out_path, cap, "%s/vault.db", app_dir);
+    if (n_file < 0 || (size_t)n_file >= cap) {
+        fprintf(stderr, "Fatal: vault file path too long.\n");
+        return false;
+    }
+    return true;
+}
+
 static bool open_and_verify_vault_file(const char *path) {
     const char *slash = strrchr(path, '/');
     const char *filename = path;
@@ -481,6 +627,24 @@ static bool open_and_verify_vault_file(const char *path) {
     }
     close(fd);
     return true;
+}
+#else
+bool db_default_vault_path(char *out_path, size_t cap) {
+    if (!out_path || cap == 0) {
+        return false;
+    }
+    const char *local_app = getenv("LOCALAPPDATA");
+    if (local_app && local_app[0] != '\0') {
+        char app_dir[1024];
+        int nd = snprintf(app_dir, sizeof(app_dir), "%s\\cpass", local_app);
+        if (nd > 0 && (size_t)nd < sizeof(app_dir)) {
+            (void)_mkdir(app_dir);
+            int nf = snprintf(out_path, cap, "%s\\vault.db", app_dir);
+            return nf > 0 && (size_t)nf < cap;
+        }
+    }
+    int nf = snprintf(out_path, cap, "vault.db");
+    return nf > 0 && (size_t)nf < cap;
 }
 #endif
 
@@ -1252,7 +1416,9 @@ bool db_get_entry(sqlite3 *db,
                                               out_entry->password,
                                               sizeof(out_entry->password),
                                               out_entry->notes,
-                                              sizeof(out_entry->notes))) {
+                                              sizeof(out_entry->notes),
+                                              out_entry->totp,
+                                              sizeof(out_entry->totp))) {
                                 out_entry->id = summary->id;
                                 memcpy(out_entry->title, summary->title, sizeof(out_entry->title));
                                 memcpy(out_entry->username, summary->username, sizeof(out_entry->username));

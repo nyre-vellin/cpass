@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+bool db_default_vault_path(char *out_path, size_t cap);
 bool db_open(const char *path, sqlite3 **out_db);
 void db_close(sqlite3 *db);
 

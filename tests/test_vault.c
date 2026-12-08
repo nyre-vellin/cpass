@@ -1,7 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "clipboard.h"
 #include "crypto.h"
 #include "db.h"
+#include "totp.h"
+#include "transfer.h"
 #include "vault.h"
 #include <assert.h>
 #include <stdio.h>
@@ -522,6 +525,479 @@ static void test_db_open_security_rejections(void) {
     printf("PASS: test_db_open_security_rejections\n");
 }
 
+static void test_core_helpers(void) {
+    /* Control-char and UTF-8 validation */
+    ASSERT_TRUE(vault_is_ascii_ctrl('\x1b'));
+    ASSERT_TRUE(vault_is_ascii_ctrl('\x7f'));
+    ASSERT_TRUE(!vault_is_ascii_ctrl('A'));
+    ASSERT_TRUE(vault_str_has_ctrl("ok\x1b[31m"));
+    ASSERT_TRUE(!vault_str_has_ctrl("Café ☕"));
+    ASSERT_TRUE(vault_buf_has_ctrl("a\0b", 3U));
+
+    const char utf8_sample[] = "Aé€😀\x80";
+    size_t off = 0;
+    uint32_t cp = 0;
+    bool valid = false;
+    ASSERT_TRUE(vault_utf8_next_cp(utf8_sample, &off, &cp, &valid) && valid && cp == 'A');
+    ASSERT_TRUE(vault_utf8_next_cp(utf8_sample, &off, &cp, &valid) && valid && cp == 0xE9U);
+    ASSERT_TRUE(vault_utf8_next_cp(utf8_sample, &off, &cp, &valid) && valid && cp == 0x20ACU);
+    ASSERT_TRUE(vault_utf8_next_cp(utf8_sample, &off, &cp, &valid) && valid && cp == 0x1F600U);
+    ASSERT_TRUE(vault_utf8_next_cp(utf8_sample, &off, &cp, &valid) && !valid);
+    ASSERT_TRUE(!vault_utf8_next_cp(utf8_sample, &off, &cp, &valid));
+
+    ASSERT_TRUE(vault_is_disallowed_cp(0x0085U));
+    ASSERT_TRUE(vault_is_disallowed_cp(0x202EU));
+    ASSERT_TRUE(!vault_is_disallowed_cp(0x1F600U));
+
+    int64_t id = 0;
+    ASSERT_TRUE(vault_parse_entry_id("42", &id) && id == 42);
+    ASSERT_TRUE(!vault_parse_entry_id("0", &id));
+    ASSERT_TRUE(!vault_parse_entry_id("-1", &id));
+    ASSERT_TRUE(!vault_parse_entry_id("12abc", &id));
+
+    int t = -1;
+    ASSERT_TRUE(vault_parse_nonneg_int("0", 86400, &t) && t == 0);
+    ASSERT_TRUE(vault_parse_nonneg_int("300", 86400, &t) && t == 300);
+    ASSERT_TRUE(!vault_parse_nonneg_int("86401", 86400, &t));
+
+    /* XDG vault path resolution */
+    char dir_tmpl[] = "/tmp/cpass_xdg_XXXXXX";
+    char *xdg_dir = mkdtemp(dir_tmpl);
+    ASSERT_TRUE(xdg_dir != NULL);
+
+    const char *prev_xdg = getenv("XDG_DATA_HOME");
+    char *saved_xdg = prev_xdg ? strdup(prev_xdg) : NULL;
+    ASSERT_TRUE(setenv("XDG_DATA_HOME", xdg_dir, 1) == 0);
+
+    char resolved[4096];
+    ASSERT_TRUE(db_default_vault_path(resolved, sizeof(resolved)));
+    char expected_dir[512];
+    snprintf(expected_dir, sizeof(expected_dir), "%s/cpass", xdg_dir);
+    char expected_file[1024];
+    snprintf(expected_file, sizeof(expected_file), "%s/vault.db", expected_dir);
+    ASSERT_TRUE(strcmp(resolved, expected_file) == 0);
+
+    struct stat st;
+    ASSERT_TRUE(stat(expected_dir, &st) == 0 && (st.st_mode & 0777) == 0700);
+
+    if (saved_xdg) {
+        setenv("XDG_DATA_HOME", saved_xdg, 1);
+        free(saved_xdg);
+    } else {
+        unsetenv("XDG_DATA_HOME");
+    }
+    rmdir(expected_dir);
+    rmdir(xdg_dir);
+
+    /* Clipboard gracefully declines when display vars are unset */
+    const char *prev_disp = getenv("DISPLAY");
+    const char *prev_wl = getenv("WAYLAND_DISPLAY");
+    char *saved_disp = prev_disp ? strdup(prev_disp) : NULL;
+    char *saved_wl = prev_wl ? strdup(prev_wl) : NULL;
+    unsetenv("DISPLAY");
+    unsetenv("WAYLAND_DISPLAY");
+    ASSERT_TRUE(!clipboard_available());
+    ASSERT_TRUE(!clipboard_copy_secret("secret"));
+    clipboard_reap_cleaner(false);
+    if (saved_disp) {
+        setenv("DISPLAY", saved_disp, 1);
+        free(saved_disp);
+    }
+    if (saved_wl) {
+        setenv("WAYLAND_DISPLAY", saved_wl, 1);
+        free(saved_wl);
+    }
+
+    printf("PASS: test_core_helpers\n");
+}
+
+static void test_totp_rfc6238_and_parsing(void) {
+    /* RFC 6238 Appendix B test vectors (8 digits, period 30) */
+    static const int64_t times[] = {
+        59, 1111111109, 1111111111, 1234567890, 2000000000, 20000000000LL
+    };
+    static const uint32_t expected_rem[] = {
+        1U, 1U, 29U, 30U, 10U, 10U
+    };
+    static const char *sha1_expected[] = {
+        "94287082", "07081804", "14050471", "89005924", "69279037", "65353130"
+    };
+    static const char *sha256_expected[] = {
+        "46119246", "68084774", "67062674", "91819424", "90698825", "77737706"
+    };
+    static const char *sha512_expected[] = {
+        "90693936", "25091201", "99943326", "93441116", "38618901", "47863826"
+    };
+
+    const char *spec_sha1 =
+        "otpauth://totp/RFC6238:sha1?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA1&digits=8&period=30";
+    const char *spec_sha256 =
+        "otpauth://totp/RFC6238:sha256?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA%3D%3D%3D%3D&algorithm=sha256&digits=8&period=30";
+    const char *spec_sha512 =
+        "otpauth://totp/RFC6238:sha512?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA=&algorithm=SHA512&digits=8&period=30";
+
+    char code[16];
+    uint32_t rem = 0;
+    for (size_t i = 0; i < sizeof(times) / sizeof(times[0]); i++) {
+        ASSERT_TRUE(totp_generate(spec_sha1, times[i], code, sizeof(code), &rem));
+        ASSERT_TRUE(strcmp(code, sha1_expected[i]) == 0);
+        ASSERT_TRUE(rem == expected_rem[i]);
+
+        ASSERT_TRUE(totp_generate(spec_sha256, times[i], code, sizeof(code), &rem));
+        ASSERT_TRUE(strcmp(code, sha256_expected[i]) == 0);
+        ASSERT_TRUE(rem == expected_rem[i]);
+
+        ASSERT_TRUE(totp_generate(spec_sha512, times[i], code, sizeof(code), &rem));
+        ASSERT_TRUE(strcmp(code, sha512_expected[i]) == 0);
+        ASSERT_TRUE(rem == expected_rem[i]);
+    }
+
+    /* Base32 edge cases: lowercase, spaces, hyphens, optional padding */
+    char c1[16], c2[16];
+    ASSERT_TRUE(totp_generate("JBSWY3DPEHPK3PXP", 1700000000, c1, sizeof(c1), &rem));
+    ASSERT_TRUE(totp_generate("jbsw y3dp-ehpk 3pxp", 1700000000, c2, sizeof(c2), &rem));
+    ASSERT_TRUE(strcmp(c1, c2) == 0 && strlen(c1) == 6U);
+
+    /* Unpadded vs padded Base32 */
+    ASSERT_TRUE(totp_generate("MZXW6===", 1700000000, c1, sizeof(c1), NULL));
+    ASSERT_TRUE(totp_generate("mzxw6", 1700000000, c2, sizeof(c2), NULL));
+    ASSERT_TRUE(strcmp(c1, c2) == 0);
+
+    /* Normalization */
+    char norm[MAX_TOTP_LEN];
+    ASSERT_TRUE(totp_normalize_spec("otpauth://totp/GitHub:u?secret=jbsw-y3dp%20ehpk3pxp&issuer=GitHub", norm, sizeof(norm)));
+    ASSERT_TRUE(strcmp(norm, "JBSWY3DPEHPK3PXP") == 0);
+
+    ASSERT_TRUE(totp_normalize_spec("otpauth://totp/Work:u?secret=mzxw6===&algorithm=sha256&digits=8&period=60", norm, sizeof(norm)));
+    ASSERT_TRUE(strcmp(norm, "otpauth://totp/?secret=MZXW6&algorithm=SHA256&digits=8&period=60") == 0);
+
+    /* Invalid spec rejection */
+    ASSERT_TRUE(!totp_validate_spec(NULL));
+    ASSERT_TRUE(!totp_validate_spec(""));
+    ASSERT_TRUE(!totp_validate_spec("   ---==="));
+    ASSERT_TRUE(!totp_validate_spec("0189ABCD"));
+    ASSERT_TRUE(!totp_validate_spec("MZXW=6=="));
+    ASSERT_TRUE(!totp_validate_spec("MZXW6=="));
+    ASSERT_TRUE(!totp_validate_spec("A"));
+    ASSERT_TRUE(!totp_validate_spec("otpauth://hotp/Test?secret=JBSWY3DPEHPK3PXP"));
+    ASSERT_TRUE(!totp_validate_spec("otpauth://totp/Test?issuer=NoSecret"));
+    ASSERT_TRUE(!totp_validate_spec("otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&digits=7"));
+    ASSERT_TRUE(!totp_validate_spec("otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&period=14"));
+    ASSERT_TRUE(!totp_validate_spec("otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&period=121"));
+    ASSERT_TRUE(!totp_validate_spec("otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&algorithm=MD5"));
+    ASSERT_TRUE(!totp_generate("JBSWY3DPEHPK3PXP", -1, c1, sizeof(c1), NULL));
+    ASSERT_TRUE(!totp_generate("JBSWY3DPEHPK3PXP", 59, c1, 6U, NULL));
+
+    printf("PASS: test_totp_rfc6238_and_parsing\n");
+}
+
+static void test_totp_vault_backward_compat(void) {
+    sqlite3 *db = NULL;
+    ASSERT_TRUE(db_open(":memory:", &db));
+
+    uint8_t dek[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_init_vault(db, "totp-vault-pass", dek));
+
+    /* Entry 1 without TOTP -> packs 2-field secret_blob */
+    VaultEntry e1;
+    memset(&e1, 0, sizeof(e1));
+    snprintf(e1.title, sizeof(e1.title), "LegacyStyle");
+    snprintf(e1.username, sizeof(e1.username), "user1");
+    snprintf(e1.password, sizeof(e1.password), "pw1");
+    snprintf(e1.notes, sizeof(e1.notes), "n1");
+    int64_t id1 = 0;
+    ASSERT_TRUE(db_add_entry(db, dek, &e1, &id1));
+
+    /* Verify raw secret_blob plaintext is strictly 2 fields: 4+3 + 4+2 = 13 bytes */
+    BlobCopy raw_sec1 = read_blob_col(db, "SELECT secret_blob FROM entries WHERE id = ?;", id1);
+    ASSERT_TRUE(raw_sec1.len == VAULT_NONCE_LEN + VAULT_MAC_LEN + 13U);
+
+    VaultEntry got;
+    ASSERT_TRUE(db_get_entry(db, dek, id1, &got));
+    ASSERT_TRUE(strcmp(got.password, "pw1") == 0);
+    ASSERT_TRUE(strcmp(got.notes, "n1") == 0);
+    ASSERT_TRUE(got.totp[0] == '\0');
+    crypto_wipe(&got, sizeof(got));
+
+    /* Corrupt/trailing garbage on 2-field secret_blob (append 1 extra byte inside plaintext) */
+    BlobCopy uuid1 = read_blob_col(db, "SELECT entry_uuid FROM entries WHERE id = ?;", id1);
+    uint8_t aad1[32];
+    memcpy(aad1, "CPASS_V3_SECRET", 15U);
+    memcpy(aad1 + 15U, uuid1.data, 16U);
+    uint8_t *old_pt = NULL;
+    size_t old_pt_len = 0;
+    ASSERT_TRUE(crypto_decrypt(dek, raw_sec1.data, raw_sec1.len, aad1, 31U, &old_pt, &old_pt_len));
+    ASSERT_TRUE(old_pt_len == 13U);
+
+    uint8_t bad_pt[14];
+    memcpy(bad_pt, old_pt, 13U);
+    bad_pt[13] = 0x42U;
+    sodium_free(old_pt);
+
+    uint8_t *bad_blob = NULL;
+    size_t bad_blob_len = 0;
+    ASSERT_TRUE(crypto_encrypt(dek, bad_pt, sizeof(bad_pt), aad1, 31U, &bad_blob, &bad_blob_len));
+    write_blob_col(db, "UPDATE entries SET secret_blob = ? WHERE id = ?;", id1, bad_blob, bad_blob_len);
+    ASSERT_TRUE(!db_get_entry(db, dek, id1, &got));
+    free(bad_blob);
+
+    /* Restore valid 2-field blob */
+    write_blob_col(db, "UPDATE entries SET secret_blob = ? WHERE id = ?;", id1, raw_sec1.data, raw_sec1.len);
+    free(raw_sec1.data);
+    free(uuid1.data);
+
+    /* Entry 2 with TOTP -> 3-field secret_blob; kept strictly out of meta_blob */
+    VaultEntry e2;
+    memset(&e2, 0, sizeof(e2));
+    snprintf(e2.title, sizeof(e2.title), "GitHub2FA");
+    snprintf(e2.username, sizeof(e2.username), "dev");
+    snprintf(e2.password, sizeof(e2.password), "pw2");
+    snprintf(e2.notes, sizeof(e2.notes), "recovery");
+    snprintf(e2.totp, sizeof(e2.totp), "JBSWY3DPEHPK3PXP");
+    int64_t id2 = 0;
+    ASSERT_TRUE(db_add_entry(db, dek, &e2, &id2));
+
+    VaultSummary *list = NULL;
+    size_t count = 0;
+    ASSERT_TRUE(db_list_entries(db, dek, "JBSWY3DPEHPK3PXP", &list, &count));
+    ASSERT_TRUE(count == 0U && list == NULL);
+
+    ASSERT_TRUE(db_get_entry(db, dek, id2, &got));
+    ASSERT_TRUE(strcmp(got.totp, "JBSWY3DPEHPK3PXP") == 0);
+    crypto_wipe(&got, sizeof(got));
+
+    /* Edit entry 1 to add TOTP, then clear it */
+    e1.id = id1;
+    snprintf(e1.totp, sizeof(e1.totp), "otpauth://totp/?secret=MZXW6&algorithm=SHA256&digits=8&period=60");
+    bool updated = false;
+    ASSERT_TRUE(db_update_entry(db, dek, &e1, &updated) && updated);
+    ASSERT_TRUE(db_get_entry(db, dek, id1, &got));
+    ASSERT_TRUE(strcmp(got.totp, e1.totp) == 0);
+    crypto_wipe(&got, sizeof(got));
+
+    e1.totp[0] = '\0';
+    ASSERT_TRUE(db_update_entry(db, dek, &e1, &updated) && updated);
+    ASSERT_TRUE(db_get_entry(db, dek, id1, &got));
+    ASSERT_TRUE(got.totp[0] == '\0');
+    crypto_wipe(&got, sizeof(got));
+
+    crypto_wipe(dek, sizeof(dek));
+    db_close(db);
+    printf("PASS: test_totp_vault_backward_compat\n");
+}
+
+static void write_raw_file(const char *path, const void *data, size_t len) {
+    FILE *fp = fopen(path, "wb");
+    ASSERT_TRUE(fp != NULL);
+    if (len > 0) {
+        ASSERT_TRUE(fwrite(data, 1U, len, fp) == len);
+    }
+    fclose(fp);
+}
+
+static void test_transfer_cpass_and_csv(void) {
+    char dir_tmpl[] = "/tmp/cpass_xfer_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    ASSERT_TRUE(dir != NULL);
+
+    /* Source vault with 2 entries (including TOTP) */
+    sqlite3 *src_db = NULL;
+    ASSERT_TRUE(db_open(":memory:", &src_db));
+    uint8_t src_dek[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_init_vault(src_db, "src-master-pass", src_dek));
+
+    VaultEntry e1, e2;
+    memset(&e1, 0, sizeof(e1));
+    memset(&e2, 0, sizeof(e2));
+    snprintf(e1.title, sizeof(e1.title), "GitHub");
+    snprintf(e1.username, sizeof(e1.username), "alice");
+    snprintf(e1.url, sizeof(e1.url), "https://github.com");
+    snprintf(e1.password, sizeof(e1.password), "gh-pass-1");
+    snprintf(e1.notes, sizeof(e1.notes), "work account");
+    snprintf(e1.totp, sizeof(e1.totp), "JBSWY3DPEHPK3PXP");
+
+    snprintf(e2.title, sizeof(e2.title), "Email");
+    snprintf(e2.username, sizeof(e2.username), "bob@example.com");
+    snprintf(e2.url, sizeof(e2.url), "https://mail.example.com");
+    snprintf(e2.password, sizeof(e2.password), "mail-pass-2");
+
+    ASSERT_TRUE(db_add_entry(src_db, src_dek, &e1, NULL));
+    ASSERT_TRUE(db_add_entry(src_db, src_dek, &e2, NULL));
+
+    char bk_path[512];
+    char sym_path[512];
+    char bad_path[512];
+    snprintf(bk_path, sizeof(bk_path), "%s/backup.cpass", dir);
+    snprintf(sym_path, sizeof(sym_path), "%s/sym.cpass", dir);
+    snprintf(bad_path, sizeof(bad_path), "%s/tampered.cpass", dir);
+
+    size_t exported = 0;
+    char err[256];
+    ASSERT_TRUE(transfer_export_cpass(src_db, src_dek, bk_path, "backup-secret-pw", &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 2U);
+
+    struct stat st;
+    ASSERT_TRUE(stat(bk_path, &st) == 0 && (st.st_mode & 0777) == 0600);
+
+    /* O_EXCL must refuse overwriting existing file, and O_NOFOLLOW must refuse symlinks */
+    ASSERT_TRUE(!transfer_export_cpass(src_db, src_dek, bk_path, "backup-secret-pw", &exported, err, sizeof(err)));
+    ASSERT_TRUE(symlink(bk_path, sym_path) == 0);
+    ASSERT_TRUE(!transfer_export_cpass(src_db, src_dek, sym_path, "backup-secret-pw", &exported, err, sizeof(err)));
+
+    /* Destination vault for import */
+    sqlite3 *dst_db = NULL;
+    ASSERT_TRUE(db_open(":memory:", &dst_db));
+    uint8_t dst_dek[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_init_vault(dst_db, "dst-master-pass", dst_dek));
+
+    /* Symlink import must be rejected via O_NOFOLLOW */
+    TransferStats stats = {0, 0};
+    ASSERT_TRUE(!transfer_import_cpass(dst_db, dst_dek, sym_path, "backup-secret-pw", &stats, err, sizeof(err)));
+
+    /* Wrong backup password must be rejected */
+    ASSERT_TRUE(!transfer_import_cpass(dst_db, dst_dek, bk_path, "wrong-backup-pw", &stats, err, sizeof(err)));
+
+    /* Tampering checks on copied backup bytes */
+    FILE *fp = fopen(bk_path, "rb");
+    ASSERT_TRUE(fp != NULL);
+    ASSERT_TRUE(fseek(fp, 0, SEEK_END) == 0);
+    long fsz = ftell(fp);
+    ASSERT_TRUE(fsz > 52L);
+    rewind(fp);
+    uint8_t *bk_bytes = malloc((size_t)fsz);
+    ASSERT_TRUE(bk_bytes != NULL);
+    ASSERT_TRUE(fread(bk_bytes, 1U, (size_t)fsz, fp) == (size_t)fsz);
+    fclose(fp);
+
+    /* Magic tamper */
+    bk_bytes[0] ^= 0x01U;
+    write_raw_file(bad_path, bk_bytes, (size_t)fsz);
+    ASSERT_TRUE(!transfer_import_cpass(dst_db, dst_dek, bad_path, "backup-secret-pw", &stats, err, sizeof(err)));
+    bk_bytes[0] ^= 0x01U;
+
+    /* Header AAD tamper (entry_count byte) */
+    bk_bytes[48] ^= 0x01U;
+    write_raw_file(bad_path, bk_bytes, (size_t)fsz);
+    ASSERT_TRUE(!transfer_import_cpass(dst_db, dst_dek, bad_path, "backup-secret-pw", &stats, err, sizeof(err)));
+    bk_bytes[48] ^= 0x01U;
+
+    /* KDF opslimit below floor */
+    uint8_t saved_ops = bk_bytes[16];
+    bk_bytes[16] = 1U;
+    write_raw_file(bad_path, bk_bytes, (size_t)fsz);
+    ASSERT_TRUE(!transfer_import_cpass(dst_db, dst_dek, bad_path, "backup-secret-pw", &stats, err, sizeof(err)));
+    bk_bytes[16] = saved_ops;
+
+    /* Ciphertext/MAC bit-flip and truncation */
+    bk_bytes[(size_t)fsz - 1U] ^= 0x80U;
+    write_raw_file(bad_path, bk_bytes, (size_t)fsz);
+    ASSERT_TRUE(!transfer_import_cpass(dst_db, dst_dek, bad_path, "backup-secret-pw", &stats, err, sizeof(err)));
+    bk_bytes[(size_t)fsz - 1U] ^= 0x80U;
+    write_raw_file(bad_path, bk_bytes, (size_t)fsz - 1U);
+    ASSERT_TRUE(!transfer_import_cpass(dst_db, dst_dek, bad_path, "backup-secret-pw", &stats, err, sizeof(err)));
+    free(bk_bytes);
+
+    /* Valid import round-trip */
+    ASSERT_TRUE(transfer_import_cpass(dst_db, dst_dek, bk_path, "backup-secret-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 2U && stats.skipped == 0U);
+
+    /* Re-importing same backup skips exact duplicates */
+    ASSERT_TRUE(transfer_import_cpass(dst_db, dst_dek, bk_path, "backup-secret-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 0U && stats.skipped == 2U);
+
+    VaultSummary *list = NULL;
+    size_t count = 0;
+    ASSERT_TRUE(db_list_entries(dst_db, dst_dek, NULL, &list, &count) && count == 2U);
+    int64_t gh_id = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(list[i].title, "GitHub") == 0) {
+            gh_id = list[i].id;
+        }
+    }
+    crypto_wipe(list, count * sizeof(VaultSummary));
+    free(list);
+    ASSERT_TRUE(gh_id > 0);
+
+    VaultEntry got;
+    ASSERT_TRUE(db_get_entry(dst_db, dst_dek, gh_id, &got));
+    ASSERT_TRUE(strcmp(got.password, "gh-pass-1") == 0);
+    ASSERT_TRUE(strcmp(got.totp, "JBSWY3DPEHPK3PXP") == 0);
+    crypto_wipe(&got, sizeof(got));
+
+    /* CSV Import: Bitwarden (UTF-8 BOM, CRLF, quoted commas, escaped quotes, multiline notes, TOTP) */
+    char csv_path[512];
+    snprintf(csv_path, sizeof(csv_path), "%s/import.csv", dir);
+    const char bw_csv[] =
+        "\xEF\xBB\xBF"
+        "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\r\n"
+        "Work,0,login,\"ACME, Inc\",\"Line1\r\nHe said \"\"hi\"\"\",,0,https://acme.example,bwuser,bwpass,otpauth://totp/ACME?secret=mzxw6===\r\n"
+        "Work,0,login,\"\",skipped-no-url,,0,,nouser,nopass,\r\n";
+    write_raw_file(csv_path, bw_csv, sizeof(bw_csv) - 1U);
+    ASSERT_TRUE(transfer_import_csv(dst_db, dst_dek, csv_path, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 1U);
+
+    ASSERT_TRUE(db_list_entries(dst_db, dst_dek, "ACME, Inc", &list, &count) && count == 1U);
+    int64_t acme_id = list[0].id;
+    crypto_wipe(list, count * sizeof(VaultSummary));
+    free(list);
+    ASSERT_TRUE(db_get_entry(dst_db, dst_dek, acme_id, &got));
+    ASSERT_TRUE(strcmp(got.notes, "Line1 He said \"hi\"") == 0);
+    ASSERT_TRUE(strcmp(got.totp, "MZXW6") == 0);
+    crypto_wipe(&got, sizeof(got));
+
+    /* CSV Import: Firefox (empty title falls back to URL hostname) */
+    const char ff_csv[] =
+        "\"url\",\"username\",\"password\",\"httpRealm\",\"formActionOrigin\",\"guid\"\n"
+        "\"https://user@portal.example.org:8443/login\",\"ffuser\",\"ffpass\",\"\",\"\",\"1\"\n"
+        "\"http://[::1]:8080/\",\"v6user\",\"v6pass\",\"\",\"\",\"2\"\n";
+    write_raw_file(csv_path, ff_csv, sizeof(ff_csv) - 1U);
+    ASSERT_TRUE(transfer_import_csv(dst_db, dst_dek, csv_path, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 2U && stats.skipped == 0U);
+
+    ASSERT_TRUE(db_list_entries(dst_db, dst_dek, "portal.example.org", &list, &count) && count == 1U);
+    ASSERT_TRUE(strcmp(list[0].title, "portal.example.org") == 0);
+    crypto_wipe(list, count * sizeof(VaultSummary));
+    free(list);
+
+    /* CSV Import: KeePassXC (control-char sanitization + dedup against existing GitHub) */
+    const char kp_csv[] =
+        "Group,Title,Username,Password,URL,Notes,TOTP\n"
+        "Root,GitHub,alice,gh-pass-1,https://github.com,dup,JBSWY3DPEHPK3PXP\n"
+        "Root,Esc\x1b[31mTest,kpuser,kppass,https://kp.example,bad\x1b[0mnote,\n";
+    write_raw_file(csv_path, kp_csv, sizeof(kp_csv) - 1U);
+    ASSERT_TRUE(transfer_import_csv(dst_db, dst_dek, csv_path, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 1U);
+
+    ASSERT_TRUE(db_list_entries(dst_db, dst_dek, "Esc[31mTest", &list, &count) && count == 1U);
+    int64_t kp_id = list[0].id;
+    crypto_wipe(list, count * sizeof(VaultSummary));
+    free(list);
+    ASSERT_TRUE(db_get_entry(dst_db, dst_dek, kp_id, &got));
+    ASSERT_TRUE(!vault_str_has_ctrl(got.title) && !vault_str_has_ctrl(got.notes));
+    crypto_wipe(&got, sizeof(got));
+
+    /* Malformed CSV rejections */
+    const char bad_csv1[] = "title,username,password\n\"unclosed,a,b\n";
+    write_raw_file(csv_path, bad_csv1, sizeof(bad_csv1) - 1U);
+    ASSERT_TRUE(!transfer_import_csv(dst_db, dst_dek, csv_path, &stats, err, sizeof(err)));
+
+    const char bad_csv2[] = "foo,bar,baz\n1,2,3\n";
+    write_raw_file(csv_path, bad_csv2, sizeof(bad_csv2) - 1U);
+    ASSERT_TRUE(!transfer_import_csv(dst_db, dst_dek, csv_path, &stats, err, sizeof(err)));
+
+    unlink(csv_path);
+    unlink(bad_path);
+    unlink(sym_path);
+    unlink(bk_path);
+    rmdir(dir);
+
+    crypto_wipe(src_dek, sizeof(src_dek));
+    crypto_wipe(dst_dek, sizeof(dst_dek));
+    db_close(src_db);
+    db_close(dst_db);
+    printf("PASS: test_transfer_cpass_and_csv\n");
+}
+
 int main(void) {
     ASSERT_TRUE(crypto_init());
     test_kdf_bounds();
@@ -530,6 +1006,10 @@ int main(void) {
     test_entries_crud_and_tampering();
     test_v1_schema_no_wal_mutation_and_wal_truncate();
     test_db_open_security_rejections();
+    test_core_helpers();
+    test_totp_rfc6238_and_parsing();
+    test_totp_vault_backward_compat();
+    test_transfer_cpass_and_csv();
     printf("ALL TESTS PASSED\n");
     return 0;
 }
