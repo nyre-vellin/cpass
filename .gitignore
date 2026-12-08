@@ -1,0 +1,11 @@
+# Vault database and SQLite journal/sidecar files
+vault.db
+vault.db*
+
+# Backup files
+*.bak
+
+# Compiled binaries and object files
+cpass
+cpass_debug
+*.o
