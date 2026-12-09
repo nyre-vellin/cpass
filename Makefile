@@ -25,7 +25,7 @@ LDLIBS      := -lsqlite3 -lsodium
 REL_LDFLAGS := -pie -Wl,-z,relro,-z,now $(LTO_LDFLAGS) $(LDLIBS)
 DBG_LDFLAGS := -fsanitize=address,undefined $(LDLIBS)
 
-LIB_SRCS    := src/crypto.c src/db.c src/clipboard.c src/vault.c src/totp.c src/transfer.c src/runtime.c src/session.c src/agent_client.c
+LIB_SRCS    := src/crypto.c src/db.c src/clipboard.c src/vault.c src/totp.c src/transfer.c src/transfer_json.c src/runtime.c src/session.c src/agent_client.c
 LIB_OBJS    := $(patsubst src/%.c,build/lib/%.o,$(LIB_SRCS))
 LIB_DEPS    := $(LIB_OBJS:.o=.d)
 

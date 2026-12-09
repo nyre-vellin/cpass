@@ -12,15 +12,43 @@
 #define MAX_NOTES_LEN 512
 #define MAX_TOTP_LEN  256
 
+#define MAX_PK_ID_LEN      256
+#define MAX_PK_SHORT_LEN   64
+#define MAX_PK_KEYVAL_LEN  2048
+#define MAX_PK_FIELD_LEN   256
+#define MAX_PK_COUNTER_LEN 32
+#define MAX_PK_BOOL_LEN    16
+#define MAX_PK_DATE_LEN    64
+
+#define VAULT_PASSKEY_FIELD_COUNT 13U
+
+typedef struct {
+    bool present;
+    char credential_id[MAX_PK_ID_LEN];
+    char key_type[MAX_PK_SHORT_LEN];
+    char key_algorithm[MAX_PK_SHORT_LEN];
+    char key_curve[MAX_PK_SHORT_LEN];
+    char key_value[MAX_PK_KEYVAL_LEN];
+    char rp_id[MAX_PK_FIELD_LEN];
+    char user_handle[MAX_PK_FIELD_LEN];
+    char user_name[MAX_PK_FIELD_LEN];
+    char counter[MAX_PK_COUNTER_LEN];
+    char rp_name[MAX_PK_FIELD_LEN];
+    char user_display_name[MAX_PK_FIELD_LEN];
+    char discoverable[MAX_PK_BOOL_LEN];
+    char creation_date[MAX_PK_DATE_LEN];
+} VaultPasskey;
+
 /* Full decrypted record: created only when inspecting, adding, or updating a single entry */
 typedef struct {
-    int64_t id;
-    char    title[MAX_TITLE_LEN];
-    char    username[MAX_USER_LEN];
-    char    url[MAX_URL_LEN];
-    char    password[MAX_PASS_LEN];
-    char    notes[MAX_NOTES_LEN];
-    char    totp[MAX_TOTP_LEN];
+    int64_t      id;
+    char         title[MAX_TITLE_LEN];
+    char         username[MAX_USER_LEN];
+    char         url[MAX_URL_LEN];
+    char         password[MAX_PASS_LEN];
+    char         notes[MAX_NOTES_LEN];
+    char         totp[MAX_TOTP_LEN];
+    VaultPasskey passkey;
 } VaultEntry;
 
 /* Lightweight metadata row: keeps passwords out of RAM during list/search */
@@ -30,6 +58,10 @@ typedef struct {
     char    username[MAX_USER_LEN];
     char    url[MAX_URL_LEN];
 } VaultSummary;
+
+bool vault_passkey_is_valid(const VaultPasskey *pk);
+bool vault_passkey_field_meta(size_t index, size_t *out_offset, size_t *out_cap);
+void vault_passkey_format_summary(const VaultPasskey *pk, char *out, size_t cap);
 
 bool vault_is_ascii_ctrl(char c);
 bool vault_buf_has_ctrl(const char *buf, size_t len);

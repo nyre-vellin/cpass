@@ -69,5 +69,15 @@ bool session_import_csv(CpassSession *s,
                         TransferStats *out_stats,
                         char *err_buf,
                         size_t err_cap);
+bool session_import_bitwarden_json(CpassSession *s,
+                                   const char *in_path,
+                                   TransferStats *out_stats,
+                                   char *err_buf,
+                                   size_t err_cap);
+bool session_export_bitwarden_json(CpassSession *s,
+                                   const char *out_path,
+                                   size_t *out_exported_count,
+                                   char *err_buf,
+                                   size_t err_cap);
 
 #endif /* SESSION_H */

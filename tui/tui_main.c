@@ -1067,6 +1067,14 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
         }
     }
 
+    if (row < pane_h && e->passkey.present) {
+        char pk_summary[1024];
+        vault_passkey_format_summary(&e->passkey, pk_summary, sizeof(pk_summary));
+        draw_wrapped_field(fb, start_row, start_col, pane_w, pane_h, &row,
+                           " Passkey:  ", pk_summary, "\x1b[36m");
+        crypto_wipe(pk_summary, sizeof(pk_summary));
+    }
+
     return live_totp;
 }
 

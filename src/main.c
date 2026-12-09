@@ -868,6 +868,14 @@ static bool handle_view(CpassSession *session) {
             printf("TOTP:     [invalid TOTP configuration]\n");
         }
     }
+    if (entry->passkey.present) {
+        char pk_summary[1024];
+        vault_passkey_format_summary(&entry->passkey, pk_summary, sizeof(pk_summary));
+        printf("Passkey:  ");
+        print_sanitized(pk_summary);
+        printf("\n");
+        crypto_wipe(pk_summary, sizeof(pk_summary));
+    }
     printf("----------------\n");
 
     keep_running = present_entry_actions(entry->password, has_totp_code ? totp_code : NULL);
@@ -937,6 +945,7 @@ static bool handle_edit(CpassSession *session) {
     }
 
     upd->id = cur->id;
+    memcpy(&upd->passkey, &cur->passkey, sizeof(upd->passkey));
 
     if (!prompt_edit_field("Title", cur->title, upd->title, sizeof(upd->title), true, &keep_running) ||
         !prompt_edit_field("Username", cur->username, upd->username, sizeof(upd->username), false, &keep_running) ||
@@ -1204,173 +1213,6 @@ cleanup:
     return keep_running && g_term_signal == 0 && !g_timed_out;
 }
 
-static bool exec_export_backup(CpassSession *session,
-                               const char *path,
-                               bool *out_stream_abort,
-                               bool *out_success) {
-    *out_stream_abort = false;
-    *out_success = false;
-
-    char *pass1 = sodium_malloc(MAX_PASS_LEN);
-    char *pass2 = sodium_malloc(MAX_PASS_LEN);
-    if (!pass1 || !pass2) {
-        fprintf(stderr, "Error: out of locked memory.\n");
-        free_secret(pass1);
-        free_secret(pass2);
-        return true;
-    }
-    memset(pass1, 0, MAX_PASS_LEN);
-    memset(pass2, 0, MAX_PASS_LEN);
-
-    bool keep_running = true;
-    if (!prompt_confirmed_password("Set backup password: ",
-                                    "Confirm backup password: ",
-                                    "Backup password",
-                                    pass1,
-                                    pass2,
-                                    MAX_PASS_LEN,
-                                    out_stream_abort)) {
-        keep_running = !(*out_stream_abort) && g_term_signal == 0 && !g_timed_out;
-        goto cleanup;
-    }
-
-    printf("Encrypting backup with Argon2id...\n");
-    size_t exported = 0;
-    char err[256];
-    err[0] = '\0';
-    if (session_export_cpass(session, path, pass1, &exported, err, sizeof(err))) {
-        printf("Exported %zu entr%s to '", exported, exported == 1U ? "y" : "ies");
-        print_sanitized(path);
-        printf("'.\n");
-        *out_success = true;
-    } else {
-        fprintf(stderr, "Export failed: ");
-        print_sanitized(err[0] != '\0' ? err : "unknown error");
-        fprintf(stderr, "\n");
-    }
-
-cleanup:
-    free_secret(pass2);
-    free_secret(pass1);
-    return keep_running && g_term_signal == 0 && !g_timed_out;
-}
-
-static bool handle_export(CpassSession *session) {
-    char path[4096];
-    printf("Backup output path (.cpass): ");
-    fflush(stdout);
-    InputStatus st = read_line(path, sizeof(path));
-    if (st != INPUT_OK) {
-        return report_bad_input(st, "Output path", sizeof(path) - 1U);
-    }
-    if (path[0] == '\0') {
-        printf("Export cancelled.\n");
-        return true;
-    }
-
-    bool stream_abort = false;
-    bool success = false;
-    (void)success;
-    return exec_export_backup(session, path, &stream_abort, &success);
-}
-
-static bool exec_import_file(CpassSession *session,
-                             bool is_csv,
-                             const char *path,
-                             bool *out_stream_abort,
-                             bool *out_success) {
-    *out_stream_abort = false;
-    *out_success = false;
-
-    TransferStats stats = {0, 0};
-    char err[256];
-    err[0] = '\0';
-
-    if (!is_csv) {
-        char *pass = sodium_malloc(MAX_PASS_LEN);
-        if (!pass) {
-            fprintf(stderr, "Error: out of locked memory.\n");
-            return true;
-        }
-        memset(pass, 0, MAX_PASS_LEN);
-
-        InputStatus st = read_password("Backup password: ", pass, MAX_PASS_LEN);
-        if (st != INPUT_OK) {
-            bool keep = report_bad_input(st, "Backup password", MAX_PASS_LEN - 1U);
-            *out_stream_abort = !keep;
-            free_secret(pass);
-            return keep && g_term_signal == 0 && !g_timed_out;
-        }
-
-        printf("Decrypting and importing backup...\n");
-        bool ok = session_import_cpass(session, path, pass, &stats, err, sizeof(err));
-        free_secret(pass);
-
-        if (ok) {
-            printf("Imported %zu entr%s (%zu skipped).\n",
-                   stats.imported,
-                   stats.imported == 1U ? "y" : "ies",
-                   stats.skipped);
-            *out_success = true;
-        } else {
-            fprintf(stderr, "Import failed: ");
-            print_sanitized(err[0] != '\0' ? err : "unknown error");
-            fprintf(stderr, "\n");
-        }
-    } else {
-        if (session_import_csv(session, path, &stats, err, sizeof(err))) {
-            printf("Imported %zu entr%s (%zu skipped).\n",
-                   stats.imported,
-                   stats.imported == 1U ? "y" : "ies",
-                   stats.skipped);
-            printf("WARNING: Plaintext CSV files expose unencrypted passwords. Securely delete '");
-            print_sanitized(path);
-            printf("' now.\n");
-            *out_success = true;
-        } else {
-            fprintf(stderr, "CSV import failed: ");
-            print_sanitized(err[0] != '\0' ? err : "unknown error");
-            fprintf(stderr, "\n");
-        }
-    }
-
-    return g_term_signal == 0 && !g_timed_out;
-}
-
-static bool handle_import(CpassSession *session) {
-    char fmt[16];
-    printf("Import format ([1] Encrypted .cpass  [2] Plaintext CSV): ");
-    fflush(stdout);
-    InputStatus st = read_line(fmt, sizeof(fmt));
-    if (st != INPUT_OK) {
-        return report_bad_input(st, "Format", sizeof(fmt) - 1U);
-    }
-
-    bool is_cpass = (strcmp(fmt, "1") == 0 || strcmp(fmt, "cpass") == 0 || strcmp(fmt, "CPASS") == 0);
-    bool is_csv = (strcmp(fmt, "2") == 0 || strcmp(fmt, "csv") == 0 || strcmp(fmt, "CSV") == 0);
-    if (!is_cpass && !is_csv) {
-        printf("Unknown import format.\n");
-        return true;
-    }
-
-    char path[4096];
-    printf("Input file path: ");
-    fflush(stdout);
-    st = read_line(path, sizeof(path));
-    if (st != INPUT_OK) {
-        return report_bad_input(st, "Input path", sizeof(path) - 1U);
-    }
-    if (path[0] == '\0') {
-        printf("Import cancelled.\n");
-        return true;
-    }
-
-    bool stream_abort = false;
-    bool success = false;
-    (void)success;
-    return exec_import_file(session, is_csv, path, &stream_abort, &success);
-}
-
 typedef enum {
     CMD_INTERACTIVE = 0,
     CMD_GEN,
@@ -1388,21 +1230,22 @@ typedef enum {
 } AgentSubCmd;
 
 typedef enum {
-    IMPORT_FMT_AUTO = 0,
-    IMPORT_FMT_CPASS,
-    IMPORT_FMT_CSV
-} CliImportFmt;
+    XFER_FMT_AUTO = 0,
+    XFER_FMT_CPASS,
+    XFER_FMT_CSV,
+    XFER_FMT_BW_JSON
+} CliTransferFmt;
 
 typedef struct {
-    CliCommand   cmd;
-    const char  *vault_override;
-    bool         show_help;
-    bool         reveal;
-    bool         no_agent;
-    int          gen_len;
-    const char  *target;
-    CliImportFmt import_fmt;
-    AgentSubCmd  agent_sub;
+    CliCommand     cmd;
+    const char    *vault_override;
+    bool           show_help;
+    bool           reveal;
+    bool           no_agent;
+    int            gen_len;
+    const char    *target;
+    CliTransferFmt xfer_fmt;
+    AgentSubCmd    agent_sub;
 } CliOptions;
 
 static bool ascii_streq_ci(const char *a, const char *b) {
@@ -1433,6 +1276,236 @@ static bool ends_with_ci(const char *s, const char *suffix) {
     return ascii_streq_ci(s + (slen - suflen), suffix);
 }
 
+static bool exec_export_file(CpassSession *session,
+                             CliTransferFmt fmt,
+                             const char *path,
+                             bool *out_stream_abort,
+                             bool *out_success) {
+    *out_stream_abort = false;
+    *out_success = false;
+
+    size_t exported = 0;
+    char err[256];
+    err[0] = '\0';
+
+    if (fmt == XFER_FMT_BW_JSON) {
+        if (session_export_bitwarden_json(session, path, &exported, err, sizeof(err))) {
+            printf("Exported %zu entr%s to '", exported, exported == 1U ? "y" : "ies");
+            print_sanitized(path);
+            printf("'.\n");
+            printf("WARNING: Plaintext Bitwarden JSON files expose unencrypted passwords, TOTP secrets, and passkeys. Securely delete '");
+            print_sanitized(path);
+            printf("' after importing elsewhere.\n");
+            *out_success = true;
+        } else {
+            fprintf(stderr, "Bitwarden JSON export failed: ");
+            print_sanitized(err[0] != '\0' ? err : "unknown error");
+            fprintf(stderr, "\n");
+        }
+        return g_term_signal == 0 && !g_timed_out;
+    }
+
+    char *pass1 = sodium_malloc(MAX_PASS_LEN);
+    char *pass2 = sodium_malloc(MAX_PASS_LEN);
+    if (!pass1 || !pass2) {
+        fprintf(stderr, "Error: out of locked memory.\n");
+        free_secret(pass1);
+        free_secret(pass2);
+        return true;
+    }
+    memset(pass1, 0, MAX_PASS_LEN);
+    memset(pass2, 0, MAX_PASS_LEN);
+
+    bool keep_running = true;
+    if (!prompt_confirmed_password("Set backup password: ",
+                                    "Confirm backup password: ",
+                                    "Backup password",
+                                    pass1,
+                                    pass2,
+                                    MAX_PASS_LEN,
+                                    out_stream_abort)) {
+        keep_running = !(*out_stream_abort) && g_term_signal == 0 && !g_timed_out;
+        goto cleanup;
+    }
+
+    printf("Encrypting backup with Argon2id...\n");
+    if (session_export_cpass(session, path, pass1, &exported, err, sizeof(err))) {
+        printf("Exported %zu entr%s to '", exported, exported == 1U ? "y" : "ies");
+        print_sanitized(path);
+        printf("'.\n");
+        *out_success = true;
+    } else {
+        fprintf(stderr, "Export failed: ");
+        print_sanitized(err[0] != '\0' ? err : "unknown error");
+        fprintf(stderr, "\n");
+    }
+
+cleanup:
+    free_secret(pass2);
+    free_secret(pass1);
+    return keep_running && g_term_signal == 0 && !g_timed_out;
+}
+
+static bool handle_export(CpassSession *session) {
+    char fmt_in[32];
+    printf("Export format ([1] Encrypted .cpass  [2] Plaintext Bitwarden JSON): ");
+    fflush(stdout);
+    InputStatus st = read_line(fmt_in, sizeof(fmt_in));
+    if (st != INPUT_OK) {
+        return report_bad_input(st, "Format", sizeof(fmt_in) - 1U);
+    }
+
+    CliTransferFmt fmt;
+    if (strcmp(fmt_in, "1") == 0 || ascii_streq_ci(fmt_in, "cpass")) {
+        fmt = XFER_FMT_CPASS;
+    } else if (strcmp(fmt_in, "2") == 0 ||
+               ascii_streq_ci(fmt_in, "bitwarden-json") ||
+               ascii_streq_ci(fmt_in, "bw-json") ||
+               ascii_streq_ci(fmt_in, "json")) {
+        fmt = XFER_FMT_BW_JSON;
+    } else {
+        printf("Unknown export format.\n");
+        return true;
+    }
+
+    char path[4096];
+    printf("%s", (fmt == XFER_FMT_BW_JSON) ? "Bitwarden JSON output path (.json): " : "Backup output path (.cpass): ");
+    fflush(stdout);
+    st = read_line(path, sizeof(path));
+    if (st != INPUT_OK) {
+        return report_bad_input(st, "Output path", sizeof(path) - 1U);
+    }
+    if (path[0] == '\0') {
+        printf("Export cancelled.\n");
+        return true;
+    }
+
+    bool stream_abort = false;
+    bool success = false;
+    (void)success;
+    return exec_export_file(session, fmt, path, &stream_abort, &success);
+}
+
+static bool exec_import_file(CpassSession *session,
+                             CliTransferFmt fmt,
+                             const char *path,
+                             bool *out_stream_abort,
+                             bool *out_success) {
+    *out_stream_abort = false;
+    *out_success = false;
+
+    TransferStats stats = {0, 0};
+    char err[256];
+    err[0] = '\0';
+
+    if (fmt == XFER_FMT_CPASS) {
+        char *pass = sodium_malloc(MAX_PASS_LEN);
+        if (!pass) {
+            fprintf(stderr, "Error: out of locked memory.\n");
+            return true;
+        }
+        memset(pass, 0, MAX_PASS_LEN);
+
+        InputStatus st = read_password("Backup password: ", pass, MAX_PASS_LEN);
+        if (st != INPUT_OK) {
+            bool keep = report_bad_input(st, "Backup password", MAX_PASS_LEN - 1U);
+            *out_stream_abort = !keep;
+            free_secret(pass);
+            return keep && g_term_signal == 0 && !g_timed_out;
+        }
+
+        printf("Decrypting and importing backup...\n");
+        bool ok = session_import_cpass(session, path, pass, &stats, err, sizeof(err));
+        free_secret(pass);
+
+        if (ok) {
+            printf("Imported %zu entr%s (%zu skipped).\n",
+                   stats.imported,
+                   stats.imported == 1U ? "y" : "ies",
+                   stats.skipped);
+            *out_success = true;
+        } else {
+            fprintf(stderr, "Import failed: ");
+            print_sanitized(err[0] != '\0' ? err : "unknown error");
+            fprintf(stderr, "\n");
+        }
+    } else if (fmt == XFER_FMT_CSV) {
+        if (session_import_csv(session, path, &stats, err, sizeof(err))) {
+            printf("Imported %zu entr%s (%zu skipped).\n",
+                   stats.imported,
+                   stats.imported == 1U ? "y" : "ies",
+                   stats.skipped);
+            printf("WARNING: Plaintext CSV files expose unencrypted passwords. Securely delete '");
+            print_sanitized(path);
+            printf("' now.\n");
+            *out_success = true;
+        } else {
+            fprintf(stderr, "CSV import failed: ");
+            print_sanitized(err[0] != '\0' ? err : "unknown error");
+            fprintf(stderr, "\n");
+        }
+    } else {
+        if (session_import_bitwarden_json(session, path, &stats, err, sizeof(err))) {
+            printf("Imported %zu entr%s (%zu skipped).\n",
+                   stats.imported,
+                   stats.imported == 1U ? "y" : "ies",
+                   stats.skipped);
+            printf("WARNING: Plaintext Bitwarden JSON files expose unencrypted passwords, TOTP secrets, and passkeys. Securely delete '");
+            print_sanitized(path);
+            printf("' now.\n");
+            *out_success = true;
+        } else {
+            fprintf(stderr, "Bitwarden JSON import failed: ");
+            print_sanitized(err[0] != '\0' ? err : "unknown error");
+            fprintf(stderr, "\n");
+        }
+    }
+
+    return g_term_signal == 0 && !g_timed_out;
+}
+
+static bool handle_import(CpassSession *session) {
+    char fmt_in[32];
+    printf("Import format ([1] Encrypted .cpass  [2] Plaintext CSV  [3] Bitwarden JSON): ");
+    fflush(stdout);
+    InputStatus st = read_line(fmt_in, sizeof(fmt_in));
+    if (st != INPUT_OK) {
+        return report_bad_input(st, "Format", sizeof(fmt_in) - 1U);
+    }
+
+    CliTransferFmt fmt;
+    if (strcmp(fmt_in, "1") == 0 || ascii_streq_ci(fmt_in, "cpass")) {
+        fmt = XFER_FMT_CPASS;
+    } else if (strcmp(fmt_in, "2") == 0 || ascii_streq_ci(fmt_in, "csv")) {
+        fmt = XFER_FMT_CSV;
+    } else if (strcmp(fmt_in, "3") == 0 ||
+               ascii_streq_ci(fmt_in, "bitwarden-json") ||
+               ascii_streq_ci(fmt_in, "bw-json") ||
+               ascii_streq_ci(fmt_in, "json")) {
+        fmt = XFER_FMT_BW_JSON;
+    } else {
+        printf("Unknown import format.\n");
+        return true;
+    }
+
+    char path[4096];
+    printf("Input file path: ");
+    fflush(stdout);
+    st = read_line(path, sizeof(path));
+    if (st != INPUT_OK) {
+        return report_bad_input(st, "Input path", sizeof(path) - 1U);
+    }
+    if (path[0] == '\0') {
+        printf("Import cancelled.\n");
+        return true;
+    }
+
+    bool stream_abort = false;
+    bool success = false;
+    (void)success;
+    return exec_import_file(session, fmt, path, &stream_abort, &success);
+}
+
 static void print_usage(const char *prog) {
     printf("Usage:\n");
     printf("  %s [OPTIONS]                       Launch interactive vault session\n", prog);
@@ -1440,16 +1513,17 @@ static void print_usage(const char *prog) {
            prog, GEN_PASS_MIN, GEN_PASS_MAX, GEN_PASS_DEFAULT);
     printf("  %s get <query> [--reveal]          Copy (or reveal) password for single match\n", prog);
     printf("  %s totp <query> [--reveal]         Copy (or reveal) TOTP code for single match\n", prog);
-    printf("  %s export <file>                   Export encrypted .cpass backup\n", prog);
-    printf("  %s import <file> [--format cpass|csv]\n", prog);
-    printf("                                     Import encrypted .cpass backup or plaintext CSV\n");
+    printf("  %s export <file> [--format cpass|bitwarden-json]\n", prog);
+    printf("                                     Export encrypted .cpass backup (default) or Bitwarden JSON\n");
+    printf("  %s import <file> [--format cpass|csv|bitwarden-json]\n", prog);
+    printf("                                     Import .cpass backup, CSV, or Bitwarden JSON\n");
     printf("  %s agent [status|lock|stop]        Query, lock, or stop cpass-agent\n\n", prog);
     printf("Options:\n");
     printf("  --vault <path>       Path to vault database (default: $XDG_DATA_HOME/cpass/vault.db)\n");
     printf("  --timeout <seconds>  Idle auto-lock timeout in seconds (0 disables, default: %d)\n",
            DEFAULT_IDLE_TIMEOUT_SEC);
     printf("  --reveal             Print generated/fetched secret to stdout instead of clipboard\n");
-    printf("  --format <type>      Import format: cpass or csv (auto-detected from .csv extension)\n");
+    printf("  --format <type>      Transfer format: cpass, csv (import), or bitwarden-json (bw-json)\n");
     printf("  --no-agent           Disable cpass-agent key caching (or set CPASS_NO_AGENT=1)\n");
     printf("  -h, --help           Show this help message and exit\n");
 }
@@ -1458,7 +1532,7 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
     memset(out_opts, 0, sizeof(*out_opts));
     out_opts->cmd = CMD_INTERACTIVE;
     out_opts->gen_len = GEN_PASS_DEFAULT;
-    out_opts->import_fmt = IMPORT_FMT_AUTO;
+    out_opts->xfer_fmt = XFER_FMT_AUTO;
 
     const char *env_timeout = getenv("CPASS_TIMEOUT");
     if (env_timeout && env_timeout[0] != '\0') {
@@ -1522,17 +1596,19 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
                 fval = arg + 9;
             } else {
                 if (i + 1 >= argc) {
-                    fprintf(stderr, "Option --format requires 'cpass' or 'csv'.\n");
+                    fprintf(stderr, "Option --format requires 'cpass', 'csv', or 'bitwarden-json'.\n");
                     return false;
                 }
                 fval = argv[++i];
             }
             if (ascii_streq_ci(fval, "cpass")) {
-                out_opts->import_fmt = IMPORT_FMT_CPASS;
+                out_opts->xfer_fmt = XFER_FMT_CPASS;
             } else if (ascii_streq_ci(fval, "csv")) {
-                out_opts->import_fmt = IMPORT_FMT_CSV;
+                out_opts->xfer_fmt = XFER_FMT_CSV;
+            } else if (ascii_streq_ci(fval, "bitwarden-json") || ascii_streq_ci(fval, "bw-json")) {
+                out_opts->xfer_fmt = XFER_FMT_BW_JSON;
             } else {
-                fprintf(stderr, "Invalid format '%s' (expected 'cpass' or 'csv').\n", fval);
+                fprintf(stderr, "Invalid format '%s' (expected 'cpass', 'csv', or 'bitwarden-json').\n", fval);
                 return false;
             }
             has_format_flag = true;
@@ -1581,15 +1657,16 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
         out_opts->target = pos[1];
     } else if (strcmp(sub, "export") == 0) {
         out_opts->cmd = CMD_EXPORT;
-        if (out_opts->reveal || has_format_flag || pos_count != 2U || pos[1][0] == '\0') {
-            fprintf(stderr, "Usage: cpass export <file>\n");
+        if (out_opts->reveal || out_opts->xfer_fmt == XFER_FMT_CSV ||
+            pos_count != 2U || pos[1][0] == '\0') {
+            fprintf(stderr, "Usage: cpass export <file> [--format cpass|bitwarden-json]\n");
             return false;
         }
         out_opts->target = pos[1];
     } else if (strcmp(sub, "import") == 0) {
         out_opts->cmd = CMD_IMPORT;
         if (out_opts->reveal || pos_count != 2U || pos[1][0] == '\0') {
-            fprintf(stderr, "Usage: cpass import <file> [--format cpass|csv]\n");
+            fprintf(stderr, "Usage: cpass import <file> [--format cpass|csv|bitwarden-json]\n");
             return false;
         }
         out_opts->target = pos[1];
@@ -1979,9 +2056,10 @@ int main(int argc, char **argv) {
         goto shutdown;
     }
     if (opts.cmd == CMD_EXPORT) {
+        CliTransferFmt fmt = (opts.xfer_fmt == XFER_FMT_BW_JSON) ? XFER_FMT_BW_JSON : XFER_FMT_CPASS;
         bool stream_abort = false;
         bool success = false;
-        (void)exec_export_backup(&session, opts.target, &stream_abort, &success);
+        (void)exec_export_file(&session, fmt, opts.target, &stream_abort, &success);
         if (g_term_signal != 0) {
             exit_code = 128 + (int)g_term_signal;
         } else if (g_timed_out) {
@@ -1992,11 +2070,19 @@ int main(int argc, char **argv) {
         goto shutdown;
     }
     if (opts.cmd == CMD_IMPORT) {
-        bool is_csv = (opts.import_fmt == IMPORT_FMT_CSV) ||
-                      (opts.import_fmt == IMPORT_FMT_AUTO && ends_with_ci(opts.target, ".csv"));
+        CliTransferFmt fmt = opts.xfer_fmt;
+        if (fmt == XFER_FMT_AUTO) {
+            if (ends_with_ci(opts.target, ".csv")) {
+                fmt = XFER_FMT_CSV;
+            } else if (ends_with_ci(opts.target, ".json")) {
+                fmt = XFER_FMT_BW_JSON;
+            } else {
+                fmt = XFER_FMT_CPASS;
+            }
+        }
         bool stream_abort = false;
         bool success = false;
-        (void)exec_import_file(&session, is_csv, opts.target, &stream_abort, &success);
+        (void)exec_import_file(&session, fmt, opts.target, &stream_abort, &success);
         if (g_term_signal != 0) {
             exit_code = 128 + (int)g_term_signal;
         } else if (g_timed_out) {

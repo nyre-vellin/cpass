@@ -23,7 +23,10 @@
 #define AAD_MAX_LEN          64U
 #define ENTRY_UUID_LEN       16U
 #define META_PACKED_MAX      (3U * 4U + MAX_TITLE_LEN + MAX_USER_LEN + MAX_URL_LEN)
-#define SECRET_PACKED_MAX    (3U * 4U + MAX_PASS_LEN + MAX_NOTES_LEN + MAX_TOTP_LEN)
+#define PASSKEY_PACKED_MAX   (13U * 4U + MAX_PK_ID_LEN + (3U * MAX_PK_SHORT_LEN) + \
+                              MAX_PK_KEYVAL_LEN + (5U * MAX_PK_FIELD_LEN) + \
+                              MAX_PK_COUNTER_LEN + MAX_PK_BOOL_LEN + MAX_PK_DATE_LEN)
+#define SECRET_PACKED_MAX    (4U * 4U + MAX_PASS_LEN + MAX_NOTES_LEN + MAX_TOTP_LEN + PASSKEY_PACKED_MAX)
 #define DB_STMT_CACHE_MAX    8U
 
 static const char CANARY_TEXT[]           = "CPASS_VALID_VAULT_V3";
@@ -288,24 +291,62 @@ static sqlite3_stmt *db_stmt_acquire(sqlite3 *db,
                                                                                           return true;
                                                                                                         }
 
-                                                                                                        static bool pack_secret(const VaultEntry *entry,
-                                                                                                                                uint8_t *out_buf,
-                                                                                                                                size_t cap,
-                                                                                                                                size_t *out_len) {
-                                                                                                            size_t offset = 0;
-                                                                                                            if (!pack_field(out_buf, cap, &offset, entry->password, sizeof(entry->password)) ||
-                                                                                                                !pack_field(out_buf, cap, &offset, entry->notes, sizeof(entry->notes))) {
-                                                                                                                crypto_wipe(out_buf, cap);
-                                                                                                            return false;
-                                                                                                                }
-                                                                                                                if (entry->totp[0] != '\0' &&
-                                                                                                                    !pack_field(out_buf, cap, &offset, entry->totp, sizeof(entry->totp))) {
-                                                                                                                    crypto_wipe(out_buf, cap);
-                                                                                                                return false;
-                                                                                                                    }
-                                                                                                                    *out_len = offset;
-                                                                                                                    return true;
-                                                                                                                                }
+static bool pack_passkey_subblob(uint8_t *buf,
+                                 size_t cap,
+                                 size_t *offset,
+                                 const VaultPasskey *pk) {
+    if (cap - *offset < 4U) {
+        return false;
+    }
+    size_t len_off = *offset;
+    *offset += 4U;
+    size_t sub_start = *offset;
+
+    for (size_t i = 0; i < VAULT_PASSKEY_FIELD_COUNT; i++) {
+        size_t f_off = 0;
+        size_t f_cap = 0;
+        if (!vault_passkey_field_meta(i, &f_off, &f_cap)) {
+            return false;
+        }
+        const char *field = (const char *)pk + f_off;
+        if (!pack_field(buf, cap, offset, field, f_cap)) {
+            return false;
+        }
+    }
+
+    size_t sub_len = *offset - sub_start;
+    if (sub_len > PASSKEY_PACKED_MAX || sub_len > (size_t)UINT32_MAX) {
+        return false;
+    }
+    write_le32(buf + len_off, (uint32_t)sub_len);
+    return true;
+}
+
+static bool pack_secret(const VaultEntry *entry,
+                        uint8_t *out_buf,
+                        size_t cap,
+                        size_t *out_len) {
+    size_t offset = 0;
+    if (!pack_field(out_buf, cap, &offset, entry->password, sizeof(entry->password)) ||
+        !pack_field(out_buf, cap, &offset, entry->notes, sizeof(entry->notes))) {
+        crypto_wipe(out_buf, cap);
+        return false;
+    }
+    if (entry->passkey.present) {
+        if (!vault_passkey_is_valid(&entry->passkey) ||
+            !pack_field(out_buf, cap, &offset, entry->totp, sizeof(entry->totp)) ||
+            !pack_passkey_subblob(out_buf, cap, &offset, &entry->passkey)) {
+            crypto_wipe(out_buf, cap);
+            return false;
+        }
+    } else if (entry->totp[0] != '\0' &&
+               !pack_field(out_buf, cap, &offset, entry->totp, sizeof(entry->totp))) {
+        crypto_wipe(out_buf, cap);
+        return false;
+    }
+    *out_len = offset;
+    return true;
+}
 
                                                                                                                                 static bool unpack_field(const uint8_t *pt,
                                                                                                                                                          size_t pt_len,
@@ -373,36 +414,102 @@ static sqlite3_stmt *db_stmt_acquire(sqlite3 *db,
                                                                                                                                                                                                                     return true;
                                                                                                                                                                                                                 }
 
-                                                                                                                                                                                                                static bool unpack_secret(const uint8_t *pt,
-                                                                                                                                                                                                                                          size_t pt_len,
-                                                                                                                                                                                                                                          char *out_password,
-                                                                                                                                                                                                                                          size_t pass_cap,
-                                                                                                                                                                                                                                          char *out_notes,
-                                                                                                                                                                                                                                          size_t notes_cap,
-                                                                                                                                                                                                                                          char *out_totp,
-                                                                                                                                                                                                                                          size_t totp_cap) {
-                                                                                                                                                                                                                    if (totp_cap > 0) {
-                                                                                                                                                                                                                        out_totp[0] = '\0';
-                                                                                                                                                                                                                    }
-                                                                                                                                                                                                                    size_t offset = 0;
-                                                                                                                                                                                                                    if (!unpack_field(pt, pt_len, &offset, out_password, pass_cap) ||
-                                                                                                                                                                                                                        !unpack_field(pt, pt_len, &offset, out_notes, notes_cap)) {
-                                                                                                                                                                                                                        crypto_wipe(out_password, pass_cap);
-                                                                                                                                                                                                                    crypto_wipe(out_notes, notes_cap);
-                                                                                                                                                                                                                    crypto_wipe(out_totp, totp_cap);
-                                                                                                                                                                                                                    return false;
-                                                                                                                                                                                                                        }
-                                                                                                                                                                                                                        /* Backward compatibility: existing v3 secret_blobs contain only [password][notes] */
-                                                                                                                                                                                                                        if (offset < pt_len) {
-                                                                                                                                                                                                                            if (!unpack_field(pt, pt_len, &offset, out_totp, totp_cap) || offset != pt_len) {
-                                                                                                                                                                                                                                crypto_wipe(out_password, pass_cap);
-                                                                                                                                                                                                                                crypto_wipe(out_notes, notes_cap);
-                                                                                                                                                                                                                                crypto_wipe(out_totp, totp_cap);
-                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                            }
-                                                                                                                                                                                                                        }
-                                                                                                                                                                                                                        return true;
-                                                                                                                                                                                                                                          }
+static void wipe_secret_outputs(char *out_password,
+                                size_t pass_cap,
+                                char *out_notes,
+                                size_t notes_cap,
+                                char *out_totp,
+                                size_t totp_cap,
+                                VaultPasskey *out_passkey) {
+    crypto_wipe(out_password, pass_cap);
+    crypto_wipe(out_notes, notes_cap);
+    crypto_wipe(out_totp, totp_cap);
+    if (out_passkey) {
+        crypto_wipe(out_passkey, sizeof(*out_passkey));
+    }
+}
+
+static bool unpack_passkey_subblob(const uint8_t *pt,
+                                   size_t pt_len,
+                                   size_t *offset,
+                                   VaultPasskey *out_passkey) {
+    if (pt_len - *offset < 4U) {
+        return false;
+    }
+    uint32_t sub_len = read_le32(pt + *offset);
+    *offset += 4U;
+
+    if ((size_t)sub_len > pt_len - *offset || (size_t)sub_len > PASSKEY_PACKED_MAX) {
+        return false;
+    }
+
+    const uint8_t *sub_pt = pt + *offset;
+    size_t sub_off = 0;
+    for (size_t i = 0; i < VAULT_PASSKEY_FIELD_COUNT; i++) {
+        size_t f_off = 0;
+        size_t f_cap = 0;
+        if (!vault_passkey_field_meta(i, &f_off, &f_cap)) {
+            return false;
+        }
+        char *field = (char *)out_passkey + f_off;
+        if (!unpack_field(sub_pt, (size_t)sub_len, &sub_off, field, f_cap)) {
+            return false;
+        }
+    }
+
+    if (sub_off != (size_t)sub_len) {
+        return false;
+    }
+
+    *offset += (size_t)sub_len;
+    out_passkey->present = true;
+    return vault_passkey_is_valid(out_passkey);
+}
+
+static bool unpack_secret(const uint8_t *pt,
+                          size_t pt_len,
+                          char *out_password,
+                          size_t pass_cap,
+                          char *out_notes,
+                          size_t notes_cap,
+                          char *out_totp,
+                          size_t totp_cap,
+                          VaultPasskey *out_passkey) {
+    if (totp_cap > 0) {
+        out_totp[0] = '\0';
+    }
+    if (out_passkey) {
+        memset(out_passkey, 0, sizeof(*out_passkey));
+    }
+    if (!out_passkey) {
+        wipe_secret_outputs(out_password, pass_cap, out_notes, notes_cap, out_totp, totp_cap, NULL);
+        return false;
+    }
+
+    size_t offset = 0;
+    if (!unpack_field(pt, pt_len, &offset, out_password, pass_cap) ||
+        !unpack_field(pt, pt_len, &offset, out_notes, notes_cap)) {
+        wipe_secret_outputs(out_password, pass_cap, out_notes, notes_cap, out_totp, totp_cap, out_passkey);
+        return false;
+    }
+
+    /* Backward compatibility: v3 secret_blobs contain [password][notes], +[totp], or +[totp][passkey_subblob] */
+    if (offset < pt_len) {
+        if (!unpack_field(pt, pt_len, &offset, out_totp, totp_cap)) {
+            wipe_secret_outputs(out_password, pass_cap, out_notes, notes_cap, out_totp, totp_cap, out_passkey);
+            return false;
+        }
+    }
+
+    if (offset < pt_len) {
+        if (!unpack_passkey_subblob(pt, pt_len, &offset, out_passkey) || offset != pt_len) {
+            wipe_secret_outputs(out_password, pass_cap, out_notes, notes_cap, out_totp, totp_cap, out_passkey);
+            return false;
+        }
+    }
+
+    return true;
+}
 
                                                                                                                                                                                                                                           static bool decrypt_aead_into(const uint8_t key[VAULT_KEY_LEN],
                                                                                                                                                                                                                                                                 const uint8_t *blob,
@@ -1672,7 +1779,8 @@ static sqlite3_stmt *db_stmt_acquire(sqlite3 *db,
                                                                                                                                                                                                                                                                 out_entry->notes,
                                                                                                                                                                                                                                                                 sizeof(out_entry->notes),
                                                                                                                                                                                                                                                                 out_entry->totp,
-                                                                                                                                                                                                                                                                sizeof(out_entry->totp))) {
+                                                                                                                                                                                                                                                                sizeof(out_entry->totp),
+                                                                                                                                                                                                                                                                &out_entry->passkey)) {
                                                                                                                                                                                                                                                                 out_entry->id = id;
                                                                                                                                                                                                                                                                 ok = true;
                                                                                                                                                                                                                                                                 }

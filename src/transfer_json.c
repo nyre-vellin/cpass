@@ -1,0 +1,1513 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "transfer_internal.h"
+#include "db.h"
+#include "runtime.h"
+#include "totp.h"
+#include "vault.h"
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
+#define BW_JSON_MAX_FILE_LEN (32U * 1024U * 1024U)
+#define JSON_MAX_DEPTH       32U
+#define JSON_TEXT_SCRATCH    4096U
+#define JSON_TOTP_SCRATCH    1024U
+#define JSON_NUM_BUF_CAP     64U
+#define JSON_WRITER_CAP      4096U
+#define BW_MAX_CREDS_ITEM    256U
+
+static const char *const BW_PK_JSON_KEYS[VAULT_PASSKEY_FIELD_COUNT] = {
+    "credentialId",
+    "keyType",
+    "keyAlgorithm",
+    "keyCurve",
+    "keyValue",
+    "rpId",
+    "userHandle",
+    "userName",
+    "counter",
+    "rpName",
+    "userDisplayName",
+    "discoverable",
+    "creationDate"
+};
+
+/* ---------------- Strict Bounded RFC 8259 Parser ---------------- */
+
+typedef struct {
+    const char *src;
+    size_t      len;
+    size_t      pos;
+    char       *err_buf;
+    size_t      err_cap;
+    bool        has_err;
+} JsonParser;
+
+static void jp_fail(JsonParser *p, const char *msg) {
+    if (!p->has_err) {
+        p->has_err = true;
+        transfer_int_set_err(p->err_buf, p->err_cap, "%s", msg);
+    }
+}
+
+static void jp_skip_ws(JsonParser *p) {
+    while (p->pos < p->len) {
+        char c = p->src[p->pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            p->pos++;
+        } else {
+            break;
+        }
+    }
+}
+
+static bool jp_consume(JsonParser *p, char expected) {
+    jp_skip_ws(p);
+    if (p->pos < p->len && p->src[p->pos] == expected) {
+        p->pos++;
+        return true;
+    }
+    return false;
+}
+
+static bool jp_peek_char(JsonParser *p, char *out_ch) {
+    jp_skip_ws(p);
+    if (p->pos >= p->len) {
+        return false;
+    }
+    *out_ch = p->src[p->pos];
+    return true;
+}
+
+static bool jp_parse_hex4(JsonParser *p, uint32_t *out_val) {
+    if (p->len - p->pos < 4U) {
+        jp_fail(p, "Truncated \\uXXXX escape in JSON string.");
+        return false;
+    }
+    uint32_t v = 0;
+    for (size_t i = 0; i < 4U; i++) {
+        unsigned char ch = (unsigned char)p->src[p->pos++];
+        uint32_t d = 0;
+        if (ch >= '0' && ch <= '9') {
+            d = (uint32_t)(ch - '0');
+        } else if (ch >= 'a' && ch <= 'f') {
+            d = (uint32_t)(10 + (ch - 'a'));
+        } else if (ch >= 'A' && ch <= 'F') {
+            d = (uint32_t)(10 + (ch - 'A'));
+        } else {
+            jp_fail(p, "Invalid hex digit in \\uXXXX escape.");
+            return false;
+        }
+        v = (v << 4) | d;
+    }
+    *out_val = v;
+    return true;
+}
+
+static size_t jp_encode_utf8(uint32_t cp, char out[4]) {
+    if (cp <= 0x7FU) {
+        out[0] = (char)cp;
+        return 1U;
+    }
+    if (cp <= 0x7FFU) {
+        out[0] = (char)(0xC0U | (cp >> 6));
+        out[1] = (char)(0x80U | (cp & 0x3FU));
+        return 2U;
+    }
+    if (cp <= 0xFFFFU) {
+        out[0] = (char)(0xE0U | (cp >> 12));
+        out[1] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+        out[2] = (char)(0x80U | (cp & 0x3FU));
+        return 3U;
+    }
+    out[0] = (char)(0xF0U | (cp >> 18));
+    out[1] = (char)(0x80U | ((cp >> 12) & 0x3FU));
+    out[2] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+    out[3] = (char)(0x80U | (cp & 0x3FU));
+    return 4U;
+}
+
+static bool jp_append_bytes(char *dst,
+                            size_t dst_cap,
+                            size_t *out_len,
+                            const char *bytes,
+                            size_t count,
+                            bool allow_truncate,
+                            bool *truncated,
+                            JsonParser *p) {
+    if (!dst) {
+        return true;
+    }
+    if (*truncated) {
+        return true;
+    }
+    if (dst_cap == 0 || count >= dst_cap - *out_len) {
+        if (!allow_truncate) {
+            jp_fail(p, "JSON string field exceeds maximum allowed length.");
+            return false;
+        }
+        *truncated = true;
+        return true;
+    }
+    memcpy(dst + *out_len, bytes, count);
+    *out_len += count;
+    return true;
+}
+
+static bool jp_parse_string(JsonParser *p,
+                            char *dst,
+                            size_t dst_cap,
+                            bool allow_truncate,
+                            bool *out_truncated) {
+    if (out_truncated) {
+        *out_truncated = false;
+    }
+    if (dst && dst_cap > 0) {
+        dst[0] = '\0';
+    }
+    jp_skip_ws(p);
+    if (p->pos >= p->len || p->src[p->pos] != '"') {
+        jp_fail(p, "Expected JSON string.");
+        return false;
+    }
+    p->pos++;
+
+    size_t out_len = 0;
+    bool truncated = false;
+
+    while (p->pos < p->len) {
+        unsigned char c = (unsigned char)p->src[p->pos];
+        if (c == '"') {
+            p->pos++;
+            if (dst && dst_cap > 0) {
+                dst[out_len] = '\0';
+            }
+            if (out_truncated) {
+                *out_truncated = truncated;
+            }
+            return true;
+        }
+        if (c < 0x20U) {
+            jp_fail(p, "Unescaped control character in JSON string.");
+            return false;
+        }
+        if (c != '\\') {
+            p->pos++;
+            char ch = (char)c;
+            if (!jp_append_bytes(dst, dst_cap, &out_len, &ch, 1U, allow_truncate, &truncated, p)) {
+                return false;
+            }
+            continue;
+        }
+
+        p->pos++;
+        if (p->pos >= p->len) {
+            jp_fail(p, "Unterminated escape sequence in JSON string.");
+            return false;
+        }
+        char esc = p->src[p->pos++];
+        if (esc == '"' || esc == '\\' || esc == '/') {
+            if (!jp_append_bytes(dst, dst_cap, &out_len, &esc, 1U, allow_truncate, &truncated, p)) {
+                return false;
+            }
+        } else if (esc == 'b') {
+            char ch = '\b';
+            if (!jp_append_bytes(dst, dst_cap, &out_len, &ch, 1U, allow_truncate, &truncated, p)) {
+                return false;
+            }
+        } else if (esc == 'f') {
+            char ch = '\f';
+            if (!jp_append_bytes(dst, dst_cap, &out_len, &ch, 1U, allow_truncate, &truncated, p)) {
+                return false;
+            }
+        } else if (esc == 'n') {
+            char ch = '\n';
+            if (!jp_append_bytes(dst, dst_cap, &out_len, &ch, 1U, allow_truncate, &truncated, p)) {
+                return false;
+            }
+        } else if (esc == 'r') {
+            char ch = '\r';
+            if (!jp_append_bytes(dst, dst_cap, &out_len, &ch, 1U, allow_truncate, &truncated, p)) {
+                return false;
+            }
+        } else if (esc == 't') {
+            char ch = '\t';
+            if (!jp_append_bytes(dst, dst_cap, &out_len, &ch, 1U, allow_truncate, &truncated, p)) {
+                return false;
+            }
+        } else if (esc == 'u') {
+            uint32_t cp1 = 0;
+            if (!jp_parse_hex4(p, &cp1)) {
+                return false;
+            }
+            uint32_t cp = cp1;
+            if (cp1 >= 0xD800U && cp1 <= 0xDBFFU) {
+                if (p->len - p->pos < 2U || p->src[p->pos] != '\\' || p->src[p->pos + 1U] != 'u') {
+                    jp_fail(p, "Unpaired UTF-16 high surrogate in JSON string.");
+                    return false;
+                }
+                p->pos += 2U;
+                uint32_t cp2 = 0;
+                if (!jp_parse_hex4(p, &cp2)) {
+                    return false;
+                }
+                if (cp2 < 0xDC00U || cp2 > 0xDFFFU) {
+                    jp_fail(p, "Invalid UTF-16 low surrogate in JSON string.");
+                    return false;
+                }
+                cp = 0x10000U + (((cp1 - 0xD800U) << 10) | (cp2 - 0xDC00U));
+            } else if (cp1 >= 0xDC00U && cp1 <= 0xDFFFU) {
+                jp_fail(p, "Unexpected lone UTF-16 low surrogate in JSON string.");
+                return false;
+            }
+            if (cp == 0U) {
+                if (dst) {
+                    jp_fail(p, "JSON string contains embedded NUL character.");
+                    return false;
+                }
+            } else {
+                char u8[4];
+                size_t u8_len = jp_encode_utf8(cp, u8);
+                if (!jp_append_bytes(dst, dst_cap, &out_len, u8, u8_len, allow_truncate, &truncated, p)) {
+                    return false;
+                }
+            }
+        } else {
+            jp_fail(p, "Invalid escape sequence in JSON string.");
+            return false;
+        }
+    }
+
+    jp_fail(p, "Unterminated JSON string.");
+    return false;
+}
+
+static bool jp_parse_null(JsonParser *p) {
+    jp_skip_ws(p);
+    if (p->len - p->pos >= 4U && memcmp(p->src + p->pos, "null", 4U) == 0) {
+        p->pos += 4U;
+        return true;
+    }
+    jp_fail(p, "Invalid JSON literal (expected null).");
+    return false;
+}
+
+static bool jp_parse_bool(JsonParser *p, bool *out_val) {
+    jp_skip_ws(p);
+    if (p->len - p->pos >= 4U && memcmp(p->src + p->pos, "true", 4U) == 0) {
+        p->pos += 4U;
+        *out_val = true;
+        return true;
+    }
+    if (p->len - p->pos >= 5U && memcmp(p->src + p->pos, "false", 5U) == 0) {
+        p->pos += 5U;
+        *out_val = false;
+        return true;
+    }
+    jp_fail(p, "Expected JSON boolean.");
+    return false;
+}
+
+static bool is_ascii_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+static bool jp_parse_number(JsonParser *p, char *out_buf, size_t out_cap) {
+    jp_skip_ws(p);
+    size_t start = p->pos;
+    if (p->pos < p->len && p->src[p->pos] == '-') {
+        p->pos++;
+    }
+    if (p->pos >= p->len) {
+        jp_fail(p, "Invalid JSON number.");
+        return false;
+    }
+    if (p->src[p->pos] == '0') {
+        p->pos++;
+        if (p->pos < p->len && is_ascii_digit(p->src[p->pos])) {
+            jp_fail(p, "Invalid leading zero in JSON number.");
+            return false;
+        }
+    } else if (p->src[p->pos] >= '1' && p->src[p->pos] <= '9') {
+        while (p->pos < p->len && is_ascii_digit(p->src[p->pos])) {
+            p->pos++;
+        }
+    } else {
+        jp_fail(p, "Invalid JSON number.");
+        return false;
+    }
+
+    if (p->pos < p->len && p->src[p->pos] == '.') {
+        p->pos++;
+        if (p->pos >= p->len || !is_ascii_digit(p->src[p->pos])) {
+            jp_fail(p, "Invalid fraction in JSON number.");
+            return false;
+        }
+        while (p->pos < p->len && is_ascii_digit(p->src[p->pos])) {
+            p->pos++;
+        }
+    }
+
+    if (p->pos < p->len && (p->src[p->pos] == 'e' || p->src[p->pos] == 'E')) {
+        p->pos++;
+        if (p->pos < p->len && (p->src[p->pos] == '+' || p->src[p->pos] == '-')) {
+            p->pos++;
+        }
+        if (p->pos >= p->len || !is_ascii_digit(p->src[p->pos])) {
+            jp_fail(p, "Invalid exponent in JSON number.");
+            return false;
+        }
+        while (p->pos < p->len && is_ascii_digit(p->src[p->pos])) {
+            p->pos++;
+        }
+    }
+
+    if (out_buf && out_cap > 0) {
+        size_t nlen = p->pos - start;
+        if (nlen >= out_cap) {
+            jp_fail(p, "JSON number exceeds maximum length.");
+            return false;
+        }
+        memcpy(out_buf, p->src + start, nlen);
+        out_buf[nlen] = '\0';
+    }
+    return true;
+}
+
+static bool jp_skip_value(JsonParser *p, size_t depth) {
+    char ch = '\0';
+    if (!jp_peek_char(p, &ch)) {
+        jp_fail(p, "Unexpected end of JSON input.");
+        return false;
+    }
+    if (ch == '"') {
+        return jp_parse_string(p, NULL, 0U, true, NULL);
+    }
+    if (ch == 'n') {
+        return jp_parse_null(p);
+    }
+    if (ch == 't' || ch == 'f') {
+        bool b = false;
+        return jp_parse_bool(p, &b);
+    }
+    if (ch == '-' || is_ascii_digit(ch)) {
+        return jp_parse_number(p, NULL, 0U);
+    }
+    if (ch == '{') {
+        if (depth >= JSON_MAX_DEPTH) {
+            jp_fail(p, "JSON nesting depth exceeds maximum.");
+            return false;
+        }
+        p->pos++;
+        if (jp_consume(p, '}')) {
+            return true;
+        }
+        for (;;) {
+            if (!jp_parse_string(p, NULL, 0U, true, NULL) ||
+                !jp_consume(p, ':') ||
+                !jp_skip_value(p, depth + 1U)) {
+                if (!p->has_err) {
+                    jp_fail(p, "Malformed JSON object.");
+                }
+                return false;
+            }
+            if (jp_consume(p, ',')) {
+                continue;
+            }
+            if (jp_consume(p, '}')) {
+                return true;
+            }
+            jp_fail(p, "Expected ',' or '}' in JSON object.");
+            return false;
+        }
+    }
+    if (ch == '[') {
+        if (depth >= JSON_MAX_DEPTH) {
+            jp_fail(p, "JSON nesting depth exceeds maximum.");
+            return false;
+        }
+        p->pos++;
+        if (jp_consume(p, ']')) {
+            return true;
+        }
+        for (;;) {
+            if (!jp_skip_value(p, depth + 1U)) {
+                return false;
+            }
+            if (jp_consume(p, ',')) {
+                continue;
+            }
+            if (jp_consume(p, ']')) {
+                return true;
+            }
+            jp_fail(p, "Expected ',' or ']' in JSON array.");
+            return false;
+        }
+    }
+
+    jp_fail(p, "Unexpected token in JSON input.");
+    return false;
+}
+
+static bool jp_parse_string_or_null(JsonParser *p,
+                                    char *dst,
+                                    size_t dst_cap,
+                                    bool allow_truncate,
+                                    bool *out_truncated) {
+    char ch = '\0';
+    if (!jp_peek_char(p, &ch)) {
+        jp_fail(p, "Unexpected end of JSON input.");
+        return false;
+    }
+    if (ch == 'n') {
+        if (dst && dst_cap > 0) {
+            dst[0] = '\0';
+        }
+        if (out_truncated) {
+            *out_truncated = false;
+        }
+        return jp_parse_null(p);
+    }
+    return jp_parse_string(p, dst, dst_cap, allow_truncate, out_truncated);
+}
+
+/* ---------------- Bitwarden JSON Import ---------------- */
+
+typedef struct {
+    bool         has_type;
+    int64_t      item_type;
+    bool         has_login;
+    char         name_raw[JSON_TEXT_SCRATCH];
+    char         notes_raw[JSON_TEXT_SCRATCH];
+    char         user_raw[JSON_TEXT_SCRATCH];
+    char         url[MAX_URL_LEN];
+    char         password[MAX_PASS_LEN];
+    char         totp_raw[JSON_TOTP_SCRATCH];
+    bool         totp_trunc;
+    VaultPasskey *creds;
+    size_t       cred_count;
+    size_t       cred_cap;
+    char         key_buf[64];
+    char         str_scratch[JSON_TEXT_SCRATCH];
+} BwItemBuf;
+
+static bool bw_push_cred(BwItemBuf *item, const VaultPasskey *pk) {
+    if (item->cred_count >= BW_MAX_CREDS_ITEM) {
+        return false;
+    }
+    if (item->cred_count == item->cred_cap) {
+        size_t new_cap = (item->cred_cap == 0) ? 4U : (item->cred_cap * 2U);
+        if (new_cap > BW_MAX_CREDS_ITEM) {
+            new_cap = BW_MAX_CREDS_ITEM;
+        }
+        VaultPasskey *next = sodium_malloc(new_cap * sizeof(VaultPasskey));
+        if (!next) {
+            return false;
+        }
+        memset(next, 0, new_cap * sizeof(VaultPasskey));
+        if (item->creds && item->cred_count > 0) {
+            memcpy(next, item->creds, item->cred_count * sizeof(VaultPasskey));
+        }
+        cpass_secret_free(item->creds);
+        item->creds = next;
+        item->cred_cap = new_cap;
+    }
+    memcpy(&item->creds[item->cred_count++], pk, sizeof(*pk));
+    return true;
+}
+
+static bool bw_parse_fido2_cred(JsonParser *p, size_t depth, BwItemBuf *item, VaultPasskey *out_pk) {
+    if (depth >= JSON_MAX_DEPTH) {
+        jp_fail(p, "JSON nesting depth exceeds maximum.");
+        return false;
+    }
+    if (!jp_consume(p, '{')) {
+        jp_fail(p, "Expected passkey credential object in fido2Credentials.");
+        return false;
+    }
+
+    memset(out_pk, 0, sizeof(*out_pk));
+    bool has_key_type = false;
+
+    if (!jp_consume(p, '}')) {
+        for (;;) {
+            if (!jp_parse_string(p, item->key_buf, sizeof(item->key_buf), true, NULL) ||
+                !jp_consume(p, ':')) {
+                if (!p->has_err) {
+                    jp_fail(p, "Malformed passkey credential object.");
+                }
+                return false;
+            }
+
+            if (strcmp(item->key_buf, "counter") == 0) {
+                char ch = '\0';
+                if (!jp_peek_char(p, &ch)) {
+                    jp_fail(p, "Unexpected end of JSON in passkey counter.");
+                    return false;
+                }
+                if (ch == 'n') {
+                    if (!jp_parse_null(p)) {
+                        return false;
+                    }
+                    out_pk->counter[0] = '\0';
+                } else if (ch == '"') {
+                    if (!jp_parse_string(p, out_pk->counter, sizeof(out_pk->counter), false, NULL)) {
+                        return false;
+                    }
+                } else if (is_ascii_digit(ch)) {
+                    char nbuf[JSON_NUM_BUF_CAP];
+                    if (!jp_parse_number(p, nbuf, sizeof(nbuf))) {
+                        return false;
+                    }
+                    size_t nlen = strlen(nbuf);
+                    if (nlen >= sizeof(out_pk->counter)) {
+                        jp_fail(p, "Passkey counter exceeds maximum length.");
+                        return false;
+                    }
+                    for (size_t i = 0; i < nlen; i++) {
+                        if (!is_ascii_digit(nbuf[i])) {
+                            jp_fail(p, "Passkey numeric counter must be a non-negative integer.");
+                            return false;
+                        }
+                    }
+                    memcpy(out_pk->counter, nbuf, nlen + 1U);
+                } else {
+                    jp_fail(p, "Invalid passkey counter type in Bitwarden JSON.");
+                    return false;
+                }
+            } else if (strcmp(item->key_buf, "discoverable") == 0) {
+                char ch = '\0';
+                if (!jp_peek_char(p, &ch)) {
+                    jp_fail(p, "Unexpected end of JSON in passkey discoverable.");
+                    return false;
+                }
+                if (ch == 'n') {
+                    if (!jp_parse_null(p)) {
+                        return false;
+                    }
+                    out_pk->discoverable[0] = '\0';
+                } else if (ch == 't' || ch == 'f') {
+                    bool b = false;
+                    if (!jp_parse_bool(p, &b)) {
+                        return false;
+                    }
+                    snprintf(out_pk->discoverable, sizeof(out_pk->discoverable), "%s", b ? "true" : "false");
+                } else if (ch == '"') {
+                    if (!jp_parse_string(p, out_pk->discoverable, sizeof(out_pk->discoverable), false, NULL)) {
+                        return false;
+                    }
+                } else {
+                    jp_fail(p, "Invalid passkey discoverable type in Bitwarden JSON.");
+                    return false;
+                }
+            } else {
+                size_t matched_idx = VAULT_PASSKEY_FIELD_COUNT;
+                for (size_t i = 0; i < VAULT_PASSKEY_FIELD_COUNT; i++) {
+                    if (strcmp(item->key_buf, BW_PK_JSON_KEYS[i]) == 0) {
+                        matched_idx = i;
+                        break;
+                    }
+                }
+                if (matched_idx < VAULT_PASSKEY_FIELD_COUNT) {
+                    size_t f_off = 0;
+                    size_t f_cap = 0;
+                    if (!vault_passkey_field_meta(matched_idx, &f_off, &f_cap)) {
+                        return false;
+                    }
+                    if (matched_idx == 1U) {
+                        has_key_type = true;
+                    }
+                    if (!jp_parse_string_or_null(p, (char *)out_pk + f_off, f_cap, false, NULL)) {
+                        return false;
+                    }
+                } else {
+                    if (!jp_skip_value(p, depth + 1U)) {
+                        return false;
+                    }
+                }
+            }
+
+            if (jp_consume(p, ',')) {
+                continue;
+            }
+            if (jp_consume(p, '}')) {
+                break;
+            }
+            jp_fail(p, "Expected ',' or '}' in passkey credential object.");
+            return false;
+        }
+    }
+
+    if (!has_key_type) {
+        snprintf(out_pk->key_type, sizeof(out_pk->key_type), "public-key");
+    }
+    out_pk->present = true;
+    if (!vault_passkey_is_valid(out_pk)) {
+        jp_fail(p, "Passkey credential is missing required fields or contains control characters.");
+        return false;
+    }
+    return true;
+}
+
+static bool bw_parse_fido2_array(JsonParser *p, size_t depth, BwItemBuf *item) {
+    char ch = '\0';
+    if (!jp_peek_char(p, &ch)) {
+        jp_fail(p, "Unexpected end of JSON in fido2Credentials.");
+        return false;
+    }
+    if (ch == 'n') {
+        return jp_parse_null(p);
+    }
+    if (depth >= JSON_MAX_DEPTH) {
+        jp_fail(p, "JSON nesting depth exceeds maximum.");
+        return false;
+    }
+    if (!jp_consume(p, '[')) {
+        jp_fail(p, "Expected array for login.fido2Credentials.");
+        return false;
+    }
+    if (jp_consume(p, ']')) {
+        return true;
+    }
+
+    VaultPasskey *tmp_pk = sodium_malloc(sizeof(*tmp_pk));
+    if (!tmp_pk) {
+        jp_fail(p, "Out of locked memory.");
+        return false;
+    }
+
+    bool ok = true;
+    for (;;) {
+        memset(tmp_pk, 0, sizeof(*tmp_pk));
+        if (!bw_parse_fido2_cred(p, depth + 1U, item, tmp_pk)) {
+            ok = false;
+            break;
+        }
+        if (!bw_push_cred(item, tmp_pk)) {
+            jp_fail(p, "Too many passkeys on a single login or out of locked memory.");
+            ok = false;
+            break;
+        }
+        if (jp_consume(p, ',')) {
+            continue;
+        }
+        if (jp_consume(p, ']')) {
+            break;
+        }
+        jp_fail(p, "Expected ',' or ']' in fido2Credentials array.");
+        ok = false;
+        break;
+    }
+
+    cpass_secret_free(tmp_pk);
+    return ok;
+}
+
+static bool bw_parse_uris_array(JsonParser *p, size_t depth, BwItemBuf *item) {
+    char ch = '\0';
+    if (!jp_peek_char(p, &ch)) {
+        jp_fail(p, "Unexpected end of JSON in login.uris.");
+        return false;
+    }
+    if (ch == 'n') {
+        return jp_parse_null(p);
+    }
+    if (depth >= JSON_MAX_DEPTH) {
+        jp_fail(p, "JSON nesting depth exceeds maximum.");
+        return false;
+    }
+    if (!jp_consume(p, '[')) {
+        jp_fail(p, "Expected array for login.uris.");
+        return false;
+    }
+    if (jp_consume(p, ']')) {
+        return true;
+    }
+
+    for (;;) {
+        if (depth + 1U >= JSON_MAX_DEPTH) {
+            jp_fail(p, "JSON nesting depth exceeds maximum.");
+            return false;
+        }
+        if (!jp_consume(p, '{')) {
+            jp_fail(p, "Expected object inside login.uris.");
+            return false;
+        }
+        if (!jp_consume(p, '}')) {
+            for (;;) {
+                if (!jp_parse_string(p, item->key_buf, sizeof(item->key_buf), true, NULL) ||
+                    !jp_consume(p, ':')) {
+                    if (!p->has_err) {
+                        jp_fail(p, "Malformed URI entry in login.uris.");
+                    }
+                    return false;
+                }
+                if (strcmp(item->key_buf, "uri") == 0) {
+                    if (!jp_parse_string_or_null(p, item->str_scratch, sizeof(item->str_scratch), true, NULL)) {
+                        return false;
+                    }
+                    if (item->url[0] == '\0' && item->str_scratch[0] != '\0') {
+                        char sanitized_url[MAX_URL_LEN];
+                        transfer_int_sanitize_text(item->str_scratch, sanitized_url, sizeof(sanitized_url));
+                        if (sanitized_url[0] != '\0') {
+                            memcpy(item->url, sanitized_url, sizeof(item->url));
+                        }
+                        crypto_wipe(sanitized_url, sizeof(sanitized_url));
+                    }
+                    crypto_wipe(item->str_scratch, sizeof(item->str_scratch));
+                } else {
+                    if (!jp_skip_value(p, depth + 2U)) {
+                        return false;
+                    }
+                }
+                if (jp_consume(p, ',')) {
+                    continue;
+                }
+                if (jp_consume(p, '}')) {
+                    break;
+                }
+                jp_fail(p, "Expected ',' or '}' in login.uris object.");
+                return false;
+            }
+        }
+        if (jp_consume(p, ',')) {
+            continue;
+        }
+        if (jp_consume(p, ']')) {
+            return true;
+        }
+        jp_fail(p, "Expected ',' or ']' in login.uris array.");
+        return false;
+    }
+}
+
+static bool bw_parse_login_obj(JsonParser *p, size_t depth, BwItemBuf *item) {
+    char ch = '\0';
+    if (!jp_peek_char(p, &ch)) {
+        jp_fail(p, "Unexpected end of JSON in login.");
+        return false;
+    }
+    if (ch == 'n') {
+        return jp_parse_null(p);
+    }
+    if (depth >= JSON_MAX_DEPTH) {
+        jp_fail(p, "JSON nesting depth exceeds maximum.");
+        return false;
+    }
+    if (!jp_consume(p, '{')) {
+        jp_fail(p, "Expected object for item.login.");
+        return false;
+    }
+    item->has_login = true;
+    if (jp_consume(p, '}')) {
+        return true;
+    }
+
+    for (;;) {
+        if (!jp_parse_string(p, item->key_buf, sizeof(item->key_buf), true, NULL) ||
+            !jp_consume(p, ':')) {
+            if (!p->has_err) {
+                jp_fail(p, "Malformed item.login object.");
+            }
+            return false;
+        }
+
+        if (strcmp(item->key_buf, "username") == 0) {
+            if (!jp_parse_string_or_null(p, item->user_raw, sizeof(item->user_raw), true, NULL)) {
+                return false;
+            }
+        } else if (strcmp(item->key_buf, "password") == 0) {
+            if (!jp_parse_string_or_null(p, item->password, sizeof(item->password), false, NULL)) {
+                return false;
+            }
+            if (vault_str_has_ctrl(item->password)) {
+                jp_fail(p, "Password in Bitwarden JSON contains disallowed control characters.");
+                return false;
+            }
+        } else if (strcmp(item->key_buf, "totp") == 0) {
+            if (!jp_parse_string_or_null(p, item->totp_raw, sizeof(item->totp_raw), true, &item->totp_trunc)) {
+                return false;
+            }
+        } else if (strcmp(item->key_buf, "uris") == 0) {
+            if (!bw_parse_uris_array(p, depth + 1U, item)) {
+                return false;
+            }
+        } else if (strcmp(item->key_buf, "fido2Credentials") == 0) {
+            if (!bw_parse_fido2_array(p, depth + 1U, item)) {
+                return false;
+            }
+        } else {
+            if (!jp_skip_value(p, depth + 1U)) {
+                return false;
+            }
+        }
+
+        if (jp_consume(p, ',')) {
+            continue;
+        }
+        if (jp_consume(p, '}')) {
+            return true;
+        }
+        jp_fail(p, "Expected ',' or '}' in item.login object.");
+        return false;
+    }
+}
+
+static bool bw_parse_item(JsonParser *p, size_t depth, BwItemBuf *item) {
+    if (depth >= JSON_MAX_DEPTH) {
+        jp_fail(p, "JSON nesting depth exceeds maximum.");
+        return false;
+    }
+    if (!jp_consume(p, '{')) {
+        jp_fail(p, "Expected item object in Bitwarden items array.");
+        return false;
+    }
+    if (jp_consume(p, '}')) {
+        jp_fail(p, "Empty item object in Bitwarden items array.");
+        return false;
+    }
+
+    for (;;) {
+        if (!jp_parse_string(p, item->key_buf, sizeof(item->key_buf), true, NULL) ||
+            !jp_consume(p, ':')) {
+            if (!p->has_err) {
+                jp_fail(p, "Malformed item object in Bitwarden JSON.");
+            }
+            return false;
+        }
+
+        if (strcmp(item->key_buf, "type") == 0) {
+            char nbuf[JSON_NUM_BUF_CAP];
+            if (!jp_parse_number(p, nbuf, sizeof(nbuf))) {
+                return false;
+            }
+            if (!vault_parse_entry_id(nbuf, &item->item_type)) {
+                jp_fail(p, "Invalid item type in Bitwarden JSON.");
+                return false;
+            }
+            item->has_type = true;
+        } else if (strcmp(item->key_buf, "name") == 0) {
+            if (!jp_parse_string_or_null(p, item->name_raw, sizeof(item->name_raw), true, NULL)) {
+                return false;
+            }
+        } else if (strcmp(item->key_buf, "notes") == 0) {
+            if (!jp_parse_string_or_null(p, item->notes_raw, sizeof(item->notes_raw), true, NULL)) {
+                return false;
+            }
+        } else if (strcmp(item->key_buf, "login") == 0) {
+            if (!bw_parse_login_obj(p, depth + 1U, item)) {
+                return false;
+            }
+        } else {
+            if (!jp_skip_value(p, depth + 1U)) {
+                return false;
+            }
+        }
+
+        if (jp_consume(p, ',')) {
+            continue;
+        }
+        if (jp_consume(p, '}')) {
+            break;
+        }
+        jp_fail(p, "Expected ',' or '}' in Bitwarden item object.");
+        return false;
+    }
+
+    if (!item->has_type) {
+        jp_fail(p, "Missing 'type' field in Bitwarden item.");
+        return false;
+    }
+    return true;
+}
+
+static bool bw_append_entry(VaultEntry **entries,
+                            size_t *count,
+                            size_t *cap,
+                            const VaultEntry *e) {
+    if (*count == *cap) {
+        size_t new_cap = (*cap == 0) ? 16U : (*cap * 2U);
+        if (new_cap <= *cap || new_cap > SIZE_MAX / sizeof(VaultEntry)) {
+            return false;
+        }
+        VaultEntry *next = sodium_malloc(new_cap * sizeof(VaultEntry));
+        if (!next) {
+            return false;
+        }
+        memset(next, 0, new_cap * sizeof(VaultEntry));
+        if (*entries && *count > 0) {
+            memcpy(next, *entries, (*count) * sizeof(VaultEntry));
+        }
+        cpass_secret_free(*entries);
+        *entries = next;
+        *cap = new_cap;
+    }
+    memcpy(&(*entries)[(*count)++], e, sizeof(*e));
+    return true;
+}
+
+static void bw_reset_item(BwItemBuf *item) {
+    VaultPasskey *saved_creds = item->creds;
+    size_t saved_cap = item->cred_cap;
+    if (saved_creds && saved_cap > 0) {
+        crypto_wipe(saved_creds, saved_cap * sizeof(VaultPasskey));
+    }
+    crypto_wipe(item, sizeof(*item));
+    item->creds = saved_creds;
+    item->cred_cap = saved_cap;
+}
+
+static bool bw_emit_item_entries(const BwItemBuf *item,
+                                 VaultEntry *scratch_entry,
+                                 VaultEntry **entries,
+                                 size_t *entry_count,
+                                 size_t *entry_cap,
+                                 size_t *pre_skipped,
+                                 JsonParser *p) {
+    if (item->item_type != 1) {
+        (*pre_skipped)++;
+        return true;
+    }
+
+    memset(scratch_entry, 0, sizeof(*scratch_entry));
+    transfer_int_sanitize_text(item->name_raw, scratch_entry->title, sizeof(scratch_entry->title));
+    transfer_int_sanitize_text(item->user_raw, scratch_entry->username, sizeof(scratch_entry->username));
+    memcpy(scratch_entry->url, item->url, sizeof(scratch_entry->url));
+    memcpy(scratch_entry->password, item->password, sizeof(scratch_entry->password));
+    transfer_int_sanitize_text(item->notes_raw, scratch_entry->notes, sizeof(scratch_entry->notes));
+
+    if (!item->totp_trunc && item->totp_raw[0] != '\0') {
+        char norm_totp[MAX_TOTP_LEN];
+        if (totp_normalize_spec(item->totp_raw, norm_totp, sizeof(norm_totp))) {
+            memcpy(scratch_entry->totp, norm_totp, sizeof(scratch_entry->totp));
+        }
+        crypto_wipe(norm_totp, sizeof(norm_totp));
+    }
+
+    if (scratch_entry->title[0] == '\0' && scratch_entry->url[0] != '\0') {
+        transfer_int_extract_url_hostname(scratch_entry->url, scratch_entry->title, sizeof(scratch_entry->title));
+    }
+    if (scratch_entry->title[0] == '\0' && item->cred_count > 0) {
+        transfer_int_sanitize_text(item->creds[0].rp_name, scratch_entry->title, sizeof(scratch_entry->title));
+        if (scratch_entry->title[0] == '\0') {
+            transfer_int_sanitize_text(item->creds[0].rp_id, scratch_entry->title, sizeof(scratch_entry->title));
+        }
+    }
+    if (scratch_entry->title[0] == '\0') {
+        (*pre_skipped)++;
+        return true;
+    }
+
+    if (item->cred_count > 0) {
+        memcpy(&scratch_entry->passkey, &item->creds[0], sizeof(VaultPasskey));
+    }
+    if (!bw_append_entry(entries, entry_count, entry_cap, scratch_entry)) {
+        jp_fail(p, "Out of locked memory storing imported Bitwarden entries.");
+        return false;
+    }
+
+    for (size_t k = 1; k < item->cred_count; k++) {
+        VaultEntry sib;
+        memset(&sib, 0, sizeof(sib));
+        char suffix[32];
+        snprintf(suffix, sizeof(suffix), " (Passkey %zu)", k + 1U);
+        size_t suf_len = strlen(suffix);
+        size_t max_base = (sizeof(sib.title) - 1U > suf_len) ? (sizeof(sib.title) - 1U - suf_len) : 0U;
+        size_t pfx_len = transfer_int_utf8_safe_prefix_len(scratch_entry->title, max_base);
+        if (pfx_len > 0) {
+            memcpy(sib.title, scratch_entry->title, pfx_len);
+        }
+        memcpy(sib.title + pfx_len, suffix, suf_len + 1U);
+        memcpy(sib.username, scratch_entry->username, sizeof(sib.username));
+        memcpy(sib.url, scratch_entry->url, sizeof(sib.url));
+        memcpy(&sib.passkey, &item->creds[k], sizeof(VaultPasskey));
+
+        bool app_ok = bw_append_entry(entries, entry_count, entry_cap, &sib);
+        crypto_wipe(&sib, sizeof(sib));
+        if (!app_ok) {
+            jp_fail(p, "Out of locked memory storing imported passkey entry.");
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool transfer_import_bitwarden_json(sqlite3 *db,
+                                    const uint8_t dek[VAULT_KEY_LEN],
+                                    const char *in_path,
+                                    TransferStats *out_stats,
+                                    char *err_buf,
+                                    size_t err_cap) {
+    if (!db || !dek || !in_path || in_path[0] == '\0' || !out_stats) {
+        transfer_int_set_err(err_buf, err_cap, "Invalid Bitwarden JSON import arguments.");
+        return false;
+    }
+    out_stats->imported = 0;
+    out_stats->skipped = 0;
+
+    uint8_t *raw = NULL;
+    size_t raw_len = 0;
+    if (!transfer_int_read_file_locked(in_path, BW_JSON_MAX_FILE_LEN, &raw, &raw_len, err_buf, err_cap)) {
+        return false;
+    }
+
+    if (raw_len > 0 && memchr(raw, '\0', raw_len) != NULL) {
+        cpass_secret_free(raw);
+        transfer_int_set_err(err_buf, err_cap, "JSON file contains invalid NUL bytes.");
+        return false;
+    }
+
+    size_t start_pos = 0;
+    if (raw_len >= 3U && raw[0] == 0xEFU && raw[1] == 0xBBU && raw[2] == 0xBFU) {
+        start_pos = 3U;
+    }
+
+    JsonParser parser;
+    memset(&parser, 0, sizeof(parser));
+    parser.src = (const char *)raw;
+    parser.len = raw_len;
+    parser.pos = start_pos;
+    parser.err_buf = err_buf;
+    parser.err_cap = err_cap;
+
+    BwItemBuf *item = sodium_malloc(sizeof(*item));
+    VaultEntry *scratch_entry = sodium_malloc(sizeof(*scratch_entry));
+    if (!item || !scratch_entry) {
+        cpass_secret_free(item);
+        cpass_secret_free(scratch_entry);
+        cpass_secret_free(raw);
+        transfer_int_set_err(err_buf, err_cap, "Out of locked memory.");
+        return false;
+    }
+    memset(item, 0, sizeof(*item));
+    memset(scratch_entry, 0, sizeof(*scratch_entry));
+
+    VaultEntry *entries = NULL;
+    size_t entry_count = 0;
+    size_t entry_cap = 0;
+    size_t pre_skipped = 0;
+    bool has_items = false;
+    bool ok = true;
+
+    if (!jp_consume(&parser, '{')) {
+        jp_fail(&parser, "Expected top-level JSON object.");
+        ok = false;
+    } else if (!jp_consume(&parser, '}')) {
+        for (;;) {
+            if (!jp_parse_string(&parser, item->key_buf, sizeof(item->key_buf), true, NULL) ||
+                !jp_consume(&parser, ':')) {
+                if (!parser.has_err) {
+                    jp_fail(&parser, "Malformed top-level Bitwarden JSON object.");
+                }
+                ok = false;
+                break;
+            }
+
+            if (strcmp(item->key_buf, "encrypted") == 0) {
+                bool enc = false;
+                if (!jp_parse_bool(&parser, &enc)) {
+                    ok = false;
+                    break;
+                }
+                if (enc) {
+                    jp_fail(&parser,
+                            "Encrypted Bitwarden JSON is not supported; export unencrypted JSON from Vaultwarden/Bitwarden.");
+                    ok = false;
+                    break;
+                }
+            } else if (strcmp(item->key_buf, "items") == 0) {
+                if (has_items) {
+                    jp_fail(&parser, "Duplicate 'items' array in Bitwarden JSON.");
+                    ok = false;
+                    break;
+                }
+                has_items = true;
+                if (!jp_consume(&parser, '[')) {
+                    jp_fail(&parser, "Expected 'items' to be a JSON array.");
+                    ok = false;
+                    break;
+                }
+                if (!jp_consume(&parser, ']')) {
+                    for (;;) {
+                        bw_reset_item(item);
+                        if (!bw_parse_item(&parser, 2U, item) ||
+                            !bw_emit_item_entries(item,
+                                                  scratch_entry,
+                                                  &entries,
+                                                  &entry_count,
+                                                  &entry_cap,
+                                                  &pre_skipped,
+                                                  &parser)) {
+                            ok = false;
+                            break;
+                        }
+                        if (jp_consume(&parser, ',')) {
+                            continue;
+                        }
+                        if (jp_consume(&parser, ']')) {
+                            break;
+                        }
+                        jp_fail(&parser, "Expected ',' or ']' in Bitwarden 'items' array.");
+                        ok = false;
+                        break;
+                    }
+                    if (!ok) {
+                        break;
+                    }
+                }
+            } else {
+                if (!jp_skip_value(&parser, 1U)) {
+                    ok = false;
+                    break;
+                }
+            }
+
+            if (jp_consume(&parser, ',')) {
+                continue;
+            }
+            if (jp_consume(&parser, '}')) {
+                break;
+            }
+            jp_fail(&parser, "Expected ',' or '}' in top-level Bitwarden JSON.");
+            ok = false;
+            break;
+        }
+    }
+
+    if (ok) {
+        jp_skip_ws(&parser);
+        if (parser.pos != parser.len) {
+            jp_fail(&parser, "Unexpected trailing data after JSON root object.");
+            ok = false;
+        } else if (!has_items) {
+            jp_fail(&parser, "Missing 'items' array in Bitwarden JSON.");
+            ok = false;
+        }
+    }
+
+    cpass_secret_free(item->creds);
+    item->creds = NULL;
+    cpass_secret_free(item);
+    cpass_secret_free(scratch_entry);
+    cpass_secret_free(raw);
+
+    if (ok) {
+        if (entry_count == 0) {
+            out_stats->imported = 0;
+            out_stats->skipped = pre_skipped;
+        } else {
+            ok = transfer_int_insert_entries_atomic(db,
+                                                    dek,
+                                                    entries,
+                                                    entry_count,
+                                                    NULL,
+                                                    out_stats,
+                                                    err_buf,
+                                                    err_cap);
+            if (ok) {
+                out_stats->skipped += pre_skipped;
+            }
+        }
+    }
+
+    cpass_secret_free(entries);
+    return ok;
+}
+
+/* ---------------- Bitwarden JSON Export ---------------- */
+
+typedef struct {
+    int     fd;
+    uint8_t *buf;
+    size_t  cap;
+    size_t  len;
+    bool    failed;
+} JsonWriter;
+
+static bool jw_flush(JsonWriter *w) {
+    if (w->failed) {
+        return false;
+    }
+    if (w->len > 0) {
+        if (!transfer_int_write_all_fd(w->fd, w->buf, w->len)) {
+            w->failed = true;
+            return false;
+        }
+        crypto_wipe(w->buf, w->len);
+        w->len = 0;
+    }
+    return true;
+}
+
+static bool jw_bytes(JsonWriter *w, const char *s, size_t n) {
+    if (w->failed) {
+        return false;
+    }
+    size_t off = 0;
+    while (off < n) {
+        if (w->len == w->cap && !jw_flush(w)) {
+            return false;
+        }
+        size_t chunk = w->cap - w->len;
+        if (chunk > n - off) {
+            chunk = n - off;
+        }
+        memcpy(w->buf + w->len, s + off, chunk);
+        w->len += chunk;
+        off += chunk;
+    }
+    return true;
+}
+
+static bool jw_str(JsonWriter *w, const char *s) {
+    return jw_bytes(w, s, strlen(s));
+}
+
+static bool jw_json_str(JsonWriter *w, const char *s) {
+    static const char hex[] = "0123456789abcdef";
+    if (!jw_bytes(w, "\"", 1U)) {
+        return false;
+    }
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') {
+            if (!jw_bytes(w, "\\\"", 2U)) {
+                return false;
+            }
+        } else if (c == '\\') {
+            if (!jw_bytes(w, "\\\\", 2U)) {
+                return false;
+            }
+        } else if (c == '\b') {
+            if (!jw_bytes(w, "\\b", 2U)) {
+                return false;
+            }
+        } else if (c == '\f') {
+            if (!jw_bytes(w, "\\f", 2U)) {
+                return false;
+            }
+        } else if (c == '\n') {
+            if (!jw_bytes(w, "\\n", 2U)) {
+                return false;
+            }
+        } else if (c == '\r') {
+            if (!jw_bytes(w, "\\r", 2U)) {
+                return false;
+            }
+        } else if (c == '\t') {
+            if (!jw_bytes(w, "\\t", 2U)) {
+                return false;
+            }
+        } else if (c < 0x20U || c == 0x7FU) {
+            char esc[6] = {'\\', 'u', '0', '0', hex[(c >> 4) & 0x0FU], hex[c & 0x0FU]};
+            if (!jw_bytes(w, esc, 6U)) {
+                return false;
+            }
+        } else {
+            char ch = (char)c;
+            if (!jw_bytes(w, &ch, 1U)) {
+                return false;
+            }
+        }
+    }
+    return jw_bytes(w, "\"", 1U);
+}
+
+static bool jw_json_str_or_null(JsonWriter *w, const char *s) {
+    if (!s || s[0] == '\0') {
+        return jw_str(w, "null");
+    }
+    return jw_json_str(w, s);
+}
+
+static void generate_uuid_v4(char out[37]) {
+    static const char hex[] = "0123456789abcdef";
+    uint8_t b[16];
+    randombytes_buf(b, sizeof(b));
+    b[6] = (uint8_t)((b[6] & 0x0FU) | 0x40U);
+    b[8] = (uint8_t)((b[8] & 0x3FU) | 0x80U);
+
+    size_t pos = 0;
+    for (size_t i = 0; i < 16U; i++) {
+        if (i == 4U || i == 6U || i == 8U || i == 10U) {
+            out[pos++] = '-';
+        }
+        out[pos++] = hex[(b[i] >> 4) & 0x0FU];
+        out[pos++] = hex[b[i] & 0x0FU];
+    }
+    out[pos] = '\0';
+}
+
+static bool jw_write_passkey(JsonWriter *w, const VaultPasskey *pk) {
+    if (!pk->present) {
+        return jw_str(w, "[]");
+    }
+    if (!jw_str(w, "[\n          {\n")) {
+        return false;
+    }
+    for (size_t i = 0; i < VAULT_PASSKEY_FIELD_COUNT; i++) {
+        size_t f_off = 0;
+        size_t f_cap = 0;
+        if (!vault_passkey_field_meta(i, &f_off, &f_cap)) {
+            return false;
+        }
+        if (!jw_str(w, "            ") ||
+            !jw_json_str(w, BW_PK_JSON_KEYS[i]) ||
+            !jw_str(w, ": ") ||
+            !jw_json_str(w, (const char *)pk + f_off) ||
+            !jw_str(w, (i + 1U < VAULT_PASSKEY_FIELD_COUNT) ? ",\n" : "\n")) {
+            return false;
+        }
+    }
+    return jw_str(w, "          }\n        ]");
+}
+
+static bool jw_write_entry(JsonWriter *w, const VaultEntry *entry, bool trailing_comma) {
+    char uuid[37];
+    generate_uuid_v4(uuid);
+
+    bool ok = jw_str(w, "    {\n") &&
+              jw_str(w, "      \"id\": ") && jw_json_str(w, uuid) && jw_str(w, ",\n") &&
+              jw_str(w, "      \"organizationId\": null,\n") &&
+              jw_str(w, "      \"folderId\": null,\n") &&
+              jw_str(w, "      \"type\": 1,\n") &&
+              jw_str(w, "      \"reprompt\": 0,\n") &&
+              jw_str(w, "      \"name\": ") && jw_json_str(w, entry->title) && jw_str(w, ",\n") &&
+              jw_str(w, "      \"notes\": ") && jw_json_str_or_null(w, entry->notes) && jw_str(w, ",\n") &&
+              jw_str(w, "      \"favorite\": false,\n") &&
+              jw_str(w, "      \"login\": {\n") &&
+              jw_str(w, "        \"fido2Credentials\": ") && jw_write_passkey(w, &entry->passkey) && jw_str(w, ",\n") &&
+              jw_str(w, "        \"uris\": ");
+
+    if (ok) {
+        if (entry->url[0] != '\0') {
+            ok = jw_str(w, "[\n          {\n            \"match\": null,\n            \"uri\": ") &&
+                 jw_json_str(w, entry->url) &&
+                 jw_str(w, "\n          }\n        ],\n");
+        } else {
+            ok = jw_str(w, "[],\n");
+        }
+    }
+
+    if (ok) {
+        ok = jw_str(w, "        \"username\": ") && jw_json_str_or_null(w, entry->username) && jw_str(w, ",\n") &&
+             jw_str(w, "        \"password\": ") && jw_json_str_or_null(w, entry->password) && jw_str(w, ",\n") &&
+             jw_str(w, "        \"totp\": ") && jw_json_str_or_null(w, entry->totp) && jw_str(w, "\n") &&
+             jw_str(w, "      }\n") &&
+             jw_str(w, trailing_comma ? "    },\n" : "    }\n");
+    }
+
+    return ok;
+}
+
+bool transfer_export_bitwarden_json(sqlite3 *db,
+                                    const uint8_t dek[VAULT_KEY_LEN],
+                                    const char *out_path,
+                                    size_t *out_exported_count,
+                                    char *err_buf,
+                                    size_t err_cap) {
+    if (!db || !dek || !out_path || out_path[0] == '\0') {
+        transfer_int_set_err(err_buf, err_cap, "Invalid Bitwarden JSON export arguments.");
+        return false;
+    }
+    if (out_exported_count) {
+        *out_exported_count = 0;
+    }
+
+    VaultSummary *list = NULL;
+    size_t count = 0;
+    if (!db_list_entries(db, dek, NULL, &list, &count)) {
+        transfer_int_set_err(err_buf, err_cap, "Failed to list vault entries.");
+        return false;
+    }
+
+    VaultEntry *entry = sodium_malloc(sizeof(*entry));
+    uint8_t *wbuf = sodium_malloc(JSON_WRITER_CAP);
+    if (!entry || !wbuf) {
+        cpass_secret_free(entry);
+        cpass_secret_free(wbuf);
+        if (list) {
+            crypto_wipe(list, count * sizeof(VaultSummary));
+            free(list);
+        }
+        transfer_int_set_err(err_buf, err_cap, "Out of locked memory.");
+        return false;
+    }
+
+    int fd = -1;
+    if (!transfer_int_open_new_exclusive(out_path, err_buf, err_cap, &fd)) {
+        cpass_secret_free(entry);
+        cpass_secret_free(wbuf);
+        if (list) {
+            crypto_wipe(list, count * sizeof(VaultSummary));
+            free(list);
+        }
+        return false;
+    }
+
+    JsonWriter w = {fd, wbuf, JSON_WRITER_CAP, 0U, false};
+    bool ok = jw_str(&w, "{\n  \"encrypted\": false,\n  \"folders\": [],\n  \"items\": [");
+    if (ok && count > 0) {
+        ok = jw_str(&w, "\n");
+    }
+
+    for (size_t i = 0; ok && i < count; i++) {
+        memset(entry, 0, sizeof(*entry));
+        if (!db_get_entry(db, dek, list[i].id, entry)) {
+            transfer_int_set_err(err_buf, err_cap, "Failed to decrypt entry during Bitwarden JSON export.");
+            ok = false;
+            break;
+        }
+        if (!jw_write_entry(&w, entry, i + 1U < count)) {
+            transfer_int_set_err(err_buf, err_cap, "Failed writing Bitwarden JSON output '%s': %s",
+                                 out_path, strerror(errno));
+            ok = false;
+            break;
+        }
+        crypto_wipe(entry, sizeof(*entry));
+    }
+
+    if (ok) {
+        ok = jw_str(&w, (count > 0) ? "  ]\n}\n" : "]\n}\n") && jw_flush(&w);
+        if (!ok) {
+            transfer_int_set_err(err_buf, err_cap, "Failed writing Bitwarden JSON output '%s': %s",
+                                 out_path, strerror(errno));
+        }
+    }
+
+    cpass_secret_free(entry);
+    cpass_secret_free(wbuf);
+    if (list) {
+        crypto_wipe(list, count * sizeof(VaultSummary));
+        free(list);
+    }
+
+    if (!ok) {
+#ifdef _WIN32
+        (void)_close(fd);
+#else
+        (void)close(fd);
+#endif
+        (void)remove(out_path);
+        return false;
+    }
+
+    if (!transfer_int_close_sync_fd(fd, out_path, err_buf, err_cap)) {
+        return false;
+    }
+
+    if (out_exported_count) {
+        *out_exported_count = count;
+    }
+    return true;
+}

@@ -1,5 +1,6 @@
 #include "vault.h"
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -131,4 +132,103 @@ bool vault_parse_entry_id(const char *str, int64_t *out_id) {
     }
     *out_id = (int64_t)val;
     return true;
+}
+
+typedef struct {
+    size_t offset;
+    size_t cap;
+} VaultPasskeyFieldDesc;
+
+static const VaultPasskeyFieldDesc PK_FIELDS[VAULT_PASSKEY_FIELD_COUNT] = {
+    {offsetof(VaultPasskey, credential_id),     MAX_PK_ID_LEN},
+    {offsetof(VaultPasskey, key_type),          MAX_PK_SHORT_LEN},
+    {offsetof(VaultPasskey, key_algorithm),     MAX_PK_SHORT_LEN},
+    {offsetof(VaultPasskey, key_curve),         MAX_PK_SHORT_LEN},
+    {offsetof(VaultPasskey, key_value),         MAX_PK_KEYVAL_LEN},
+    {offsetof(VaultPasskey, rp_id),             MAX_PK_FIELD_LEN},
+    {offsetof(VaultPasskey, user_handle),       MAX_PK_FIELD_LEN},
+    {offsetof(VaultPasskey, user_name),         MAX_PK_FIELD_LEN},
+    {offsetof(VaultPasskey, counter),           MAX_PK_COUNTER_LEN},
+    {offsetof(VaultPasskey, rp_name),           MAX_PK_FIELD_LEN},
+    {offsetof(VaultPasskey, user_display_name), MAX_PK_FIELD_LEN},
+    {offsetof(VaultPasskey, discoverable),      MAX_PK_BOOL_LEN},
+    {offsetof(VaultPasskey, creation_date),     MAX_PK_DATE_LEN}
+};
+
+_Static_assert(sizeof(PK_FIELDS) / sizeof(PK_FIELDS[0]) == VAULT_PASSKEY_FIELD_COUNT,
+               "PK_FIELDS count mismatch");
+
+bool vault_passkey_field_meta(size_t index, size_t *out_offset, size_t *out_cap) {
+    if (index >= VAULT_PASSKEY_FIELD_COUNT || !out_offset || !out_cap) {
+        return false;
+    }
+    *out_offset = PK_FIELDS[index].offset;
+    *out_cap = PK_FIELDS[index].cap;
+    return true;
+}
+
+bool vault_passkey_is_valid(const VaultPasskey *pk) {
+    if (!pk) {
+        return false;
+    }
+    if (!pk->present) {
+        return true;
+    }
+    for (size_t i = 0; i < VAULT_PASSKEY_FIELD_COUNT; i++) {
+        const char *field = (const char *)pk + PK_FIELDS[i].offset;
+        if (memchr(field, '\0', PK_FIELDS[i].cap) == NULL) {
+            return false;
+        }
+        if (vault_str_has_ctrl(field)) {
+            return false;
+        }
+    }
+    return pk->credential_id[0] != '\0' &&
+           pk->key_value[0] != '\0' &&
+           pk->rp_id[0] != '\0';
+}
+
+void vault_passkey_format_summary(const VaultPasskey *pk, char *out, size_t cap) {
+    if (!out || cap == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (!pk || !pk->present) {
+        return;
+    }
+
+    char alg_curve[MAX_PK_SHORT_LEN * 2U + 2U];
+    if (pk->key_algorithm[0] != '\0' && pk->key_curve[0] != '\0') {
+        snprintf(alg_curve, sizeof(alg_curve), "%s/%s", pk->key_algorithm, pk->key_curve);
+    } else if (pk->key_algorithm[0] != '\0') {
+        snprintf(alg_curve, sizeof(alg_curve), "%s", pk->key_algorithm);
+    } else if (pk->key_curve[0] != '\0') {
+        snprintf(alg_curve, sizeof(alg_curve), "%s", pk->key_curve);
+    } else {
+        alg_curve[0] = '\0';
+    }
+
+    const char *parts[3] = {pk->user_name, alg_curve, pk->creation_date};
+    char details[MAX_PK_FIELD_LEN + sizeof(alg_curve) + MAX_PK_DATE_LEN + 8U];
+    size_t d_off = 0;
+    details[0] = '\0';
+    for (size_t i = 0; i < 3U; i++) {
+        if (parts[i][0] == '\0') {
+            continue;
+        }
+        int n = snprintf(details + d_off,
+                         sizeof(details) - d_off,
+                         "%s%s",
+                         (d_off > 0) ? ", " : "",
+                         parts[i]);
+        if (n > 0 && (size_t)n < sizeof(details) - d_off) {
+            d_off += (size_t)n;
+        }
+    }
+
+    if (details[0] != '\0') {
+        (void)snprintf(out, cap, "%s (%s)", pk->rp_id, details);
+    } else {
+        (void)snprintf(out, cap, "%s", pk->rp_id);
+    }
 }

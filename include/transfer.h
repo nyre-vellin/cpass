@@ -34,4 +34,18 @@ bool transfer_import_csv(sqlite3 *db,
                          char *err_buf,
                          size_t err_cap);
 
+bool transfer_import_bitwarden_json(sqlite3 *db,
+                                    const uint8_t dek[VAULT_KEY_LEN],
+                                    const char *in_path,
+                                    TransferStats *out_stats,
+                                    char *err_buf,
+                                    size_t err_cap);
+
+bool transfer_export_bitwarden_json(sqlite3 *db,
+                                    const uint8_t dek[VAULT_KEY_LEN],
+                                    const char *out_path,
+                                    size_t *out_exported_count,
+                                    char *err_buf,
+                                    size_t err_cap);
+
 #endif /* TRANSFER_H */

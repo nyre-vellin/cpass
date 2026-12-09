@@ -1117,6 +1117,745 @@ static void test_session_and_runtime(void) {
     printf("PASS: test_session_and_runtime\n");
 }
 
+static void write_le32_test(uint8_t *dst, uint32_t v) {
+    dst[0] = (uint8_t)(v & 0xFFU);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFU);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFU);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static uint32_t read_le32_test(const uint8_t *src) {
+    return ((uint32_t)src[0]) |
+           ((uint32_t)src[1] << 8) |
+           ((uint32_t)src[2] << 16) |
+           ((uint32_t)src[3] << 24);
+}
+
+static void write_le64_test(uint8_t *dst, uint64_t v) {
+    for (size_t i = 0; i < 8U; i++) {
+        dst[i] = (uint8_t)((v >> (i * 8U)) & 0xFFU);
+    }
+}
+
+static size_t append_lp_str_test(uint8_t *dst, size_t cap, size_t off, const char *s) {
+    size_t len = strlen(s);
+    ASSERT_TRUE(4U + len <= cap - off);
+    write_le32_test(dst + off, (uint32_t)len);
+    off += 4U;
+    if (len > 0) {
+        memcpy(dst + off, s, len);
+        off += len;
+    }
+    return off;
+}
+
+static void assert_passkey_equal(const VaultPasskey *a, const VaultPasskey *b) {
+    ASSERT_TRUE(a->present == b->present);
+    ASSERT_TRUE(strcmp(a->credential_id, b->credential_id) == 0);
+    ASSERT_TRUE(strcmp(a->key_type, b->key_type) == 0);
+    ASSERT_TRUE(strcmp(a->key_algorithm, b->key_algorithm) == 0);
+    ASSERT_TRUE(strcmp(a->key_curve, b->key_curve) == 0);
+    ASSERT_TRUE(strcmp(a->key_value, b->key_value) == 0);
+    ASSERT_TRUE(strcmp(a->rp_id, b->rp_id) == 0);
+    ASSERT_TRUE(strcmp(a->user_handle, b->user_handle) == 0);
+    ASSERT_TRUE(strcmp(a->user_name, b->user_name) == 0);
+    ASSERT_TRUE(strcmp(a->counter, b->counter) == 0);
+    ASSERT_TRUE(strcmp(a->rp_name, b->rp_name) == 0);
+    ASSERT_TRUE(strcmp(a->user_display_name, b->user_display_name) == 0);
+    ASSERT_TRUE(strcmp(a->discoverable, b->discoverable) == 0);
+    ASSERT_TRUE(strcmp(a->creation_date, b->creation_date) == 0);
+}
+
+static void assert_entry_get_fails_and_wipes(sqlite3 *db, const uint8_t dek[VAULT_KEY_LEN], int64_t id) {
+    VaultEntry got;
+    memset(&got, 0xAA, sizeof(got));
+    ASSERT_TRUE(!db_get_entry(db, dek, id, &got));
+    const uint8_t *raw = (const uint8_t *)&got;
+    for (size_t i = 0; i < sizeof(got); i++) {
+        ASSERT_TRUE(raw[i] == 0U);
+    }
+}
+
+static void fill_sample_passkey(VaultPasskey *pk, const char *cred, const char *rp_id, const char *key_val) {
+    memset(pk, 0, sizeof(*pk));
+    pk->present = true;
+    snprintf(pk->credential_id, sizeof(pk->credential_id), "%s", cred);
+    snprintf(pk->key_type, sizeof(pk->key_type), "EC");
+    snprintf(pk->key_algorithm, sizeof(pk->key_algorithm), "-7");
+    snprintf(pk->key_curve, sizeof(pk->key_curve), "P-256");
+    snprintf(pk->key_value, sizeof(pk->key_value), "%s", key_val);
+    snprintf(pk->rp_id, sizeof(pk->rp_id), "%s", rp_id);
+    snprintf(pk->user_handle, sizeof(pk->user_handle), "dXNlci1oYW5kbGUtMQ");
+    snprintf(pk->user_name, sizeof(pk->user_name), "alice@example.com");
+    snprintf(pk->counter, sizeof(pk->counter), "17");
+    snprintf(pk->rp_name, sizeof(pk->rp_name), "Example Service");
+    snprintf(pk->user_display_name, sizeof(pk->user_display_name), "Alice Example");
+    snprintf(pk->discoverable, sizeof(pk->discoverable), "true");
+    snprintf(pk->creation_date, sizeof(pk->creation_date), "2026-06-01T09:30:00Z");
+}
+
+static void test_passkey_storage_and_backup(void) {
+    /* Direct validation checks */
+    ASSERT_TRUE(!vault_passkey_is_valid(NULL));
+
+    VaultPasskey pk;
+    memset(&pk, 0, sizeof(pk));
+    ASSERT_TRUE(vault_passkey_is_valid(&pk)); /* !present => valid */
+
+    fill_sample_passkey(&pk, "cred-valid-1", "auth.secret-rp.internal", "MIGH-PRIVATE-KEY-MATERIAL-1");
+    ASSERT_TRUE(vault_passkey_is_valid(&pk));
+
+    pk.credential_id[0] = '\0';
+    ASSERT_TRUE(!vault_passkey_is_valid(&pk));
+    fill_sample_passkey(&pk, "cred-valid-1", "auth.secret-rp.internal", "MIGH-PRIVATE-KEY-MATERIAL-1");
+    pk.key_value[0] = '\0';
+    ASSERT_TRUE(!vault_passkey_is_valid(&pk));
+    fill_sample_passkey(&pk, "cred-valid-1", "auth.secret-rp.internal", "MIGH-PRIVATE-KEY-MATERIAL-1");
+    pk.rp_id[0] = '\0';
+    ASSERT_TRUE(!vault_passkey_is_valid(&pk));
+
+    fill_sample_passkey(&pk, "cred-valid-1", "auth.secret-rp.internal", "MIGH-PRIVATE-KEY-MATERIAL-1");
+    pk.user_name[2] = '\x1b';
+    ASSERT_TRUE(!vault_passkey_is_valid(&pk));
+
+    fill_sample_passkey(&pk, "cred-valid-1", "auth.secret-rp.internal", "MIGH-PRIVATE-KEY-MATERIAL-1");
+    memset(pk.rp_name, 'A', sizeof(pk.rp_name)); /* missing NUL */
+    ASSERT_TRUE(!vault_passkey_is_valid(&pk));
+
+    sqlite3 *db = NULL;
+    ASSERT_TRUE(db_open(":memory:", &db));
+    uint8_t dek[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_init_vault(db, "passkey-vault-pass", dek));
+
+    /* Reject invalid passkey on db_add_entry */
+    VaultEntry invalid_entry;
+    memset(&invalid_entry, 0, sizeof(invalid_entry));
+    snprintf(invalid_entry.title, sizeof(invalid_entry.title), "BrokenPK");
+    invalid_entry.passkey.present = true;
+    snprintf(invalid_entry.passkey.credential_id, sizeof(invalid_entry.passkey.credential_id), "only-cred");
+    ASSERT_TRUE(!db_add_entry(db, dek, &invalid_entry, NULL));
+
+    /* (a) Passkey + password + TOTP */
+    VaultEntry e1;
+    memset(&e1, 0, sizeof(e1));
+    snprintf(e1.title, sizeof(e1.title), "PortalFull");
+    snprintf(e1.username, sizeof(e1.username), "alice");
+    snprintf(e1.url, sizeof(e1.url), "https://portal.example");
+    snprintf(e1.password, sizeof(e1.password), "portal-pw-123");
+    snprintf(e1.notes, sizeof(e1.notes), "with passkey and totp");
+    snprintf(e1.totp, sizeof(e1.totp), "JBSWY3DPEHPK3PXP");
+    fill_sample_passkey(&e1.passkey,
+                        "Y3JlZC1mdWxsLTE",
+                        "auth.secret-rp.internal",
+                        "PRIVATE-KEY-ECDSA-P256-FULL-ENTRY");
+
+    int64_t id1 = 0;
+    ASSERT_TRUE(db_add_entry(db, dek, &e1, &id1) && id1 > 0);
+
+    /* (b) Passkey-only entry with empty password and empty TOTP */
+    VaultEntry e2;
+    memset(&e2, 0, sizeof(e2));
+    snprintf(e2.title, sizeof(e2.title), "PasskeyOnly");
+    snprintf(e2.username, sizeof(e2.username), "pkuser");
+    snprintf(e2.url, sizeof(e2.url), "https://pkonly.example");
+    fill_sample_passkey(&e2.passkey,
+                        "Y3JlZC1vbmx5LTI",
+                        "only.rp-internal.example",
+                        "PRIVATE-KEY-ED25519-ONLY-ENTRY");
+    snprintf(e2.passkey.key_algorithm, sizeof(e2.passkey.key_algorithm), "-8");
+    snprintf(e2.passkey.key_curve, sizeof(e2.passkey.key_curve), "Ed25519");
+    snprintf(e2.passkey.counter, sizeof(e2.passkey.counter), "0");
+
+    int64_t id2 = 0;
+    ASSERT_TRUE(db_add_entry(db, dek, &e2, &id2) && id2 > 0);
+
+    VaultEntry got;
+    ASSERT_TRUE(db_get_entry(db, dek, id1, &got));
+    ASSERT_TRUE(strcmp(got.password, e1.password) == 0);
+    ASSERT_TRUE(strcmp(got.notes, e1.notes) == 0);
+    ASSERT_TRUE(strcmp(got.totp, e1.totp) == 0);
+    assert_passkey_equal(&got.passkey, &e1.passkey);
+    crypto_wipe(&got, sizeof(got));
+
+    ASSERT_TRUE(db_get_entry(db, dek, id2, &got));
+    ASSERT_TRUE(got.password[0] == '\0');
+    ASSERT_TRUE(got.notes[0] == '\0');
+    ASSERT_TRUE(got.totp[0] == '\0');
+    assert_passkey_equal(&got.passkey, &e2.passkey);
+    crypto_wipe(&got, sizeof(got));
+
+    /* Metadata separation: db_list_entries must never match key_value or rp_id */
+    VaultSummary *list = NULL;
+    size_t count = 0;
+    ASSERT_TRUE(db_list_entries(db, dek, "PRIVATE-KEY-ECDSA-P256-FULL-ENTRY", &list, &count));
+    ASSERT_TRUE(count == 0U && list == NULL);
+    ASSERT_TRUE(db_list_entries(db, dek, "auth.secret-rp.internal", &list, &count));
+    ASSERT_TRUE(count == 0U && list == NULL);
+    ASSERT_TRUE(db_list_entries(db, dek, "only.rp-internal.example", &list, &count));
+    ASSERT_TRUE(count == 0U && list == NULL);
+    ASSERT_TRUE(db_list_entries(db, dek, "PortalFull", &list, &count));
+    ASSERT_TRUE(count == 1U && list[0].id == id1);
+    crypto_wipe(list, count * sizeof(VaultSummary));
+    free(list);
+
+    /* Corrupting / truncating 4-field secret_blob fails cleanly and wipes output */
+    BlobCopy raw_sec1 = read_blob_col(db, "SELECT secret_blob FROM entries WHERE id = ?;", id1);
+    BlobCopy uuid1 = read_blob_col(db, "SELECT entry_uuid FROM entries WHERE id = ?;", id1);
+    uint8_t aad1[32];
+    memcpy(aad1, "CPASS_V3_SECRET", 15U);
+    memcpy(aad1 + 15U, uuid1.data, 16U);
+
+    uint8_t *pt1 = NULL;
+    size_t pt1_len = 0;
+    ASSERT_TRUE(crypto_decrypt(dek, raw_sec1.data, raw_sec1.len, aad1, 31U, &pt1, &pt1_len));
+    ASSERT_TRUE(pt1_len > 20U);
+
+    /* Case 1: trailing byte after 4th field */
+    uint8_t *bad_pt = malloc(pt1_len + 1U);
+    ASSERT_TRUE(bad_pt != NULL);
+    memcpy(bad_pt, pt1, pt1_len);
+    bad_pt[pt1_len] = 0x55U;
+    uint8_t *bad_blob = NULL;
+    size_t bad_blob_len = 0;
+    ASSERT_TRUE(crypto_encrypt(dek, bad_pt, pt1_len + 1U, aad1, 31U, &bad_blob, &bad_blob_len));
+    write_blob_col(db, "UPDATE entries SET secret_blob = ? WHERE id = ?;", id1, bad_blob, bad_blob_len);
+    assert_entry_get_fails_and_wipes(db, dek, id1);
+    free(bad_blob);
+
+    /* Case 2: truncated plaintext inside 4th field sub-blob */
+    ASSERT_TRUE(crypto_encrypt(dek, pt1, pt1_len - 5U, aad1, 31U, &bad_blob, &bad_blob_len));
+    write_blob_col(db, "UPDATE entries SET secret_blob = ? WHERE id = ?;", id1, bad_blob, bad_blob_len);
+    assert_entry_get_fails_and_wipes(db, dek, id1);
+    free(bad_blob);
+
+    /* Case 3: trailing byte inside passkey sub-blob (sub_len bumped by 1) */
+    size_t sub_len_off = 0;
+    for (size_t fld = 0; fld < 3U; fld++) {
+        uint32_t flen = read_le32_test(pt1 + sub_len_off);
+        sub_len_off += 4U + (size_t)flen;
+    }
+    uint32_t orig_sub_len = read_le32_test(pt1 + sub_len_off);
+    memcpy(bad_pt, pt1, pt1_len);
+    write_le32_test(bad_pt + sub_len_off, orig_sub_len + 1U);
+    bad_pt[pt1_len] = 0x77U;
+    ASSERT_TRUE(crypto_encrypt(dek, bad_pt, pt1_len + 1U, aad1, 31U, &bad_blob, &bad_blob_len));
+    write_blob_col(db, "UPDATE entries SET secret_blob = ? WHERE id = ?;", id1, bad_blob, bad_blob_len);
+    assert_entry_get_fails_and_wipes(db, dek, id1);
+    free(bad_blob);
+
+    /* Case 4: embedded NUL inside passkey sub-blob */
+    memcpy(bad_pt, pt1, pt1_len);
+    bad_pt[sub_len_off + 4U + 4U] = '\0'; /* corrupt first byte of credential_id */
+    ASSERT_TRUE(crypto_encrypt(dek, bad_pt, pt1_len, aad1, 31U, &bad_blob, &bad_blob_len));
+    write_blob_col(db, "UPDATE entries SET secret_blob = ? WHERE id = ?;", id1, bad_blob, bad_blob_len);
+    assert_entry_get_fails_and_wipes(db, dek, id1);
+    free(bad_blob);
+    free(bad_pt);
+    sodium_free(pt1);
+
+    /* Case 5: truncated AEAD blob */
+    write_blob_col(db, "UPDATE entries SET secret_blob = ? WHERE id = ?;", id1, raw_sec1.data, raw_sec1.len - 2U);
+    assert_entry_get_fails_and_wipes(db, dek, id1);
+
+    /* Restore valid secret_blob */
+    write_blob_col(db, "UPDATE entries SET secret_blob = ? WHERE id = ?;", id1, raw_sec1.data, raw_sec1.len);
+    free(raw_sec1.data);
+    free(uuid1.data);
+
+    /* db_update_entry preserves passkeys and rotates nonces */
+    BlobCopy before_meta = read_blob_col(db, "SELECT meta_blob FROM entries WHERE id = ?;", id1);
+    BlobCopy before_sec = read_blob_col(db, "SELECT secret_blob FROM entries WHERE id = ?;", id1);
+
+    e1.id = id1;
+    snprintf(e1.password, sizeof(e1.password), "portal-pw-rotated");
+    snprintf(e1.notes, sizeof(e1.notes), "updated login");
+    bool updated = false;
+    ASSERT_TRUE(db_update_entry(db, dek, &e1, &updated) && updated);
+
+    BlobCopy after_meta = read_blob_col(db, "SELECT meta_blob FROM entries WHERE id = ?;", id1);
+    BlobCopy after_sec = read_blob_col(db, "SELECT secret_blob FROM entries WHERE id = ?;", id1);
+    ASSERT_TRUE(memcmp(before_meta.data, after_meta.data, VAULT_NONCE_LEN) != 0);
+    ASSERT_TRUE(memcmp(before_sec.data, after_sec.data, VAULT_NONCE_LEN) != 0);
+    free(before_meta.data);
+    free(before_sec.data);
+    free(after_meta.data);
+    free(after_sec.data);
+
+    ASSERT_TRUE(db_get_entry(db, dek, id1, &got));
+    ASSERT_TRUE(strcmp(got.password, "portal-pw-rotated") == 0);
+    ASSERT_TRUE(strcmp(got.notes, "updated login") == 0);
+    assert_passkey_equal(&got.passkey, &e1.passkey);
+    crypto_wipe(&got, sizeof(got));
+
+    /* CPASSBK2 export + import + dedup + CPASSBK1 backward compatibility */
+    char dir_tmpl[] = "/tmp/cpass_pkbk_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    ASSERT_TRUE(dir != NULL);
+
+    char bk2_path[512];
+    char bk2_upg_path[512];
+    char bk1_path[512];
+    snprintf(bk2_path, sizeof(bk2_path), "%s/pk_v2.cpass", dir);
+    snprintf(bk2_upg_path, sizeof(bk2_upg_path), "%s/pk_upgrade.cpass", dir);
+    snprintf(bk1_path, sizeof(bk1_path), "%s/legacy_v1.cpass", dir);
+
+    size_t exported = 0;
+    char err[256];
+    ASSERT_TRUE(transfer_export_cpass(db, dek, bk2_path, "pk-backup-pw", &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 2U);
+
+    /* Verify CPASSBK2 magic header */
+    uint8_t magic_hdr[8];
+    FILE *fp = fopen(bk2_path, "rb");
+    ASSERT_TRUE(fp != NULL);
+    ASSERT_TRUE(fread(magic_hdr, 1U, sizeof(magic_hdr), fp) == sizeof(magic_hdr));
+    fclose(fp);
+    ASSERT_TRUE(memcmp(magic_hdr, "CPASSBK2", 8U) == 0);
+
+    sqlite3 *dst_db = NULL;
+    ASSERT_TRUE(db_open(":memory:", &dst_db));
+    uint8_t dst_dek[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_init_vault(dst_db, "dst-pk-master", dst_dek));
+
+    TransferStats stats = {0, 0};
+    ASSERT_TRUE(transfer_import_cpass(dst_db, dst_dek, bk2_path, "pk-backup-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 2U && stats.skipped == 0U);
+
+    /* Re-importing skips exact passkey duplicates */
+    ASSERT_TRUE(transfer_import_cpass(dst_db, dst_dek, bk2_path, "pk-backup-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 0U && stats.skipped == 2U);
+
+    ASSERT_TRUE(db_list_entries(dst_db, dst_dek, NULL, &list, &count) && count == 2U);
+    int64_t dst_id1 = 0, dst_id2 = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(list[i].title, "PortalFull") == 0) {
+            dst_id1 = list[i].id;
+        } else if (strcmp(list[i].title, "PasskeyOnly") == 0) {
+            dst_id2 = list[i].id;
+        }
+    }
+    crypto_wipe(list, count * sizeof(VaultSummary));
+    free(list);
+    ASSERT_TRUE(dst_id1 > 0 && dst_id2 > 0);
+
+    ASSERT_TRUE(db_get_entry(dst_db, dst_dek, dst_id1, &got));
+    ASSERT_TRUE(strcmp(got.password, e1.password) == 0);
+    ASSERT_TRUE(strcmp(got.totp, e1.totp) == 0);
+    assert_passkey_equal(&got.passkey, &e1.passkey);
+    crypto_wipe(&got, sizeof(got));
+
+    ASSERT_TRUE(db_get_entry(dst_db, dst_dek, dst_id2, &got));
+    ASSERT_TRUE(got.password[0] == '\0' && got.totp[0] == '\0');
+    assert_passkey_equal(&got.passkey, &e2.passkey);
+    crypto_wipe(&got, sizeof(got));
+
+    /* Importing a backup that adds a passkey to an existing login does NOT skip as duplicate */
+    VaultEntry existing_login;
+    memset(&existing_login, 0, sizeof(existing_login));
+    snprintf(existing_login.title, sizeof(existing_login.title), "UpgradeMe");
+    snprintf(existing_login.username, sizeof(existing_login.username), "bob");
+    snprintf(existing_login.url, sizeof(existing_login.url), "https://upgrade.example");
+    snprintf(existing_login.password, sizeof(existing_login.password), "bob-pw");
+    ASSERT_TRUE(db_add_entry(dst_db, dst_dek, &existing_login, NULL));
+
+    sqlite3 *upg_src_db = NULL;
+    ASSERT_TRUE(db_open(":memory:", &upg_src_db));
+    uint8_t upg_src_dek[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_init_vault(upg_src_db, "upg-src-pw", upg_src_dek));
+    fill_sample_passkey(&existing_login.passkey,
+                        "Y3JlZC11cGdyYWRl",
+                        "upgrade.example",
+                        "PRIVATE-KEY-UPGRADE");
+    ASSERT_TRUE(db_add_entry(upg_src_db, upg_src_dek, &existing_login, NULL));
+    ASSERT_TRUE(transfer_export_cpass(upg_src_db, upg_src_dek, bk2_upg_path, "upg-bk-pw", &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 1U);
+
+    ASSERT_TRUE(transfer_import_cpass(dst_db, dst_dek, bk2_upg_path, "upg-bk-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
+    ASSERT_TRUE(transfer_import_cpass(dst_db, dst_dek, bk2_upg_path, "upg-bk-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 0U && stats.skipped == 1U);
+
+    crypto_wipe(upg_src_dek, sizeof(upg_src_dek));
+    db_close(upg_src_db);
+
+    /* Synthetic legacy CPASSBK1 payload imports cleanly */
+    uint8_t bk1_hdr[52];
+    uint8_t bk1_salt[VAULT_SALT_LEN];
+    crypto_random_salt(bk1_salt);
+    size_t h_off = 0;
+    memcpy(bk1_hdr + h_off, "CPASSBK1", 8U);
+    h_off += 8U;
+    write_le32_test(bk1_hdr + h_off, 1U);
+    h_off += 4U;
+    write_le32_test(bk1_hdr + h_off, (uint32_t)VAULT_KDF_ALG);
+    h_off += 4U;
+    write_le64_test(bk1_hdr + h_off, VAULT_KDF_OPSLIMIT_MIN);
+    h_off += 8U;
+    write_le64_test(bk1_hdr + h_off, (uint64_t)VAULT_KDF_MEMLIMIT_MIN);
+    h_off += 8U;
+    memcpy(bk1_hdr + h_off, bk1_salt, VAULT_SALT_LEN);
+    h_off += VAULT_SALT_LEN;
+    write_le32_test(bk1_hdr + h_off, 1U);
+
+    uint8_t bk1_pt[512];
+    size_t bk1_pt_len = 0;
+    bk1_pt_len = append_lp_str_test(bk1_pt, sizeof(bk1_pt), bk1_pt_len, "LegacyAccount");
+    bk1_pt_len = append_lp_str_test(bk1_pt, sizeof(bk1_pt), bk1_pt_len, "legacy_user");
+    bk1_pt_len = append_lp_str_test(bk1_pt, sizeof(bk1_pt), bk1_pt_len, "https://legacy.example");
+    bk1_pt_len = append_lp_str_test(bk1_pt, sizeof(bk1_pt), bk1_pt_len, "legacy-secret");
+    bk1_pt_len = append_lp_str_test(bk1_pt, sizeof(bk1_pt), bk1_pt_len, "from v1 backup");
+    bk1_pt_len = append_lp_str_test(bk1_pt, sizeof(bk1_pt), bk1_pt_len, "JBSWY3DPEHPK3PXP");
+
+    uint8_t bk1_key[VAULT_KEY_LEN];
+    ASSERT_TRUE(crypto_derive_key("legacy-bk-pw",
+                                  bk1_salt,
+                                  VAULT_KDF_OPSLIMIT_MIN,
+                                  VAULT_KDF_MEMLIMIT_MIN,
+                                  VAULT_KDF_ALG,
+                                  bk1_key));
+    uint8_t *bk1_blob = NULL;
+    size_t bk1_blob_len = 0;
+    ASSERT_TRUE(crypto_encrypt(bk1_key, bk1_pt, bk1_pt_len, bk1_hdr, sizeof(bk1_hdr), &bk1_blob, &bk1_blob_len));
+    crypto_wipe(bk1_key, sizeof(bk1_key));
+
+    fp = fopen(bk1_path, "wb");
+    ASSERT_TRUE(fp != NULL);
+    ASSERT_TRUE(fwrite(bk1_hdr, 1U, sizeof(bk1_hdr), fp) == sizeof(bk1_hdr));
+    ASSERT_TRUE(fwrite(bk1_blob, 1U, bk1_blob_len, fp) == bk1_blob_len);
+    fclose(fp);
+    free(bk1_blob);
+
+    ASSERT_TRUE(transfer_import_cpass(dst_db, dst_dek, bk1_path, "legacy-bk-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
+
+    ASSERT_TRUE(db_list_entries(dst_db, dst_dek, "LegacyAccount", &list, &count) && count == 1U);
+    int64_t leg_id = list[0].id;
+    crypto_wipe(list, count * sizeof(VaultSummary));
+    free(list);
+    ASSERT_TRUE(db_get_entry(dst_db, dst_dek, leg_id, &got));
+    ASSERT_TRUE(strcmp(got.username, "legacy_user") == 0);
+    ASSERT_TRUE(strcmp(got.password, "legacy-secret") == 0);
+    ASSERT_TRUE(strcmp(got.notes, "from v1 backup") == 0);
+    ASSERT_TRUE(strcmp(got.totp, "JBSWY3DPEHPK3PXP") == 0);
+    ASSERT_TRUE(!got.passkey.present);
+    crypto_wipe(&got, sizeof(got));
+
+    unlink(bk1_path);
+    unlink(bk2_upg_path);
+    unlink(bk2_path);
+    rmdir(dir);
+
+    crypto_wipe(dek, sizeof(dek));
+    crypto_wipe(dst_dek, sizeof(dst_dek));
+    db_close(db);
+    db_close(dst_db);
+    printf("PASS: test_passkey_storage_and_backup\n");
+}
+
+static void assert_entries_byte_equal(const VaultEntry *a, const VaultEntry *b) {
+    ASSERT_TRUE(strcmp(a->title, b->title) == 0);
+    ASSERT_TRUE(strcmp(a->username, b->username) == 0);
+    ASSERT_TRUE(strcmp(a->url, b->url) == 0);
+    ASSERT_TRUE(strcmp(a->password, b->password) == 0);
+    ASSERT_TRUE(strcmp(a->notes, b->notes) == 0);
+    ASSERT_TRUE(strcmp(a->totp, b->totp) == 0);
+    assert_passkey_equal(&a->passkey, &b->passkey);
+}
+
+static void test_bitwarden_json_passkey_roundtrip(void) {
+    char dir_tmpl[] = "/tmp/cpass_bwjson_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    ASSERT_TRUE(dir != NULL);
+
+    char in_json[512];
+    char out_json[512];
+    char sym_json[512];
+    char bad_json[512];
+    snprintf(in_json, sizeof(in_json), "%s/bw_in.json", dir);
+    snprintf(out_json, sizeof(out_json), "%s/bw_out.json", dir);
+    snprintf(sym_json, sizeof(sym_json), "%s/bw_sym.json", dir);
+    snprintf(bad_json, sizeof(bad_json), "%s/bw_bad.json", dir);
+
+    /* Realistic Vaultwarden/Bitwarden unencrypted JSON with UTF-8 BOM */
+    const char bw_fixture[] =
+        "\xEF\xBB\xBF"
+        "{\n"
+        "  \"encrypted\": false,\n"
+        "  \"folders\": [{\"id\": \"f1\", \"name\": \"Personal\"}],\n"
+        "  \"items\": [\n"
+        "    {\n"
+        "      \"id\": \"11111111-1111-4111-8111-111111111111\",\n"
+        "      \"type\": 1,\n"
+        "      \"name\": \"GitHub Main\",\n"
+        "      \"notes\": \"Line1\\nLine2\\t\\\"quoted\\\"\\\\slash\",\n"
+        "      \"login\": {\n"
+        "        \"username\": \"octocat\",\n"
+        "        \"password\": \"gh-pw-\\\"quote\\\"\\\\1\",\n"
+        "        \"totp\": \"otpauth://totp/GitHub:octocat?secret=jbsw-y3dp-ehpk-3pxp&issuer=GitHub\",\n"
+        "        \"uris\": [{\"match\": null, \"uri\": \"https://github.com/login\"}],\n"
+        "        \"fido2Credentials\": [\n"
+        "          {\n"
+        "            \"credentialId\": \"Y3JlZC1naC1wMjU2\",\n"
+        "            \"keyType\": \"public-key\",\n"
+        "            \"keyAlgorithm\": \"ECDSA\",\n"
+        "            \"keyCurve\": \"P-256\",\n"
+        "            \"keyValue\": \"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgTestPrivateKeyP256==\",\n"
+        "            \"rpId\": \"github.com\",\n"
+        "            \"userHandle\": \"dXNlci1vY3RvY2F0\",\n"
+        "            \"userName\": \"octocat\",\n"
+        "            \"counter\": \"0\",\n"
+        "            \"rpName\": \"GitHub\",\n"
+        "            \"userDisplayName\": \"The Octocat\",\n"
+        "            \"discoverable\": \"true\",\n"
+        "            \"creationDate\": \"2026-02-10T14:22:05Z\"\n"
+        "          }\n"
+        "        ]\n"
+        "      }\n"
+        "    },\n"
+        "    {\n"
+        "      \"id\": \"22222222-2222-4222-8222-222222222222\",\n"
+        "      \"type\": 1,\n"
+        "      \"name\": \"Passkey \\uD83D\\uDD11 Vault\",\n"
+        "      \"notes\": null,\n"
+        "      \"login\": {\n"
+        "        \"username\": null,\n"
+        "        \"password\": null,\n"
+        "        \"totp\": null,\n"
+        "        \"uris\": [],\n"
+        "        \"fido2Credentials\": [\n"
+        "          {\n"
+        "            \"credentialId\": \"Y3JlZC1wa29ubHktNQ\",\n"
+        "            \"keyAlgorithm\": \"EdDSA\",\n"
+        "            \"keyCurve\": \"Ed25519\",\n"
+        "            \"keyValue\": \"MC4CAQAwBQYDK2VwBCIEINotARealKeyJustFixtureBytes123456==\",\n"
+        "            \"rpId\": \"passkeys.example\",\n"
+        "            \"userHandle\": \"dXNlci1way0y\",\n"
+        "            \"userName\": \"pk-only-user\",\n"
+        "            \"counter\": 5,\n"
+        "            \"rpName\": \"Passkey Demo\",\n"
+        "            \"userDisplayName\": \"PK Only\",\n"
+        "            \"discoverable\": false,\n"
+        "            \"creationDate\": \"2026-03-01T08:00:00Z\"\n"
+        "          }\n"
+        "        ]\n"
+        "      }\n"
+        "    },\n"
+        "    {\n"
+        "      \"id\": \"33333333-3333-4333-8333-333333333333\",\n"
+        "      \"type\": 1,\n"
+        "      \"name\": \"MultiKey\",\n"
+        "      \"login\": {\n"
+        "        \"username\": \"bob\",\n"
+        "        \"password\": \"bob-multi-pw\",\n"
+        "        \"uris\": [{\"match\": 0, \"uri\": \"\"}, {\"match\": 0, \"uri\": \"https://multi.example\"}],\n"
+        "        \"fido2Credentials\": [\n"
+        "          {\n"
+        "            \"credentialId\": \"Y3JlZC1tdWx0aS0x\",\n"
+        "            \"keyType\": \"public-key\",\n"
+        "            \"keyAlgorithm\": \"-7\",\n"
+        "            \"keyCurve\": \"P-256\",\n"
+        "            \"keyValue\": \"KEYVAL-MULTI-1\",\n"
+        "            \"rpId\": \"multi.example\",\n"
+        "            \"userHandle\": \"dXNlci1ib2I\",\n"
+        "            \"userName\": \"bob\",\n"
+        "            \"counter\": \"1\",\n"
+        "            \"rpName\": \"MultiKey RP\",\n"
+        "            \"userDisplayName\": \"Bob M\",\n"
+        "            \"discoverable\": \"true\",\n"
+        "            \"creationDate\": \"2026-04-01T10:00:00Z\"\n"
+        "          },\n"
+        "          {\n"
+        "            \"credentialId\": \"Y3JlZC1tdWx0aS0y\",\n"
+        "            \"keyType\": \"public-key\",\n"
+        "            \"keyAlgorithm\": \"-8\",\n"
+        "            \"keyCurve\": \"Ed25519\",\n"
+        "            \"keyValue\": \"KEYVAL-MULTI-2\",\n"
+        "            \"rpId\": \"multi.example\",\n"
+        "            \"userHandle\": \"dXNlci1ib2I\",\n"
+        "            \"userName\": \"bob\",\n"
+        "            \"counter\": \"2\",\n"
+        "            \"rpName\": \"MultiKey RP\",\n"
+        "            \"userDisplayName\": \"Bob M\",\n"
+        "            \"discoverable\": \"true\",\n"
+        "            \"creationDate\": \"2026-04-02T11:00:00Z\"\n"
+        "          }\n"
+        "        ]\n"
+        "      }\n"
+        "    },\n"
+        "    {\n"
+        "      \"id\": \"44444444-4444-4444-8444-444444444444\",\n"
+        "      \"type\": 2,\n"
+        "      \"name\": \"Recovery Note\",\n"
+        "      \"notes\": \"should be skipped\",\n"
+        "      \"secureNote\": {\"type\": 0}\n"
+        "    }\n"
+        "  ]\n"
+        "}\n";
+    write_raw_file(in_json, bw_fixture, sizeof(bw_fixture) - 1U);
+
+    sqlite3 *src_db = NULL;
+    ASSERT_TRUE(db_open(":memory:", &src_db));
+    uint8_t src_dek[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_init_vault(src_db, "bw-src-master", src_dek));
+
+    TransferStats stats = {0, 0};
+    char err[256];
+    ASSERT_TRUE(transfer_import_bitwarden_json(src_db, src_dek, in_json, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 4U && stats.skipped == 1U);
+
+    /* Inspect imported entries in src_db */
+    VaultSummary *list = NULL;
+    size_t count = 0;
+    ASSERT_TRUE(db_list_entries(src_db, src_dek, NULL, &list, &count) && count == 4U);
+
+    VaultEntry got;
+    int64_t gh_id = 0, pk_id = 0, mk1_id = 0, mk2_id = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(list[i].title, "GitHub Main") == 0) {
+            gh_id = list[i].id;
+        } else if (strcmp(list[i].title, "Passkey \xF0\x9F\x94\x91 Vault") == 0) {
+            pk_id = list[i].id;
+        } else if (strcmp(list[i].title, "MultiKey") == 0) {
+            mk1_id = list[i].id;
+        } else if (strcmp(list[i].title, "MultiKey (Passkey 2)") == 0) {
+            mk2_id = list[i].id;
+        }
+    }
+    ASSERT_TRUE(gh_id > 0 && pk_id > 0 && mk1_id > 0 && mk2_id > 0);
+
+    ASSERT_TRUE(db_get_entry(src_db, src_dek, gh_id, &got));
+    ASSERT_TRUE(strcmp(got.password, "gh-pw-\"quote\"\\1") == 0);
+    ASSERT_TRUE(strcmp(got.notes, "Line1 Line2 \"quoted\"\\slash") == 0);
+    ASSERT_TRUE(strcmp(got.totp, "JBSWY3DPEHPK3PXP") == 0);
+    ASSERT_TRUE(strcmp(got.url, "https://github.com/login") == 0);
+    ASSERT_TRUE(got.passkey.present);
+    ASSERT_TRUE(strcmp(got.passkey.key_value, "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgTestPrivateKeyP256==") == 0);
+    ASSERT_TRUE(strcmp(got.passkey.counter, "0") == 0);
+    ASSERT_TRUE(strcmp(got.passkey.discoverable, "true") == 0);
+    crypto_wipe(&got, sizeof(got));
+
+    ASSERT_TRUE(db_get_entry(src_db, src_dek, pk_id, &got));
+    ASSERT_TRUE(got.username[0] == '\0' && got.password[0] == '\0' && got.totp[0] == '\0');
+    ASSERT_TRUE(got.passkey.present);
+    ASSERT_TRUE(strcmp(got.passkey.key_type, "public-key") == 0);
+    ASSERT_TRUE(strcmp(got.passkey.counter, "5") == 0);
+    ASSERT_TRUE(strcmp(got.passkey.discoverable, "false") == 0);
+    crypto_wipe(&got, sizeof(got));
+
+    ASSERT_TRUE(db_get_entry(src_db, src_dek, mk1_id, &got));
+    ASSERT_TRUE(strcmp(got.url, "https://multi.example") == 0);
+    ASSERT_TRUE(got.passkey.present && strcmp(got.passkey.credential_id, "Y3JlZC1tdWx0aS0x") == 0);
+    crypto_wipe(&got, sizeof(got));
+
+    ASSERT_TRUE(db_get_entry(src_db, src_dek, mk2_id, &got));
+    ASSERT_TRUE(got.passkey.present && strcmp(got.passkey.credential_id, "Y3JlZC1tdWx0aS0y") == 0);
+    crypto_wipe(&got, sizeof(got));
+
+    /* Export to Bitwarden JSON: verify 0600 mode and O_EXCL/O_NOFOLLOW rejections */
+    size_t exported = 0;
+    ASSERT_TRUE(transfer_export_bitwarden_json(src_db, src_dek, out_json, &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 4U);
+
+    struct stat st;
+    ASSERT_TRUE(stat(out_json, &st) == 0 && (st.st_mode & 0777) == 0600);
+    ASSERT_TRUE(!transfer_export_bitwarden_json(src_db, src_dek, out_json, &exported, err, sizeof(err)));
+    ASSERT_TRUE(symlink(out_json, sym_json) == 0);
+    ASSERT_TRUE(!transfer_export_bitwarden_json(src_db, src_dek, sym_json, &exported, err, sizeof(err)));
+
+    /* Re-import exported JSON into a brand-new empty vault */
+    sqlite3 *dst_db = NULL;
+    ASSERT_TRUE(db_open(":memory:", &dst_db));
+    uint8_t dst_dek[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_init_vault(dst_db, "bw-dst-master", dst_dek));
+
+    ASSERT_TRUE(!transfer_import_bitwarden_json(dst_db, dst_dek, sym_json, &stats, err, sizeof(err)));
+    ASSERT_TRUE(transfer_import_bitwarden_json(dst_db, dst_dek, out_json, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 4U && stats.skipped == 0U);
+
+    /* Assert byte-for-byte equality across every entry and all 13 passkey fields */
+    VaultSummary *dst_list = NULL;
+    size_t dst_count = 0;
+    ASSERT_TRUE(db_list_entries(dst_db, dst_dek, NULL, &dst_list, &dst_count) && dst_count == count);
+    for (size_t i = 0; i < count; i++) {
+        VaultEntry src_e, dst_e;
+        ASSERT_TRUE(db_get_entry(src_db, src_dek, list[i].id, &src_e));
+        ASSERT_TRUE(db_get_entry(dst_db, dst_dek, dst_list[i].id, &dst_e));
+        assert_entries_byte_equal(&src_e, &dst_e);
+        crypto_wipe(&src_e, sizeof(src_e));
+        crypto_wipe(&dst_e, sizeof(dst_e));
+    }
+    crypto_wipe(list, count * sizeof(VaultSummary));
+    free(list);
+    crypto_wipe(dst_list, dst_count * sizeof(VaultSummary));
+    free(dst_list);
+
+    /* Re-importing same JSON skips all 4 exact duplicates */
+    ASSERT_TRUE(transfer_import_bitwarden_json(dst_db, dst_dek, out_json, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 0U && stats.skipped == 4U);
+
+    /* Fallback title from rpName + bad TOTP tolerance */
+    const char fallback_json[] =
+        "{\"encrypted\": false, \"items\": [{\"type\": 1, \"name\": \"\", \"login\": {"
+        "\"totp\": \"BAD-TOTP!\", \"fido2Credentials\": [{\"credentialId\": \"Y3JlZC1mYg\", "
+        "\"keyValue\": \"KEYVAL-FB\", \"rpId\": \"fb.example\", \"rpName\": \"Fallback RP\"}]}}]}";
+    write_raw_file(bad_json, fallback_json, sizeof(fallback_json) - 1U);
+    ASSERT_TRUE(transfer_import_bitwarden_json(dst_db, dst_dek, bad_json, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
+    ASSERT_TRUE(db_list_entries(dst_db, dst_dek, "Fallback RP", &dst_list, &dst_count) && dst_count == 1U);
+    ASSERT_TRUE(db_get_entry(dst_db, dst_dek, dst_list[0].id, &got));
+    ASSERT_TRUE(got.totp[0] == '\0' && got.passkey.present);
+    crypto_wipe(&got, sizeof(got));
+    crypto_wipe(dst_list, dst_count * sizeof(VaultSummary));
+    free(dst_list);
+
+    /* Negative tests: encrypted JSON, unterminated string, excessive nesting, bad surrogate */
+    const char enc_json[] = "{\"encrypted\": true, \"items\": []}";
+    write_raw_file(bad_json, enc_json, sizeof(enc_json) - 1U);
+    ASSERT_TRUE(!transfer_import_bitwarden_json(dst_db, dst_dek, bad_json, &stats, err, sizeof(err)));
+    ASSERT_TRUE(strstr(err, "Encrypted Bitwarden JSON is not supported") != NULL);
+
+    const char unterm_json[] = "{\"encrypted\": false, \"items\": [{\"type\": 1, \"name\": \"unclosed";
+    write_raw_file(bad_json, unterm_json, sizeof(unterm_json) - 1U);
+    ASSERT_TRUE(!transfer_import_bitwarden_json(dst_db, dst_dek, bad_json, &stats, err, sizeof(err)));
+
+    char deep_json[256];
+    size_t dpos = 0;
+    const char deep_pfx[] = "{\"encrypted\": false, \"extra\": ";
+    memcpy(deep_json, deep_pfx, sizeof(deep_pfx) - 1U);
+    dpos = sizeof(deep_pfx) - 1U;
+    for (size_t i = 0; i < 40U; i++) {
+        deep_json[dpos++] = '[';
+    }
+    for (size_t i = 0; i < 40U; i++) {
+        deep_json[dpos++] = ']';
+    }
+    const char deep_sfx[] = ", \"items\": []}";
+    memcpy(deep_json + dpos, deep_sfx, sizeof(deep_sfx) - 1U);
+    dpos += sizeof(deep_sfx) - 1U;
+    write_raw_file(bad_json, deep_json, dpos);
+    ASSERT_TRUE(!transfer_import_bitwarden_json(dst_db, dst_dek, bad_json, &stats, err, sizeof(err)));
+
+    const char bad_surr1[] = "{\"encrypted\": false, \"items\": [{\"type\": 1, \"name\": \"\\uD83Dbad\"}]}";
+    write_raw_file(bad_json, bad_surr1, sizeof(bad_surr1) - 1U);
+    ASSERT_TRUE(!transfer_import_bitwarden_json(dst_db, dst_dek, bad_json, &stats, err, sizeof(err)));
+
+    const char bad_surr2[] = "{\"encrypted\": false, \"items\": [{\"type\": 1, \"name\": \"\\uDD11\"}]}";
+    write_raw_file(bad_json, bad_surr2, sizeof(bad_surr2) - 1U);
+    ASSERT_TRUE(!transfer_import_bitwarden_json(dst_db, dst_dek, bad_json, &stats, err, sizeof(err)));
+
+    unlink(bad_json);
+    unlink(sym_json);
+    unlink(out_json);
+    unlink(in_json);
+    rmdir(dir);
+
+    crypto_wipe(src_dek, sizeof(src_dek));
+    crypto_wipe(dst_dek, sizeof(dst_dek));
+    db_close(src_db);
+    db_close(dst_db);
+    printf("PASS: test_bitwarden_json_passkey_roundtrip\n");
+}
+
 int main(void) {
     ASSERT_TRUE(crypto_init());
     test_kdf_bounds();
@@ -1130,6 +1869,8 @@ int main(void) {
     test_totp_vault_backward_compat();
     test_transfer_cpass_and_csv();
     test_session_and_runtime();
+    test_passkey_storage_and_backup();
+    test_bitwarden_json_passkey_roundtrip();
     printf("ALL TESTS PASSED\n");
     return 0;
 }

@@ -1,7 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "transfer.h"
+#include "transfer_internal.h"
 #include "db.h"
+#include "runtime.h"
 #include "totp.h"
 #include "vault.h"
 #include <errno.h>
@@ -21,11 +22,16 @@
 #include <unistd.h>
 #endif
 
-#define BACKUP_MAGIC          "CPASSBK1"
+#define BACKUP_MAGIC_V1       "CPASSBK1"
+#define BACKUP_MAGIC_V2       "CPASSBK2"
 #define BACKUP_MAGIC_LEN      8U
 #define BACKUP_VERSION        1U
 #define BACKUP_HEADER_LEN     52U
-#define BACKUP_ENTRY_MAX      (6U * 4U + MAX_TITLE_LEN + MAX_USER_LEN + MAX_URL_LEN + MAX_PASS_LEN + MAX_NOTES_LEN + MAX_TOTP_LEN)
+#define BACKUP_PASSKEY_MAX    (13U * 4U + MAX_PK_ID_LEN + (3U * MAX_PK_SHORT_LEN) + \
+                               MAX_PK_KEYVAL_LEN + (5U * MAX_PK_FIELD_LEN) + \
+                               MAX_PK_COUNTER_LEN + MAX_PK_BOOL_LEN + MAX_PK_DATE_LEN)
+#define BACKUP_ENTRY_MAX      (6U * 4U + MAX_TITLE_LEN + MAX_USER_LEN + MAX_URL_LEN + \
+                               MAX_PASS_LEN + MAX_NOTES_LEN + MAX_TOTP_LEN + 1U + BACKUP_PASSKEY_MAX)
 #define TRANSFER_MAX_FILE_LEN (64U * 1024U * 1024U)
 #define CSV_MAX_COLS          64U
 #define CSV_FIELD_BUF_CAP     2048U
@@ -33,7 +39,7 @@
 _Static_assert(BACKUP_HEADER_LEN == BACKUP_MAGIC_LEN + 4U + 4U + 8U + 8U + VAULT_SALT_LEN + 4U,
                "BACKUP_HEADER_LEN mismatch");
 
-static void set_err(char *err_buf, size_t err_cap, const char *fmt, ...) {
+void transfer_int_set_err(char *err_buf, size_t err_cap, const char *fmt, ...) {
     if (!err_buf || err_cap == 0) {
         return;
     }
@@ -42,6 +48,8 @@ static void set_err(char *err_buf, size_t err_cap, const char *fmt, ...) {
     (void)vsnprintf(err_buf, err_cap, fmt, ap);
     va_end(ap);
 }
+
+#define set_err transfer_int_set_err
 
 static void write_le32(uint8_t *dst, uint32_t val) {
     dst[0] = (uint8_t)(val & 0xFFU);
@@ -158,7 +166,7 @@ static bool grow_secret_buf(uint8_t **buf, size_t *cap, size_t used, size_t need
     return true;
 }
 
-static bool write_all_fd(int fd, const uint8_t *buf, size_t len) {
+bool transfer_int_write_all_fd(int fd, const uint8_t *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
 #ifdef _WIN32
@@ -178,11 +186,46 @@ static bool write_all_fd(int fd, const uint8_t *buf, size_t len) {
     return true;
 }
 
-static bool read_file_locked(const char *path,
-                             uint8_t **out_buf,
-                             size_t *out_len,
-                             char *err_buf,
-                             size_t err_cap) {
+bool transfer_int_open_new_exclusive(const char *out_path,
+                                     char *err_buf,
+                                     size_t err_cap,
+                                     int *out_fd) {
+    *out_fd = -1;
+#ifdef _WIN32
+    int fd = _open(out_path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+    int fd = open(out_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+#endif
+    if (fd < 0) {
+        set_err(err_buf, err_cap, "Refusing to open '%s': %s", out_path, strerror(errno));
+        return false;
+    }
+    *out_fd = fd;
+    return true;
+}
+
+bool transfer_int_close_sync_fd(int fd,
+                                const char *out_path,
+                                char *err_buf,
+                                size_t err_cap) {
+#ifdef _WIN32
+    if (_close(fd) != 0) {
+#else
+    if (fsync(fd) != 0 || close(fd) != 0) {
+#endif
+        set_err(err_buf, err_cap, "Failed writing output file '%s': %s", out_path, strerror(errno));
+        (void)remove(out_path);
+        return false;
+    }
+    return true;
+}
+
+bool transfer_int_read_file_locked(const char *path,
+                                   size_t max_file_len,
+                                   uint8_t **out_buf,
+                                   size_t *out_len,
+                                   char *err_buf,
+                                   size_t err_cap) {
     *out_buf = NULL;
     *out_len = 0;
 
@@ -222,7 +265,7 @@ static bool read_file_locked(const char *path,
     }
 #endif
 
-    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)TRANSFER_MAX_FILE_LEN) {
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)max_file_len) {
         set_err(err_buf, err_cap, "Input file '%s' is too large.", path);
 #ifdef _WIN32
         _close(fd);
@@ -257,7 +300,7 @@ static bool read_file_locked(const char *path,
                 continue;
             }
             set_err(err_buf, err_cap, "Failed to read '%s': %s", path, strerror(errno));
-            sodium_free(buf);
+            cpass_secret_free(buf);
 #ifdef _WIN32
             _close(fd);
 #else
@@ -279,7 +322,7 @@ static bool read_file_locked(const char *path,
 
     if (total != fsize) {
         set_err(err_buf, err_cap, "Unexpected EOF while reading '%s'.", path);
-        sodium_free(buf);
+        cpass_secret_free(buf);
         return false;
     }
 
@@ -289,31 +332,133 @@ static bool read_file_locked(const char *path,
     return true;
 }
 
+static bool pack_passkey_backup(uint8_t *buf, size_t cap, size_t *offset, const VaultPasskey *pk) {
+    for (size_t i = 0; i < VAULT_PASSKEY_FIELD_COUNT; i++) {
+        size_t f_off = 0;
+        size_t f_cap = 0;
+        if (!vault_passkey_field_meta(i, &f_off, &f_cap)) {
+            return false;
+        }
+        if (!pack_str_field(buf, cap, offset, (const char *)pk + f_off, f_cap)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool unpack_passkey_backup(const uint8_t *pt,
+                                  size_t pt_len,
+                                  size_t *offset,
+                                  VaultPasskey *pk) {
+    for (size_t i = 0; i < VAULT_PASSKEY_FIELD_COUNT; i++) {
+        size_t f_off = 0;
+        size_t f_cap = 0;
+        if (!vault_passkey_field_meta(i, &f_off, &f_cap)) {
+            return false;
+        }
+        if (!unpack_str_field(pt, pt_len, offset, (char *)pk + f_off, f_cap)) {
+            return false;
+        }
+    }
+    pk->present = true;
+    return vault_passkey_is_valid(pk);
+}
+
 typedef struct {
-    char title[MAX_TITLE_LEN];
-    char username[MAX_USER_LEN];
-    char url[MAX_URL_LEN];
+    char    title[MAX_TITLE_LEN];
+    char    username[MAX_USER_LEN];
+    char    url[MAX_URL_LEN];
+    uint8_t sec_hash[32];
 } DedupKey;
 
-static bool dedup_has_key(const DedupKey *keys, size_t count, const VaultEntry *e) {
+static bool dedup_hash_field(crypto_generichash_state *st, const char *s, size_t cap) {
+    size_t len = 0;
+    while (len < cap && s[len] != '\0') {
+        len++;
+    }
+    if (len >= cap) {
+        return false;
+    }
+    uint8_t len_le[4];
+    write_le32(len_le, (uint32_t)len);
+    if (crypto_generichash_update(st, len_le, sizeof(len_le)) != 0) {
+        return false;
+    }
+    if (len > 0 &&
+        crypto_generichash_update(st, (const uint8_t *)s, (unsigned long long)len) != 0) {
+        return false;
+    }
+    return true;
+}
+
+static bool dedup_hash_secrets(const VaultEntry *e, uint8_t out_hash[32]) {
+    memset(out_hash, 0, 32U);
+    if (!e) {
+        return false;
+    }
+    crypto_generichash_state st;
+    if (crypto_generichash_init(&st, NULL, 0U, 32U) != 0) {
+        return false;
+    }
+    uint8_t has_pk = e->passkey.present ? 1U : 0U;
+    bool ok = dedup_hash_field(&st, e->password, sizeof(e->password)) &&
+              dedup_hash_field(&st, e->totp, sizeof(e->totp)) &&
+              (crypto_generichash_update(&st, &has_pk, 1U) == 0);
+
+    if (ok && e->passkey.present) {
+        for (size_t i = 0; i < VAULT_PASSKEY_FIELD_COUNT; i++) {
+            size_t f_off = 0;
+            size_t f_cap = 0;
+            if (!vault_passkey_field_meta(i, &f_off, &f_cap) ||
+                !dedup_hash_field(&st, (const char *)&e->passkey + f_off, f_cap)) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if (ok && crypto_generichash_final(&st, out_hash, 32U) != 0) {
+        ok = false;
+    }
+    crypto_wipe(&st, sizeof(st));
+    if (!ok) {
+        crypto_wipe(out_hash, 32U);
+    }
+    return ok;
+}
+
+static bool dedup_has_key(const DedupKey *keys, size_t count, const VaultEntry *e, bool *out_dup) {
+    *out_dup = false;
+    uint8_t sec_hash[32];
+    if (!dedup_hash_secrets(e, sec_hash)) {
+        return false;
+    }
     for (size_t i = 0; i < count; i++) {
         if (strcmp(keys[i].title, e->title) == 0 &&
             strcmp(keys[i].username, e->username) == 0 &&
-            strcmp(keys[i].url, e->url) == 0) {
-            return true;
+            strcmp(keys[i].url, e->url) == 0 &&
+            memcmp(keys[i].sec_hash, sec_hash, sizeof(sec_hash)) == 0) {
+            *out_dup = true;
+            break;
         }
     }
-    return false;
+    crypto_wipe(sec_hash, sizeof(sec_hash));
+    return true;
 }
 
 static bool dedup_push_key(DedupKey **keys, size_t *count, size_t *cap, const VaultEntry *e) {
+    uint8_t sec_hash[32];
+    if (!dedup_hash_secrets(e, sec_hash)) {
+        return false;
+    }
     if (*count == *cap) {
         size_t new_cap = (*cap == 0) ? 32U : (*cap * 2U);
         if (new_cap <= *cap || new_cap > SIZE_MAX / sizeof(DedupKey)) {
+            crypto_wipe(sec_hash, sizeof(sec_hash));
             return false;
         }
         DedupKey *next = calloc(new_cap, sizeof(DedupKey));
         if (!next) {
+            crypto_wipe(sec_hash, sizeof(sec_hash));
             return false;
         }
         if (*keys && *count > 0) {
@@ -328,6 +473,8 @@ static bool dedup_push_key(DedupKey **keys, size_t *count, size_t *cap, const Va
     memcpy(dst->title, e->title, sizeof(dst->title));
     memcpy(dst->username, e->username, sizeof(dst->username));
     memcpy(dst->url, e->url, sizeof(dst->url));
+    memcpy(dst->sec_hash, sec_hash, sizeof(dst->sec_hash));
+    crypto_wipe(sec_hash, sizeof(sec_hash));
     return true;
 }
 
@@ -340,14 +487,14 @@ static bool exec_sql(sqlite3 *db, const char *sql) {
     return true;
 }
 
-static bool insert_entries_atomic(sqlite3 *db,
-                                  const uint8_t dek[VAULT_KEY_LEN],
-                                  const VaultEntry *entries,
-                                  size_t entry_count,
-                                  const bool *skip_flags,
-                                  TransferStats *out_stats,
-                                  char *err_buf,
-                                  size_t err_cap) {
+bool transfer_int_insert_entries_atomic(sqlite3 *db,
+                                        const uint8_t dek[VAULT_KEY_LEN],
+                                        const VaultEntry *entries,
+                                        size_t entry_count,
+                                        const bool *skip_flags,
+                                        TransferStats *out_stats,
+                                        char *err_buf,
+                                        size_t err_cap) {
     out_stats->imported = 0;
     out_stats->skipped = 0;
 
@@ -362,20 +509,46 @@ static bool insert_entries_atomic(sqlite3 *db,
     size_t seen_count = 0;
     size_t seen_cap = 0;
     bool prep_ok = true;
-    for (size_t i = 0; i < existing_count; i++) {
-        VaultEntry tmp;
-        memset(&tmp, 0, sizeof(tmp));
-        memcpy(tmp.title, existing[i].title, sizeof(tmp.title));
-        memcpy(tmp.username, existing[i].username, sizeof(tmp.username));
-        memcpy(tmp.url, existing[i].url, sizeof(tmp.url));
-        if (!dedup_push_key(&seen, &seen_count, &seen_cap, &tmp)) {
+    VaultEntry *tmp = NULL;
+    if (existing_count > 0) {
+        tmp = sodium_malloc(sizeof(*tmp));
+        if (!tmp) {
             prep_ok = false;
-            crypto_wipe(&tmp, sizeof(tmp));
-            break;
+            set_err(err_buf, err_cap, "Out of locked memory preparing duplicate index.");
         }
-        crypto_wipe(&tmp, sizeof(tmp));
     }
 
+    for (size_t i = 0; prep_ok && i < existing_count; i++) {
+        bool may_match = false;
+        for (size_t j = 0; j < entry_count; j++) {
+            if (skip_flags && skip_flags[j]) {
+                continue;
+            }
+            if (strcmp(existing[i].title, entries[j].title) == 0 &&
+                strcmp(existing[i].username, entries[j].username) == 0 &&
+                strcmp(existing[i].url, entries[j].url) == 0) {
+                may_match = true;
+                break;
+            }
+        }
+        if (!may_match) {
+            continue;
+        }
+        memset(tmp, 0, sizeof(*tmp));
+        if (!db_get_entry(db, dek, existing[i].id, tmp)) {
+            prep_ok = false;
+            set_err(err_buf, err_cap, "Failed to inspect existing vault entry.");
+            break;
+        }
+        if (!dedup_push_key(&seen, &seen_count, &seen_cap, tmp)) {
+            prep_ok = false;
+            set_err(err_buf, err_cap, "Out of memory preparing duplicate index.");
+            break;
+        }
+        crypto_wipe(tmp, sizeof(*tmp));
+    }
+
+    sodium_free(tmp);
     if (existing) {
         crypto_wipe(existing, existing_count * sizeof(VaultSummary));
         free(existing);
@@ -386,7 +559,6 @@ static bool insert_entries_atomic(sqlite3 *db,
             crypto_wipe(seen, seen_count * sizeof(DedupKey));
             free(seen);
         }
-        set_err(err_buf, err_cap, "Out of memory preparing duplicate index.");
         return false;
     }
 
@@ -409,7 +581,13 @@ static bool insert_entries_atomic(sqlite3 *db,
             skipped++;
             continue;
         }
-        if (dedup_has_key(seen, seen_count, &entries[i])) {
+        bool is_dup = false;
+        if (!dedup_has_key(seen, seen_count, &entries[i], &is_dup)) {
+            set_err(err_buf, err_cap, "Invalid passkey entry during duplicate check.");
+            ok = false;
+            break;
+        }
+        if (is_dup) {
             skipped++;
             continue;
         }
@@ -514,6 +692,26 @@ bool transfer_export_cpass(sqlite3 *db,
             ok = false;
             break;
         }
+        if (entry->passkey.present) {
+            if (!vault_passkey_is_valid(&entry->passkey) || pt_len >= pt_cap) {
+                set_err(err_buf, err_cap, "Failed to pack entry passkey for export.");
+                ok = false;
+                break;
+            }
+            pt[pt_len++] = 1U;
+            if (!pack_passkey_backup(pt, pt_cap, &pt_len, &entry->passkey)) {
+                set_err(err_buf, err_cap, "Failed to pack entry passkey for export.");
+                ok = false;
+                break;
+            }
+        } else {
+            if (pt_len >= pt_cap) {
+                set_err(err_buf, err_cap, "Failed to pack entry for export.");
+                ok = false;
+                break;
+            }
+            pt[pt_len++] = 0U;
+        }
     }
 
     sodium_free(entry);
@@ -538,7 +736,7 @@ bool transfer_export_cpass(sqlite3 *db,
             ok = false;
         } else {
             size_t off = 0;
-            memcpy(header + off, BACKUP_MAGIC, BACKUP_MAGIC_LEN);
+            memcpy(header + off, BACKUP_MAGIC_V2, BACKUP_MAGIC_LEN);
             off += BACKUP_MAGIC_LEN;
             write_le32(header + off, BACKUP_VERSION);
             off += 4U;
@@ -563,24 +761,22 @@ bool transfer_export_cpass(sqlite3 *db,
     sodium_free(pt);
 
     if (ok) {
-#ifdef _WIN32
-        int fd = _open(out_path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
-#else
-        int fd = open(out_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-#endif
-        if (fd < 0) {
-            set_err(err_buf, err_cap, "Refusing to open '%s': %s", out_path, strerror(errno));
+        int fd = -1;
+        if (!transfer_int_open_new_exclusive(out_path, err_buf, err_cap, &fd)) {
             ok = false;
         } else {
-            bool wr_ok = write_all_fd(fd, header, BACKUP_HEADER_LEN) &&
-                         write_all_fd(fd, blob, blob_len);
-#ifdef _WIN32
-            if (!wr_ok || _close(fd) != 0) {
-#else
-            if (!wr_ok || fsync(fd) != 0 || close(fd) != 0) {
-#endif
+            bool wr_ok = transfer_int_write_all_fd(fd, header, BACKUP_HEADER_LEN) &&
+                         transfer_int_write_all_fd(fd, blob, blob_len);
+            if (!wr_ok) {
                 set_err(err_buf, err_cap, "Failed writing backup file '%s': %s", out_path, strerror(errno));
+#ifdef _WIN32
+                (void)_close(fd);
+#else
+                (void)close(fd);
+#endif
                 (void)remove(out_path);
+                ok = false;
+            } else if (!transfer_int_close_sync_fd(fd, out_path, err_buf, err_cap)) {
                 ok = false;
             }
         }
@@ -609,7 +805,7 @@ bool transfer_import_cpass(sqlite3 *db,
 
     uint8_t *file_buf = NULL;
     size_t file_len = 0;
-    if (!read_file_locked(in_path, &file_buf, &file_len, err_buf, err_cap)) {
+    if (!transfer_int_read_file_locked(in_path, TRANSFER_MAX_FILE_LEN, &file_buf, &file_len, err_buf, err_cap)) {
         return false;
     }
 
@@ -620,7 +816,9 @@ bool transfer_import_cpass(sqlite3 *db,
     }
 
     const uint8_t *hdr = file_buf;
-    if (memcmp(hdr, BACKUP_MAGIC, BACKUP_MAGIC_LEN) != 0) {
+    bool is_v1 = (memcmp(hdr, BACKUP_MAGIC_V1, BACKUP_MAGIC_LEN) == 0);
+    bool is_v2 = (memcmp(hdr, BACKUP_MAGIC_V2, BACKUP_MAGIC_LEN) == 0);
+    if (!is_v1 && !is_v2) {
         sodium_free(file_buf);
         set_err(err_buf, err_cap, "Invalid backup file magic.");
         return false;
@@ -673,8 +871,9 @@ bool transfer_import_cpass(sqlite3 *db,
         return false;
     }
 
-    /* Minimum 6 * 4 = 24 bytes per packed entry; cap at 1M entries to bound memory */
-    if ((uint64_t)entry_count > (uint64_t)(pt_len / 24U) ||
+    /* Minimum 6 * 4 = 24 bytes per CPASSBK1 entry (+1 has_passkey byte for CPASSBK2); cap at 1M */
+    size_t min_entry_bytes = is_v2 ? 25U : 24U;
+    if ((uint64_t)entry_count > (uint64_t)(pt_len / min_entry_bytes) ||
         entry_count > 1000000U) {
         sodium_free(pt);
         set_err(err_buf, err_cap, "Corrupted entry count in backup.");
@@ -717,6 +916,22 @@ bool transfer_import_cpass(sqlite3 *db,
             parse_ok = false;
             break;
         }
+        if (is_v2) {
+            if (off >= pt_len) {
+                parse_ok = false;
+                break;
+            }
+            uint8_t has_passkey = pt[off++];
+            if (has_passkey == 1U) {
+                if (!unpack_passkey_backup(pt, pt_len, &off, &e->passkey)) {
+                    parse_ok = false;
+                    break;
+                }
+            } else if (has_passkey != 0U) {
+                parse_ok = false;
+                break;
+            }
+        }
     }
     if (parse_ok && off != pt_len) {
         parse_ok = false;
@@ -728,14 +943,14 @@ bool transfer_import_cpass(sqlite3 *db,
     if (!parse_ok) {
         set_err(err_buf, err_cap, "Corrupted or invalid entry payload in backup.");
     } else {
-        ok = insert_entries_atomic(db, dek, entries, (size_t)entry_count, NULL, out_stats, err_buf, err_cap);
+        ok = transfer_int_insert_entries_atomic(db, dek, entries, (size_t)entry_count, NULL, out_stats, err_buf, err_cap);
     }
 
     sodium_free(entries);
     return ok;
 }
 
-static size_t utf8_safe_prefix_len(const char *s, size_t max_bytes) {
+size_t transfer_int_utf8_safe_prefix_len(const char *s, size_t max_bytes) {
     size_t off = 0;
     uint32_t cp = 0;
     bool valid = false;
@@ -753,7 +968,7 @@ static size_t utf8_safe_prefix_len(const char *s, size_t max_bytes) {
     return off;
 }
 
-static void sanitize_csv_field(const char *src, char *dst, size_t dst_cap) {
+void transfer_int_sanitize_text(const char *src, char *dst, size_t dst_cap) {
     if (!dst || dst_cap == 0) {
         return;
     }
@@ -762,7 +977,8 @@ static void sanitize_csv_field(const char *src, char *dst, size_t dst_cap) {
         return;
     }
 
-    char *tmp = sodium_malloc(CSV_FIELD_BUF_CAP);
+    size_t tmp_cap = (dst_cap > CSV_FIELD_BUF_CAP) ? dst_cap : CSV_FIELD_BUF_CAP;
+    char *tmp = sodium_malloc(tmp_cap);
     if (!tmp) {
         dst[0] = '\0';
         return;
@@ -774,7 +990,7 @@ static void sanitize_csv_field(const char *src, char *dst, size_t dst_cap) {
     bool valid = false;
     bool prev_space = false;
 
-    while (out_idx + 5U < CSV_FIELD_BUF_CAP) {
+    while (out_idx + 5U < tmp_cap) {
         size_t prev = off;
         if (!vault_utf8_next_cp(src, &off, &cp, &valid)) {
             break;
@@ -792,7 +1008,7 @@ static void sanitize_csv_field(const char *src, char *dst, size_t dst_cap) {
             continue;
         } else {
             size_t seq = off - prev;
-            if (out_idx + seq >= CSV_FIELD_BUF_CAP) {
+            if (out_idx + seq >= tmp_cap) {
                 break;
             }
             memcpy(tmp + out_idx, src + prev, seq);
@@ -802,15 +1018,15 @@ static void sanitize_csv_field(const char *src, char *dst, size_t dst_cap) {
     }
     tmp[out_idx] = '\0';
 
-    size_t safe_len = utf8_safe_prefix_len(tmp, dst_cap - 1U);
+    size_t safe_len = transfer_int_utf8_safe_prefix_len(tmp, dst_cap - 1U);
     if (safe_len > 0) {
         memcpy(dst, tmp, safe_len);
     }
     dst[safe_len] = '\0';
-    sodium_free(tmp);
+    cpass_secret_free(tmp);
 }
 
-static void extract_url_hostname(const char *url, char *out_host, size_t cap) {
+void transfer_int_extract_url_hostname(const char *url, char *out_host, size_t cap) {
     if (!out_host || cap == 0) {
         return;
     }
@@ -863,7 +1079,7 @@ static void extract_url_hostname(const char *url, char *out_host, size_t cap) {
     }
     memcpy(tmp, p, len);
     tmp[len] = '\0';
-    size_t safe_len = utf8_safe_prefix_len(tmp, cap - 1U);
+    size_t safe_len = transfer_int_utf8_safe_prefix_len(tmp, cap - 1U);
     memcpy(out_host, tmp, safe_len);
     out_host[safe_len] = '\0';
     free(tmp);
@@ -1068,7 +1284,7 @@ bool transfer_import_csv(sqlite3 *db,
 
     uint8_t *raw = NULL;
     size_t raw_len = 0;
-    if (!read_file_locked(in_path, &raw, &raw_len, err_buf, err_cap)) {
+    if (!transfer_int_read_file_locked(in_path, TRANSFER_MAX_FILE_LEN, &raw, &raw_len, err_buf, err_cap)) {
         return false;
     }
 
@@ -1132,19 +1348,19 @@ bool transfer_import_csv(sqlite3 *db,
 
         memset(tmp, 0, sizeof(*tmp));
         if (cols.title >= 0 && (size_t)cols.title < col_count) {
-            sanitize_csv_field(fields[cols.title], tmp->title, sizeof(tmp->title));
+            transfer_int_sanitize_text(fields[cols.title], tmp->title, sizeof(tmp->title));
         }
         if (cols.username >= 0 && (size_t)cols.username < col_count) {
-            sanitize_csv_field(fields[cols.username], tmp->username, sizeof(tmp->username));
+            transfer_int_sanitize_text(fields[cols.username], tmp->username, sizeof(tmp->username));
         }
         if (cols.url >= 0 && (size_t)cols.url < col_count) {
-            sanitize_csv_field(fields[cols.url], tmp->url, sizeof(tmp->url));
+            transfer_int_sanitize_text(fields[cols.url], tmp->url, sizeof(tmp->url));
         }
         if (cols.password >= 0 && (size_t)cols.password < col_count) {
-            sanitize_csv_field(fields[cols.password], tmp->password, sizeof(tmp->password));
+            transfer_int_sanitize_text(fields[cols.password], tmp->password, sizeof(tmp->password));
         }
         if (cols.notes >= 0 && (size_t)cols.notes < col_count) {
-            sanitize_csv_field(fields[cols.notes], tmp->notes, sizeof(tmp->notes));
+            transfer_int_sanitize_text(fields[cols.notes], tmp->notes, sizeof(tmp->notes));
         }
         if (cols.totp >= 0 && (size_t)cols.totp < col_count && fields[cols.totp][0] != '\0') {
             char norm_totp[MAX_TOTP_LEN];
@@ -1155,7 +1371,7 @@ bool transfer_import_csv(sqlite3 *db,
         }
 
         if (tmp->title[0] == '\0' && tmp->url[0] != '\0') {
-            extract_url_hostname(tmp->url, tmp->title, sizeof(tmp->title));
+            transfer_int_extract_url_hostname(tmp->url, tmp->title, sizeof(tmp->title));
         }
 
         if (entry_count == entry_cap) {
@@ -1200,7 +1416,7 @@ bool transfer_import_csv(sqlite3 *db,
 
     bool ok = false;
     if (parse_ok) {
-        ok = insert_entries_atomic(db, dek, entries, entry_count, skip_flags, out_stats, err_buf, err_cap);
+        ok = transfer_int_insert_entries_atomic(db, dek, entries, entry_count, skip_flags, out_stats, err_buf, err_cap);
     }
 
     sodium_free(entries);
