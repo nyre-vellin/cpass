@@ -558,23 +558,31 @@ static bool name_is_exact(const uint8_t *name, size_t name_len, const char *targ
     return (name_len == tlen) && (memcmp(name, target, tlen) == 0);
 }
 
-static bool name_is_data_json_fallback(const uint8_t *name, size_t name_len, const char *target) {
-    static const char suffix[] = "/data.json";
-    const size_t suffix_len = sizeof(suffix) - 1U;
-    const size_t base_len = 9U; /* "data.json" */
-
-    if (strcmp(target, "data.json") == 0) {
-        return (name_len > suffix_len &&
-                memcmp(name + (name_len - suffix_len), suffix, suffix_len) == 0);
+static bool zip_name_matches_suffix(const uint8_t *name,
+                                    size_t name_len,
+                                    const char *suffix_fallback) {
+    if (!suffix_fallback || suffix_fallback[0] == '\0') {
+        return false;
     }
-    if (strcmp(target, "Proton Pass/data.json") == 0) {
-        if (name_len == base_len && memcmp(name, "data.json", base_len) == 0) {
-            return true;
-        }
-        return (name_len > suffix_len &&
-                memcmp(name + (name_len - suffix_len), suffix, suffix_len) == 0);
+    size_t slen = strlen(suffix_fallback);
+    if (name_len >= slen && memcmp(name + (name_len - slen), suffix_fallback, slen) == 0) {
+        return true;
+    }
+    if (suffix_fallback[0] == '/' && slen > 1U && name_len == slen - 1U &&
+        memcmp(name, suffix_fallback + 1U, slen - 1U) == 0) {
+        return true;
     }
     return false;
+}
+
+static const char *zip_default_suffix_fallback(const char *target) {
+    if (strcmp(target, "data.json") == 0 || strcmp(target, "Proton Pass/data.json") == 0) {
+        return "/data.json";
+    }
+    if (strcmp(target, "data.pgp") == 0 || strcmp(target, "Proton Pass/data.pgp") == 0) {
+        return "/data.pgp";
+    }
+    return NULL;
 }
 
 typedef struct {
@@ -587,20 +595,14 @@ typedef struct {
     uint32_t lfh_offset;
 } ZipCdEntry;
 
-bool zip_extract_file_locked(const uint8_t *zip_buf,
-                             size_t zip_len,
-                             const char *target_name,
-                             uint8_t **out_buf,
-                             size_t *out_len,
-                             char *err_buf,
-                             size_t err_cap) {
-    if (!zip_buf || !target_name || target_name[0] == '\0' || !out_buf || !out_len) {
-        zip_set_err(err_buf, err_cap, "Invalid arguments for ZIP extraction.");
-        return false;
-    }
-    *out_buf = NULL;
-    *out_len = 0U;
-
+static bool zip_parse_eocd_and_cd(const uint8_t *zip_buf,
+                                  size_t zip_len,
+                                  size_t *out_eocd_off,
+                                  uint16_t *out_entries_total,
+                                  size_t *out_cd_cur,
+                                  size_t *out_cd_end,
+                                  char *err_buf,
+                                  size_t err_cap) {
     if (zip_len < ZIP_EOCD_FIXED_LEN) {
         zip_set_err(err_buf, err_cap, "ZIP buffer too small.");
         return false;
@@ -646,8 +648,91 @@ bool zip_extract_file_locked(const uint8_t *zip_buf,
         return false;
     }
 
-    size_t cd_cur = (size_t)cd_offset;
-    size_t cd_end = cd_cur + (size_t)cd_size;
+    *out_eocd_off = eocd_off;
+    *out_entries_total = entries_total;
+    *out_cd_cur = (size_t)cd_offset;
+    *out_cd_end = (size_t)cd_offset + (size_t)cd_size;
+    return true;
+}
+
+bool zip_has_entry(const uint8_t *zip_buf,
+                   size_t zip_len,
+                   const char *target_name,
+                   const char *suffix_fallback) {
+    if (!zip_buf || !target_name || target_name[0] == '\0') {
+        return false;
+    }
+
+    size_t eocd_off = 0U;
+    uint16_t entries_total = 0U;
+    size_t cd_cur = 0U;
+    size_t cd_end = 0U;
+    if (!zip_parse_eocd_and_cd(zip_buf,
+                               zip_len,
+                               &eocd_off,
+                               &entries_total,
+                               &cd_cur,
+                               &cd_end,
+                               NULL,
+                               0U)) {
+        return false;
+    }
+    (void)eocd_off;
+
+    bool matched = false;
+    for (uint16_t i = 0U; i < entries_total; i++) {
+        if (cd_end - cd_cur < ZIP_CDH_FIXED_LEN ||
+            read_le32(zip_buf + cd_cur) != ZIP_CDH_SIG) {
+            return false;
+        }
+        uint16_t name_len = read_le16(zip_buf + cd_cur + 28U);
+        uint16_t extra_len = read_le16(zip_buf + cd_cur + 30U);
+        uint16_t cmt_len = read_le16(zip_buf + cd_cur + 32U);
+        size_t var_len = (size_t)name_len + (size_t)extra_len + (size_t)cmt_len;
+        if (var_len > cd_end - cd_cur - ZIP_CDH_FIXED_LEN) {
+            return false;
+        }
+        const uint8_t *name_ptr = zip_buf + cd_cur + ZIP_CDH_FIXED_LEN;
+        if (!matched && memchr(name_ptr, '\0', name_len) == NULL &&
+            (name_is_exact(name_ptr, name_len, target_name) ||
+             zip_name_matches_suffix(name_ptr, name_len, suffix_fallback))) {
+            matched = true;
+        }
+        cd_cur += ZIP_CDH_FIXED_LEN + var_len;
+    }
+    return matched;
+}
+
+bool zip_extract_file_locked(const uint8_t *zip_buf,
+                             size_t zip_len,
+                             const char *target_name,
+                             uint8_t **out_buf,
+                             size_t *out_len,
+                             char *err_buf,
+                             size_t err_cap) {
+    if (!zip_buf || !target_name || target_name[0] == '\0' || !out_buf || !out_len) {
+        zip_set_err(err_buf, err_cap, "Invalid arguments for ZIP extraction.");
+        return false;
+    }
+    *out_buf = NULL;
+    *out_len = 0U;
+
+    size_t eocd_off = 0U;
+    uint16_t entries_total = 0U;
+    size_t cd_cur = 0U;
+    size_t cd_end = 0U;
+    if (!zip_parse_eocd_and_cd(zip_buf,
+                               zip_len,
+                               &eocd_off,
+                               &entries_total,
+                               &cd_cur,
+                               &cd_end,
+                               err_buf,
+                               err_cap)) {
+        return false;
+    }
+
+    const char *fallback_suffix = zip_default_suffix_fallback(target_name);
     ZipCdEntry exact_match;
     ZipCdEntry fallback_match;
     memset(&exact_match, 0, sizeof(exact_match));
@@ -686,7 +771,7 @@ bool zip_extract_file_locked(const uint8_t *zip_buf,
                 exact_match.uncomp_size = uncomp_sz;
                 exact_match.lfh_offset = lfh_off;
             } else if (!fallback_match.found &&
-                       name_is_data_json_fallback(name_ptr, name_len, target_name)) {
+                       zip_name_matches_suffix(name_ptr, name_len, fallback_suffix)) {
                 fallback_match.found = true;
                 fallback_match.gp_flags = gp_flags;
                 fallback_match.method = method;

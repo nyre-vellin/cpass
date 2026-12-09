@@ -1235,10 +1235,13 @@ typedef enum {
     XFER_FMT_CPASS,
     XFER_FMT_CSV,
     XFER_FMT_JSON_AUTO,
+    XFER_FMT_ZIP_AUTO,
     XFER_FMT_BW_JSON,
     XFER_FMT_BW_ENC_JSON,
     XFER_FMT_PROTON_ZIP,
-    XFER_FMT_PROTON_JSON
+    XFER_FMT_PROTON_JSON,
+    XFER_FMT_PROTON_PGP_ZIP,
+    XFER_FMT_PROTON_PGP
 } CliTransferFmt;
 
 typedef struct {
@@ -1282,6 +1285,18 @@ static bool ends_with_ci(const char *s, const char *suffix) {
     return ascii_streq_ci(s + (slen - suflen), suffix);
 }
 
+static void report_plaintext_export(size_t exported,
+                                  const char *path,
+                                  const char *kind_label) {
+    printf("Exported %zu entr%s to '", exported, exported == 1U ? "y" : "ies");
+    print_sanitized(path);
+    printf("'.\n");
+    printf("WARNING: %s files expose unencrypted passwords, TOTP secrets, and passkeys. Securely delete '",
+           kind_label);
+    print_sanitized(path);
+    printf("' after importing elsewhere.\n");
+}
+
 static bool exec_export_file(CpassSession *session,
                              CliTransferFmt fmt,
                              const char *path,
@@ -1294,51 +1309,25 @@ static bool exec_export_file(CpassSession *session,
     char err[256];
     err[0] = '\0';
 
-    if (fmt == XFER_FMT_BW_JSON) {
-        if (session_export_bitwarden_json(session, path, &exported, err, sizeof(err))) {
-            printf("Exported %zu entr%s to '", exported, exported == 1U ? "y" : "ies");
-            print_sanitized(path);
-            printf("'.\n");
-            printf("WARNING: Plaintext Bitwarden JSON files expose unencrypted passwords, TOTP secrets, and passkeys. Securely delete '");
-            print_sanitized(path);
-            printf("' after importing elsewhere.\n");
+    if (fmt == XFER_FMT_BW_JSON || fmt == XFER_FMT_PROTON_ZIP || fmt == XFER_FMT_PROTON_JSON) {
+        const char *label = (fmt == XFER_FMT_BW_JSON)
+                                ? "Plaintext Bitwarden JSON"
+                                : (fmt == XFER_FMT_PROTON_ZIP ? "Plaintext Proton Pass ZIP"
+                                                              : "Plaintext Proton Pass JSON");
+        const char *fail_pfx = (fmt == XFER_FMT_BW_JSON)
+                                   ? "Bitwarden JSON export failed"
+                                   : (fmt == XFER_FMT_PROTON_ZIP ? "Proton Pass ZIP export failed"
+                                                                 : "Proton Pass JSON export failed");
+        bool ok = (fmt == XFER_FMT_BW_JSON)
+                      ? session_export_bitwarden_json(session, path, &exported, err, sizeof(err))
+                  : (fmt == XFER_FMT_PROTON_ZIP)
+                      ? session_export_proton_zip(session, path, &exported, err, sizeof(err))
+                      : session_export_proton_json(session, path, &exported, err, sizeof(err));
+        if (ok) {
+            report_plaintext_export(exported, path, label);
             *out_success = true;
         } else {
-            fprintf(stderr, "Bitwarden JSON export failed: ");
-            print_sanitized(err[0] != '\0' ? err : "unknown error");
-            fprintf(stderr, "\n");
-        }
-        return g_term_signal == 0 && !g_timed_out;
-    }
-
-    if (fmt == XFER_FMT_PROTON_ZIP) {
-        if (session_export_proton_zip(session, path, &exported, err, sizeof(err))) {
-            printf("Exported %zu entr%s to '", exported, exported == 1U ? "y" : "ies");
-            print_sanitized(path);
-            printf("'.\n");
-            printf("WARNING: Plaintext Proton Pass ZIP files expose unencrypted passwords, TOTP secrets, and passkeys. Securely delete '");
-            print_sanitized(path);
-            printf("' after importing elsewhere.\n");
-            *out_success = true;
-        } else {
-            fprintf(stderr, "Proton Pass ZIP export failed: ");
-            print_sanitized(err[0] != '\0' ? err : "unknown error");
-            fprintf(stderr, "\n");
-        }
-        return g_term_signal == 0 && !g_timed_out;
-    }
-
-    if (fmt == XFER_FMT_PROTON_JSON) {
-        if (session_export_proton_json(session, path, &exported, err, sizeof(err))) {
-            printf("Exported %zu entr%s to '", exported, exported == 1U ? "y" : "ies");
-            print_sanitized(path);
-            printf("'.\n");
-            printf("WARNING: Plaintext Proton Pass JSON files expose unencrypted passwords, TOTP secrets, and passkeys. Securely delete '");
-            print_sanitized(path);
-            printf("' after importing elsewhere.\n");
-            *out_success = true;
-        } else {
-            fprintf(stderr, "Proton Pass JSON export failed: ");
+            fprintf(stderr, "%s: ", fail_pfx);
             print_sanitized(err[0] != '\0' ? err : "unknown error");
             fprintf(stderr, "\n");
         }
@@ -1358,13 +1347,18 @@ static bool exec_export_file(CpassSession *session,
 
     bool keep_running = true;
     bool is_bw_enc = (fmt == XFER_FMT_BW_ENC_JSON);
-    if (!prompt_confirmed_password(is_bw_enc ? "Set Bitwarden backup password: " : "Set backup password: ",
-                                    is_bw_enc ? "Confirm Bitwarden backup password: " : "Confirm backup password: ",
-                                    is_bw_enc ? "Bitwarden backup password" : "Backup password",
-                                    pass1,
-                                    pass2,
-                                    MAX_PASS_LEN,
-                                    out_stream_abort)) {
+    bool is_proton_pgp = (fmt == XFER_FMT_PROTON_PGP_ZIP || fmt == XFER_FMT_PROTON_PGP);
+    const char *p1 = is_bw_enc      ? "Set Bitwarden backup password: "
+                   : is_proton_pgp  ? "Set Proton Pass PGP password: "
+                                    : "Set backup password: ";
+    const char *p2 = is_bw_enc      ? "Confirm Bitwarden backup password: "
+                   : is_proton_pgp  ? "Confirm Proton Pass PGP password: "
+                                    : "Confirm backup password: ";
+    const char *plabel = is_bw_enc      ? "Bitwarden backup password"
+                       : is_proton_pgp  ? "Proton Pass PGP password"
+                                        : "Backup password";
+
+    if (!prompt_confirmed_password(p1, p2, plabel, pass1, pass2, MAX_PASS_LEN, out_stream_abort)) {
         keep_running = !(*out_stream_abort) && g_term_signal == 0 && !g_timed_out;
         goto cleanup;
     }
@@ -1380,6 +1374,25 @@ static bool exec_export_file(CpassSession *session,
             *out_success = true;
         } else {
             fprintf(stderr, "Encrypted Bitwarden JSON export failed: ");
+            print_sanitized(err[0] != '\0' ? err : "unknown error");
+            fprintf(stderr, "\n");
+        }
+    } else if (is_proton_pgp) {
+        printf("Encrypting Proton Pass backup with OpenPGP (AES-256 + SHA-256 S2K)...\n");
+        bool as_zip = (fmt == XFER_FMT_PROTON_PGP_ZIP);
+        bool ok = as_zip
+                      ? session_export_proton_pgp_zip(session, path, pass1, &exported, err, sizeof(err))
+                      : session_export_proton_pgp(session, path, pass1, &exported, err, sizeof(err));
+        if (ok) {
+            printf("Exported %zu entr%s (encrypted Proton Pass PGP%s) to '",
+                   exported,
+                   exported == 1U ? "y" : "ies",
+                   as_zip ? " ZIP" : "");
+            print_sanitized(path);
+            printf("'.\n");
+            *out_success = true;
+        } else {
+            fprintf(stderr, "Proton Pass PGP%s export failed: ", as_zip ? " ZIP" : "");
             print_sanitized(err[0] != '\0' ? err : "unknown error");
             fprintf(stderr, "\n");
         }
@@ -1405,7 +1418,7 @@ cleanup:
 
 static bool handle_export(CpassSession *session) {
     char fmt_in[32];
-    printf("Export format ([1] Encrypted .cpass  [2] Encrypted Bitwarden JSON  [3] Plaintext Bitwarden JSON  [4] Proton Pass ZIP  [5] Proton Pass JSON): ");
+    printf("Export format ([1] Encrypted .cpass  [2] Encrypted Bitwarden JSON  [3] Encrypted Proton Pass PGP ZIP  [4] Encrypted Proton Pass .pgp  [5] Plaintext Bitwarden JSON  [6] Plaintext Proton Pass ZIP  [7] Plaintext Proton Pass JSON): ");
     fflush(stdout);
     InputStatus st = read_line(fmt_in, sizeof(fmt_in));
     if (st != INPUT_OK) {
@@ -1420,13 +1433,19 @@ static bool handle_export(CpassSession *session) {
                ascii_streq_ci(fmt_in, "bw-enc-json")) {
         fmt = XFER_FMT_BW_ENC_JSON;
     } else if (strcmp(fmt_in, "3") == 0 ||
+               ascii_streq_ci(fmt_in, "proton-pgp-zip") ||
+               ascii_streq_ci(fmt_in, "proton-enc-zip")) {
+        fmt = XFER_FMT_PROTON_PGP_ZIP;
+    } else if (strcmp(fmt_in, "4") == 0 || ascii_streq_ci(fmt_in, "proton-pgp")) {
+        fmt = XFER_FMT_PROTON_PGP;
+    } else if (strcmp(fmt_in, "5") == 0 ||
                ascii_streq_ci(fmt_in, "bitwarden-json") ||
                ascii_streq_ci(fmt_in, "bw-json") ||
                ascii_streq_ci(fmt_in, "json")) {
         fmt = XFER_FMT_BW_JSON;
-    } else if (strcmp(fmt_in, "4") == 0 || ascii_streq_ci(fmt_in, "proton-zip")) {
+    } else if (strcmp(fmt_in, "6") == 0 || ascii_streq_ci(fmt_in, "proton-zip")) {
         fmt = XFER_FMT_PROTON_ZIP;
-    } else if (strcmp(fmt_in, "5") == 0 || ascii_streq_ci(fmt_in, "proton-json")) {
+    } else if (strcmp(fmt_in, "7") == 0 || ascii_streq_ci(fmt_in, "proton-json")) {
         fmt = XFER_FMT_PROTON_JSON;
     } else {
         printf("Unknown export format.\n");
@@ -1436,6 +1455,10 @@ static bool handle_export(CpassSession *session) {
     char path[4096];
     const char *path_prompt = (fmt == XFER_FMT_BW_JSON || fmt == XFER_FMT_BW_ENC_JSON)
                                   ? "Bitwarden JSON output path (.json): "
+                              : (fmt == XFER_FMT_PROTON_PGP_ZIP)
+                                  ? "Proton Pass PGP ZIP output path (.zip): "
+                              : (fmt == XFER_FMT_PROTON_PGP)
+                                  ? "Proton Pass PGP output path (.pgp): "
                               : (fmt == XFER_FMT_PROTON_ZIP)
                                   ? "Proton Pass ZIP output path (.zip): "
                               : (fmt == XFER_FMT_PROTON_JSON)
@@ -1458,6 +1481,117 @@ static bool handle_export(CpassSession *session) {
     return exec_export_file(session, fmt, path, &stream_abort, &success);
 }
 
+static void report_import_outcome(bool ok,
+                                  const char *path,
+                                  const char *fail_pfx,
+                                  const char *plaintext_desc,
+                                  const TransferStats *stats,
+                                  const char *err,
+                                  bool *out_success) {
+    if (ok) {
+        printf("Imported %zu entr%s (%zu skipped).\n",
+               stats->imported,
+               stats->imported == 1U ? "y" : "ies",
+               stats->skipped);
+        if (plaintext_desc != NULL) {
+            printf("WARNING: %s. Securely delete '", plaintext_desc);
+            print_sanitized(path);
+            printf("' now.\n");
+        }
+        *out_success = true;
+    } else {
+        fprintf(stderr, "%s: ", fail_pfx);
+        print_sanitized(err[0] != '\0' ? err : "unknown error");
+        fprintf(stderr, "\n");
+    }
+}
+
+static bool prompt_import_password(const char *prompt,
+                                   const char *label,
+                                   char **out_pass,
+                                   bool *out_stream_abort,
+                                   bool *out_keep_running) {
+    char *pass = sodium_malloc(MAX_PASS_LEN);
+    if (!pass) {
+        fprintf(stderr, "Error: out of locked memory.\n");
+        *out_pass = NULL;
+        *out_keep_running = true;
+        return false;
+    }
+    memset(pass, 0, MAX_PASS_LEN);
+
+    InputStatus st = read_password(prompt, pass, MAX_PASS_LEN);
+    if (st != INPUT_OK) {
+        bool keep = report_bad_input(st, label, MAX_PASS_LEN - 1U);
+        *out_stream_abort = !keep;
+        free_secret(pass);
+        *out_pass = NULL;
+        *out_keep_running = keep && g_term_signal == 0 && !g_timed_out;
+        return false;
+    }
+
+    *out_pass = pass;
+    return true;
+}
+
+static bool import_bitwarden_encrypted_interactive(CpassSession *session,
+                                                 const char *path,
+                                                 TransferStats *stats,
+                                                 char *err,
+                                                 size_t err_cap,
+                                                 bool *out_stream_abort,
+                                                 bool *out_success,
+                                                 bool *out_keep_running) {
+    char *pass = NULL;
+    if (!prompt_import_password("Bitwarden backup password: ",
+                                "Bitwarden backup password",
+                                &pass,
+                                out_stream_abort,
+                                out_keep_running)) {
+        return false;
+    }
+    printf("Decrypting and importing Bitwarden backup...\n");
+    bool ok = session_import_bitwarden_json_encrypted(session, path, pass, stats, err, err_cap);
+    free_secret(pass);
+    report_import_outcome(ok, path, "Encrypted Bitwarden JSON import failed", NULL, stats, err, out_success);
+    *out_keep_running = g_term_signal == 0 && !g_timed_out;
+    return true;
+}
+
+static bool import_proton_pgp_interactive(CpassSession *session,
+                                            const char *path,
+                                            bool as_zip,
+                                            TransferStats *stats,
+                                            char *err,
+                                            size_t err_cap,
+                                            bool *out_stream_abort,
+                                            bool *out_success,
+                                            bool *out_keep_running) {
+    char *pass = NULL;
+    if (!prompt_import_password("Proton Pass PGP password: ",
+                                "Proton Pass PGP password",
+                                &pass,
+                                out_stream_abort,
+                                out_keep_running)) {
+        return false;
+    }
+    printf("Decrypting and importing Proton Pass PGP%s backup...\n", as_zip ? " ZIP" : "");
+    bool ok = as_zip
+                  ? session_import_proton_pgp_zip(session, path, pass, stats, err, err_cap)
+                  : session_import_proton_pgp(session, path, pass, stats, err, err_cap);
+    free_secret(pass);
+    report_import_outcome(ok,
+                          path,
+                          as_zip ? "Proton Pass PGP ZIP import failed"
+                                 : "Proton Pass PGP import failed",
+                          NULL,
+                          stats,
+                          err,
+                          out_success);
+    *out_keep_running = g_term_signal == 0 && !g_timed_out;
+    return true;
+}
+
 static bool exec_import_file(CpassSession *session,
                              CliTransferFmt fmt,
                              const char *path,
@@ -1471,185 +1605,146 @@ static bool exec_import_file(CpassSession *session,
     err[0] = '\0';
 
     if (fmt == XFER_FMT_CPASS) {
-        char *pass = sodium_malloc(MAX_PASS_LEN);
-        if (!pass) {
-            fprintf(stderr, "Error: out of locked memory.\n");
-            return true;
+        char *pass = NULL;
+        bool keep = true;
+        if (!prompt_import_password("Backup password: ",
+                                    "Backup password",
+                                    &pass,
+                                    out_stream_abort,
+                                    &keep)) {
+            return keep;
         }
-        memset(pass, 0, MAX_PASS_LEN);
-
-        InputStatus st = read_password("Backup password: ", pass, MAX_PASS_LEN);
-        if (st != INPUT_OK) {
-            bool keep = report_bad_input(st, "Backup password", MAX_PASS_LEN - 1U);
-            *out_stream_abort = !keep;
-            free_secret(pass);
-            return keep && g_term_signal == 0 && !g_timed_out;
-        }
-
         printf("Decrypting and importing backup...\n");
         bool ok = session_import_cpass(session, path, pass, &stats, err, sizeof(err));
         free_secret(pass);
-
-        if (ok) {
-            printf("Imported %zu entr%s (%zu skipped).\n",
-                   stats.imported,
-                   stats.imported == 1U ? "y" : "ies",
-                   stats.skipped);
-            *out_success = true;
-        } else {
-            fprintf(stderr, "Import failed: ");
-            print_sanitized(err[0] != '\0' ? err : "unknown error");
-            fprintf(stderr, "\n");
-        }
+        report_import_outcome(ok, path, "Import failed", NULL, &stats, err, out_success);
     } else if (fmt == XFER_FMT_CSV) {
-        if (session_import_csv(session, path, &stats, err, sizeof(err))) {
-            printf("Imported %zu entr%s (%zu skipped).\n",
-                   stats.imported,
-                   stats.imported == 1U ? "y" : "ies",
-                   stats.skipped);
-            printf("WARNING: Plaintext CSV files expose unencrypted passwords. Securely delete '");
-            print_sanitized(path);
-            printf("' now.\n");
-            *out_success = true;
+        bool ok = session_import_csv(session, path, &stats, err, sizeof(err));
+        report_import_outcome(ok,
+                              path,
+                              "CSV import failed",
+                              "Plaintext CSV files expose unencrypted passwords",
+                              &stats,
+                              err,
+                              out_success);
+    } else if (fmt == XFER_FMT_PROTON_PGP) {
+        bool keep = true;
+        (void)import_proton_pgp_interactive(session,
+                                            path,
+                                            false,
+                                            &stats,
+                                            err,
+                                            sizeof(err),
+                                            out_stream_abort,
+                                            out_success,
+                                            &keep);
+        return keep;
+    } else if (fmt == XFER_FMT_ZIP_AUTO || fmt == XFER_FMT_PROTON_ZIP || fmt == XFER_FMT_PROTON_PGP_ZIP) {
+        ProtonZipKind zkind = transfer_probe_proton_zip_file(path, err, sizeof(err));
+        if (zkind == PROTON_ZIP_INVALID) {
+            const char *pfx = (fmt == XFER_FMT_PROTON_PGP_ZIP)
+                                  ? "Proton Pass PGP ZIP import failed"
+                                  : "Proton Pass ZIP import failed";
+            report_import_outcome(false, path, pfx, NULL, &stats, err, out_success);
+        } else if (zkind == PROTON_ZIP_PGP) {
+            if (fmt == XFER_FMT_PROTON_ZIP) {
+                fprintf(stderr, "Error: '");
+                print_sanitized(path);
+                fprintf(stderr,
+                        "' is a PGP-encrypted Proton Pass ZIP, not plaintext (use --format proton-pgp-zip).\n");
+            } else {
+                bool keep = true;
+                (void)import_proton_pgp_interactive(session,
+                                                    path,
+                                                    true,
+                                                    &stats,
+                                                    err,
+                                                    sizeof(err),
+                                                    out_stream_abort,
+                                                    out_success,
+                                                    &keep);
+                return keep;
+            }
         } else {
-            fprintf(stderr, "CSV import failed: ");
-            print_sanitized(err[0] != '\0' ? err : "unknown error");
-            fprintf(stderr, "\n");
-        }
-    } else if (fmt == XFER_FMT_PROTON_ZIP) {
-        if (session_import_proton_zip(session, path, &stats, err, sizeof(err))) {
-            printf("Imported %zu entr%s (%zu skipped).\n",
-                   stats.imported,
-                   stats.imported == 1U ? "y" : "ies",
-                   stats.skipped);
-            printf("WARNING: Plaintext Proton Pass ZIP files expose unencrypted passwords, TOTP secrets, and passkeys. Securely delete '");
-            print_sanitized(path);
-            printf("' now.\n");
-            *out_success = true;
-        } else {
-            fprintf(stderr, "Proton Pass ZIP import failed: ");
-            print_sanitized(err[0] != '\0' ? err : "unknown error");
-            fprintf(stderr, "\n");
+            if (fmt == XFER_FMT_PROTON_PGP_ZIP) {
+                fprintf(stderr, "Error: '");
+                print_sanitized(path);
+                fprintf(stderr,
+                        "' is an unencrypted plaintext Proton Pass ZIP, not a PGP-encrypted ZIP (use --format proton-zip).\n");
+            } else {
+                bool ok = session_import_proton_zip(session, path, &stats, err, sizeof(err));
+                report_import_outcome(
+                    ok,
+                    path,
+                    "Proton Pass ZIP import failed",
+                    "Plaintext Proton Pass ZIP files expose unencrypted passwords, TOTP secrets, and passkeys",
+                    &stats,
+                    err,
+                    out_success);
+            }
         }
     } else if (fmt == XFER_FMT_PROTON_JSON) {
-        if (session_import_proton_json(session, path, &stats, err, sizeof(err))) {
-            printf("Imported %zu entr%s (%zu skipped).\n",
-                   stats.imported,
-                   stats.imported == 1U ? "y" : "ies",
-                   stats.skipped);
-            printf("WARNING: Plaintext Proton Pass JSON files expose unencrypted passwords, TOTP secrets, and passkeys. Securely delete '");
-            print_sanitized(path);
-            printf("' now.\n");
-            *out_success = true;
-        } else {
-            fprintf(stderr, "Proton Pass JSON import failed: ");
-            print_sanitized(err[0] != '\0' ? err : "unknown error");
-            fprintf(stderr, "\n");
-        }
+        bool ok = session_import_proton_json(session, path, &stats, err, sizeof(err));
+        report_import_outcome(
+            ok,
+            path,
+            "Proton Pass JSON import failed",
+            "Plaintext Proton Pass JSON files expose unencrypted passwords, TOTP secrets, and passkeys",
+            &stats,
+            err,
+            out_success);
     } else if (fmt == XFER_FMT_JSON_AUTO) {
         JsonExportFormat jfmt = transfer_probe_json_file(path, err, sizeof(err));
         if (jfmt == JSON_FMT_PROTON_PASS) {
-            if (session_import_proton_json(session, path, &stats, err, sizeof(err))) {
-                printf("Imported %zu entr%s (%zu skipped).\n",
-                       stats.imported,
-                       stats.imported == 1U ? "y" : "ies",
-                       stats.skipped);
-                printf("WARNING: Plaintext Proton Pass JSON files expose unencrypted passwords, TOTP secrets, and passkeys. Securely delete '");
-                print_sanitized(path);
-                printf("' now.\n");
-                *out_success = true;
-            } else {
-                fprintf(stderr, "Proton Pass JSON import failed: ");
-                print_sanitized(err[0] != '\0' ? err : "unknown error");
-                fprintf(stderr, "\n");
-            }
+            bool ok = session_import_proton_json(session, path, &stats, err, sizeof(err));
+            report_import_outcome(
+                ok,
+                path,
+                "Proton Pass JSON import failed",
+                "Plaintext Proton Pass JSON files expose unencrypted passwords, TOTP secrets, and passkeys",
+                &stats,
+                err,
+                out_success);
         } else if (jfmt == JSON_FMT_BITWARDEN_ENCRYPTED) {
-            char *pass = sodium_malloc(MAX_PASS_LEN);
-            if (!pass) {
-                fprintf(stderr, "Error: out of locked memory.\n");
-                return true;
-            }
-            memset(pass, 0, MAX_PASS_LEN);
-
-            InputStatus st = read_password("Bitwarden backup password: ", pass, MAX_PASS_LEN);
-            if (st != INPUT_OK) {
-                bool keep = report_bad_input(st, "Bitwarden backup password", MAX_PASS_LEN - 1U);
-                *out_stream_abort = !keep;
-                free_secret(pass);
-                return keep && g_term_signal == 0 && !g_timed_out;
-            }
-
-            printf("Decrypting and importing Bitwarden backup...\n");
-            bool ok = session_import_bitwarden_json_encrypted(session, path, pass, &stats, err, sizeof(err));
-            free_secret(pass);
-
-            if (ok) {
-                printf("Imported %zu entr%s (%zu skipped).\n",
-                       stats.imported,
-                       stats.imported == 1U ? "y" : "ies",
-                       stats.skipped);
-                *out_success = true;
-            } else {
-                fprintf(stderr, "Encrypted Bitwarden JSON import failed: ");
-                print_sanitized(err[0] != '\0' ? err : "unknown error");
-                fprintf(stderr, "\n");
-            }
+            bool keep = true;
+            (void)import_bitwarden_encrypted_interactive(session,
+                                                         path,
+                                                         &stats,
+                                                         err,
+                                                         sizeof(err),
+                                                         out_stream_abort,
+                                                         out_success,
+                                                         &keep);
+            return keep;
         } else if (jfmt == JSON_FMT_BITWARDEN_ACCOUNT_RESTRICTED) {
             fprintf(stderr,
                     "Error: Account-restricted Bitwarden encrypted JSON cannot be imported; export a Password-protected JSON from Vaultwarden/Bitwarden instead.\n");
         } else if (jfmt == JSON_FMT_BITWARDEN_PLAINTEXT) {
-            if (session_import_bitwarden_json(session, path, &stats, err, sizeof(err))) {
-                printf("Imported %zu entr%s (%zu skipped).\n",
-                       stats.imported,
-                       stats.imported == 1U ? "y" : "ies",
-                       stats.skipped);
-                printf("WARNING: Plaintext Bitwarden JSON files expose unencrypted passwords, TOTP secrets, and passkeys. Securely delete '");
-                print_sanitized(path);
-                printf("' now.\n");
-                *out_success = true;
-            } else {
-                fprintf(stderr, "Bitwarden JSON import failed: ");
-                print_sanitized(err[0] != '\0' ? err : "unknown error");
-                fprintf(stderr, "\n");
-            }
+            bool ok = session_import_bitwarden_json(session, path, &stats, err, sizeof(err));
+            report_import_outcome(
+                ok,
+                path,
+                "Bitwarden JSON import failed",
+                "Plaintext Bitwarden JSON files expose unencrypted passwords, TOTP secrets, and passkeys",
+                &stats,
+                err,
+                out_success);
         } else {
-            fprintf(stderr, "JSON import failed: ");
-            print_sanitized(err[0] != '\0' ? err : "unknown error");
-            fprintf(stderr, "\n");
+            report_import_outcome(false, path, "JSON import failed", NULL, &stats, err, out_success);
         }
     } else {
         BwJsonKind kind = transfer_probe_bitwarden_json_file(path, err, sizeof(err));
         if (kind == BW_JSON_PASSWORD_ENCRYPTED) {
-            char *pass = sodium_malloc(MAX_PASS_LEN);
-            if (!pass) {
-                fprintf(stderr, "Error: out of locked memory.\n");
-                return true;
-            }
-            memset(pass, 0, MAX_PASS_LEN);
-
-            InputStatus st = read_password("Bitwarden backup password: ", pass, MAX_PASS_LEN);
-            if (st != INPUT_OK) {
-                bool keep = report_bad_input(st, "Bitwarden backup password", MAX_PASS_LEN - 1U);
-                *out_stream_abort = !keep;
-                free_secret(pass);
-                return keep && g_term_signal == 0 && !g_timed_out;
-            }
-
-            printf("Decrypting and importing Bitwarden backup...\n");
-            bool ok = session_import_bitwarden_json_encrypted(session, path, pass, &stats, err, sizeof(err));
-            free_secret(pass);
-
-            if (ok) {
-                printf("Imported %zu entr%s (%zu skipped).\n",
-                       stats.imported,
-                       stats.imported == 1U ? "y" : "ies",
-                       stats.skipped);
-                *out_success = true;
-            } else {
-                fprintf(stderr, "Encrypted Bitwarden JSON import failed: ");
-                print_sanitized(err[0] != '\0' ? err : "unknown error");
-                fprintf(stderr, "\n");
-            }
+            bool keep = true;
+            (void)import_bitwarden_encrypted_interactive(session,
+                                                         path,
+                                                         &stats,
+                                                         err,
+                                                         sizeof(err),
+                                                         out_stream_abort,
+                                                         out_success,
+                                                         &keep);
+            return keep;
         } else if (kind == BW_JSON_ACCOUNT_RESTRICTED) {
             fprintf(stderr,
                     "Error: Account-restricted Bitwarden encrypted JSON cannot be imported; export a Password-protected JSON from Vaultwarden/Bitwarden instead.\n");
@@ -1658,24 +1753,19 @@ static bool exec_import_file(CpassSession *session,
                 fprintf(stderr, "Error: '");
                 print_sanitized(path);
                 fprintf(stderr, "' is plaintext Bitwarden JSON, not password-protected encrypted JSON.\n");
-            } else if (session_import_bitwarden_json(session, path, &stats, err, sizeof(err))) {
-                printf("Imported %zu entr%s (%zu skipped).\n",
-                       stats.imported,
-                       stats.imported == 1U ? "y" : "ies",
-                       stats.skipped);
-                printf("WARNING: Plaintext Bitwarden JSON files expose unencrypted passwords, TOTP secrets, and passkeys. Securely delete '");
-                print_sanitized(path);
-                printf("' now.\n");
-                *out_success = true;
             } else {
-                fprintf(stderr, "Bitwarden JSON import failed: ");
-                print_sanitized(err[0] != '\0' ? err : "unknown error");
-                fprintf(stderr, "\n");
+                bool ok = session_import_bitwarden_json(session, path, &stats, err, sizeof(err));
+                report_import_outcome(
+                    ok,
+                    path,
+                    "Bitwarden JSON import failed",
+                    "Plaintext Bitwarden JSON files expose unencrypted passwords, TOTP secrets, and passkeys",
+                    &stats,
+                    err,
+                    out_success);
             }
         } else {
-            fprintf(stderr, "Bitwarden JSON import failed: ");
-            print_sanitized(err[0] != '\0' ? err : "unknown error");
-            fprintf(stderr, "\n");
+            report_import_outcome(false, path, "Bitwarden JSON import failed", NULL, &stats, err, out_success);
         }
     }
 
@@ -1684,7 +1774,7 @@ static bool exec_import_file(CpassSession *session,
 
 static bool handle_import(CpassSession *session) {
     char fmt_in[32];
-    printf("Import format ([1] Encrypted .cpass  [2] Plaintext CSV  [3] JSON (auto-detects Bitwarden/Proton)  [4] Proton Pass ZIP  [5] Proton Pass JSON): ");
+    printf("Import format ([1] Encrypted .cpass  [2] Plaintext CSV  [3] JSON (auto-detects Bitwarden/Proton)  [4] Proton Pass ZIP (auto-detects PGP/plaintext)  [5] Encrypted Proton Pass .pgp  [6] Plaintext Proton Pass JSON): ");
     fflush(stdout);
     InputStatus st = read_line(fmt_in, sizeof(fmt_in));
     if (st != INPUT_OK) {
@@ -1702,9 +1792,15 @@ static bool handle_import(CpassSession *session) {
         fmt = XFER_FMT_BW_JSON;
     } else if (ascii_streq_ci(fmt_in, "bitwarden-enc-json") || ascii_streq_ci(fmt_in, "bw-enc-json")) {
         fmt = XFER_FMT_BW_ENC_JSON;
-    } else if (strcmp(fmt_in, "4") == 0 || ascii_streq_ci(fmt_in, "proton-zip")) {
+    } else if (strcmp(fmt_in, "4") == 0 || ascii_streq_ci(fmt_in, "zip")) {
+        fmt = XFER_FMT_ZIP_AUTO;
+    } else if (ascii_streq_ci(fmt_in, "proton-pgp-zip") || ascii_streq_ci(fmt_in, "proton-enc-zip")) {
+        fmt = XFER_FMT_PROTON_PGP_ZIP;
+    } else if (ascii_streq_ci(fmt_in, "proton-zip")) {
         fmt = XFER_FMT_PROTON_ZIP;
-    } else if (strcmp(fmt_in, "5") == 0 || ascii_streq_ci(fmt_in, "proton-json")) {
+    } else if (strcmp(fmt_in, "5") == 0 || ascii_streq_ci(fmt_in, "proton-pgp")) {
+        fmt = XFER_FMT_PROTON_PGP;
+    } else if (strcmp(fmt_in, "6") == 0 || ascii_streq_ci(fmt_in, "proton-json")) {
         fmt = XFER_FMT_PROTON_JSON;
     } else {
         printf("Unknown import format.\n");
@@ -1736,17 +1832,17 @@ static void print_usage(const char *prog) {
            prog, GEN_PASS_MIN, GEN_PASS_MAX, GEN_PASS_DEFAULT);
     printf("  %s get <query> [--reveal]          Copy (or reveal) password for single match\n", prog);
     printf("  %s totp <query> [--reveal]         Copy (or reveal) TOTP code for single match\n", prog);
-    printf("  %s export <file> [--format cpass|bitwarden-json|bitwarden-enc-json|proton-zip|proton-json]\n", prog);
-    printf("                                     Export encrypted .cpass (default), Bitwarden JSON, or Proton Pass ZIP/JSON\n");
-    printf("  %s import <file> [--format cpass|csv|bitwarden-json|bitwarden-enc-json|proton-zip|proton-json]\n", prog);
-    printf("                                     Import .cpass, CSV, Bitwarden JSON, or Proton Pass ZIP/JSON (auto-detected)\n");
+    printf("  %s export <file> [--format cpass|bitwarden-json|bitwarden-enc-json|proton-pgp-zip|proton-pgp|proton-zip|proton-json]\n", prog);
+    printf("                                     Export encrypted .cpass (default), Bitwarden JSON, or Proton Pass PGP/ZIP/JSON\n");
+    printf("  %s import <file> [--format cpass|csv|bitwarden-json|bitwarden-enc-json|proton-pgp-zip|proton-pgp|proton-zip|proton-json]\n", prog);
+    printf("                                     Import .cpass, CSV, Bitwarden JSON, or Proton Pass PGP/ZIP/JSON (auto-detected)\n");
     printf("  %s agent [status|lock|stop]        Query, lock, or stop cpass-agent\n\n", prog);
     printf("Options:\n");
     printf("  --vault <path>       Path to vault database (default: $XDG_DATA_HOME/cpass/vault.db)\n");
     printf("  --timeout <seconds>  Idle auto-lock timeout in seconds (0 disables, default: %d)\n",
            DEFAULT_IDLE_TIMEOUT_SEC);
     printf("  --reveal             Print generated/fetched secret to stdout instead of clipboard\n");
-    printf("  --format <type>      Transfer format: cpass, csv (import), bitwarden-json, bitwarden-enc-json, proton-zip, or proton-json\n");
+    printf("  --format <type>      Transfer format: cpass, csv (import), bitwarden-json, bitwarden-enc-json, proton-pgp-zip, proton-pgp, proton-zip, or proton-json\n");
     printf("  --no-agent           Disable cpass-agent key caching (or set CPASS_NO_AGENT=1)\n");
     printf("  --no-sandbox         Disable Linux Landlock sandbox (or set CPASS_NO_SANDBOX=1)\n");
     printf("  -h, --help           Show this help message and exit\n");
@@ -1823,7 +1919,7 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
                 fval = arg + 9;
             } else {
                 if (i + 1 >= argc) {
-                    fprintf(stderr, "Option --format requires 'cpass', 'csv', 'bitwarden-json', 'bitwarden-enc-json', 'proton-zip', or 'proton-json'.\n");
+                    fprintf(stderr, "Option --format requires 'cpass', 'csv', 'bitwarden-json', 'bitwarden-enc-json', 'proton-pgp-zip', 'proton-pgp', 'proton-zip', or 'proton-json'.\n");
                     return false;
                 }
                 fval = argv[++i];
@@ -1836,13 +1932,17 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
                 out_opts->xfer_fmt = XFER_FMT_BW_JSON;
             } else if (ascii_streq_ci(fval, "bitwarden-enc-json") || ascii_streq_ci(fval, "bw-enc-json")) {
                 out_opts->xfer_fmt = XFER_FMT_BW_ENC_JSON;
+            } else if (ascii_streq_ci(fval, "proton-pgp-zip") || ascii_streq_ci(fval, "proton-enc-zip")) {
+                out_opts->xfer_fmt = XFER_FMT_PROTON_PGP_ZIP;
+            } else if (ascii_streq_ci(fval, "proton-pgp")) {
+                out_opts->xfer_fmt = XFER_FMT_PROTON_PGP;
             } else if (ascii_streq_ci(fval, "proton-zip")) {
                 out_opts->xfer_fmt = XFER_FMT_PROTON_ZIP;
             } else if (ascii_streq_ci(fval, "proton-json")) {
                 out_opts->xfer_fmt = XFER_FMT_PROTON_JSON;
             } else {
                 fprintf(stderr,
-                        "Invalid format '%s' (expected 'cpass', 'csv', 'bitwarden-json', 'bitwarden-enc-json', 'proton-zip', or 'proton-json').\n",
+                        "Invalid format '%s' (expected 'cpass', 'csv', 'bitwarden-json', 'bitwarden-enc-json', 'proton-pgp-zip', 'proton-pgp', 'proton-zip', or 'proton-json').\n",
                         fval);
                 return false;
             }
@@ -1894,14 +1994,14 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
         out_opts->cmd = CMD_EXPORT;
         if (out_opts->reveal || out_opts->xfer_fmt == XFER_FMT_CSV ||
             pos_count != 2U || pos[1][0] == '\0') {
-            fprintf(stderr, "Usage: cpass export <file> [--format cpass|bitwarden-json|bitwarden-enc-json|proton-zip|proton-json]\n");
+            fprintf(stderr, "Usage: cpass export <file> [--format cpass|bitwarden-json|bitwarden-enc-json|proton-pgp-zip|proton-pgp|proton-zip|proton-json]\n");
             return false;
         }
         out_opts->target = pos[1];
     } else if (strcmp(sub, "import") == 0) {
         out_opts->cmd = CMD_IMPORT;
         if (out_opts->reveal || pos_count != 2U || pos[1][0] == '\0') {
-            fprintf(stderr, "Usage: cpass import <file> [--format cpass|csv|bitwarden-json|bitwarden-enc-json|proton-zip|proton-json]\n");
+            fprintf(stderr, "Usage: cpass import <file> [--format cpass|csv|bitwarden-json|bitwarden-enc-json|proton-pgp-zip|proton-pgp|proton-zip|proton-json]\n");
             return false;
         }
         out_opts->target = pos[1];
@@ -2328,7 +2428,9 @@ int main(int argc, char **argv) {
         if (opts.xfer_fmt == XFER_FMT_BW_JSON ||
             opts.xfer_fmt == XFER_FMT_BW_ENC_JSON ||
             opts.xfer_fmt == XFER_FMT_PROTON_ZIP ||
-            opts.xfer_fmt == XFER_FMT_PROTON_JSON) {
+            opts.xfer_fmt == XFER_FMT_PROTON_JSON ||
+            opts.xfer_fmt == XFER_FMT_PROTON_PGP_ZIP ||
+            opts.xfer_fmt == XFER_FMT_PROTON_PGP) {
             fmt = opts.xfer_fmt;
         }
         bool stream_abort = false;
@@ -2349,7 +2451,9 @@ int main(int argc, char **argv) {
             if (ends_with_ci(opts.target, ".csv")) {
                 fmt = XFER_FMT_CSV;
             } else if (ends_with_ci(opts.target, ".zip")) {
-                fmt = XFER_FMT_PROTON_ZIP;
+                fmt = XFER_FMT_ZIP_AUTO;
+            } else if (ends_with_ci(opts.target, ".pgp") || ends_with_ci(opts.target, ".asc")) {
+                fmt = XFER_FMT_PROTON_PGP;
             } else if (ends_with_ci(opts.target, ".json")) {
                 fmt = XFER_FMT_JSON_AUTO;
             } else {

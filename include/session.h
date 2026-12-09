@@ -111,5 +111,29 @@ bool session_export_proton_zip(CpassSession *s,
                                size_t *out_exported_count,
                                char *err_buf,
                                size_t err_cap);
+bool session_import_proton_pgp(CpassSession *s,
+                               const char *in_path,
+                               const char *pgp_password,
+                               TransferStats *out_stats,
+                               char *err_buf,
+                               size_t err_cap);
+bool session_import_proton_pgp_zip(CpassSession *s,
+                                   const char *in_path,
+                                   const char *pgp_password,
+                                   TransferStats *out_stats,
+                                   char *err_buf,
+                                   size_t err_cap);
+bool session_export_proton_pgp(CpassSession *s,
+                               const char *out_path,
+                               const char *pgp_password,
+                               size_t *out_exported_count,
+                               char *err_buf,
+                               size_t err_cap);
+bool session_export_proton_pgp_zip(CpassSession *s,
+                                   const char *out_path,
+                                   const char *pgp_password,
+                                   size_t *out_exported_count,
+                                   char *err_buf,
+                                   size_t err_cap);
 
 #endif /* SESSION_H */

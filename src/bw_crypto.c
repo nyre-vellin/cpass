@@ -550,6 +550,59 @@ bool bw_aes256_cbc_decrypt(const uint8_t key[BW_KEY_LEN],
     return true;
 }
 
+static bool aes256_cfb128(const uint8_t key[BW_KEY_LEN],
+                          const uint8_t iv[BW_IV_LEN],
+                          const uint8_t *src,
+                          size_t len,
+                          uint8_t *dst,
+                          bool encrypt) {
+    if (!key || !iv || (len > 0U && (!src || !dst))) {
+        return false;
+    }
+    if (len == 0U) {
+        return true;
+    }
+
+    uint8_t rk[AES256_RK_BYTES];
+    uint8_t feedback[AES_BLOCK_LEN];
+    uint8_t keystream[AES_BLOCK_LEN];
+    aes256_expand_key(key, rk);
+    memcpy(feedback, iv, AES_BLOCK_LEN);
+
+    for (size_t off = 0U; off < len; off += AES_BLOCK_LEN) {
+        size_t chunk = (len - off < AES_BLOCK_LEN) ? (len - off) : AES_BLOCK_LEN;
+        memcpy(keystream, feedback, AES_BLOCK_LEN);
+        aes256_encrypt_block(rk, keystream);
+        for (size_t k = 0U; k < chunk; k++) {
+            uint8_t in_b = src[off + k];
+            uint8_t out_b = (uint8_t)(in_b ^ keystream[k]);
+            dst[off + k] = out_b;
+            feedback[k] = encrypt ? out_b : in_b;
+        }
+    }
+
+    crypto_wipe(keystream, sizeof(keystream));
+    crypto_wipe(feedback, sizeof(feedback));
+    crypto_wipe(rk, sizeof(rk));
+    return true;
+}
+
+bool bw_aes256_cfb_encrypt(const uint8_t key[BW_KEY_LEN],
+                           const uint8_t iv[BW_IV_LEN],
+                           const uint8_t *pt,
+                           size_t pt_len,
+                           uint8_t *out_ct) {
+    return aes256_cfb128(key, iv, pt, pt_len, out_ct, true);
+}
+
+bool bw_aes256_cfb_decrypt(const uint8_t key[BW_KEY_LEN],
+                           const uint8_t iv[BW_IV_LEN],
+                           const uint8_t *ct,
+                           size_t ct_len,
+                           uint8_t *out_pt) {
+    return aes256_cfb128(key, iv, ct, ct_len, out_pt, false);
+}
+
 /* ---------------- PBKDF2-HMAC-SHA256 ---------------- */
 
 bool bw_pbkdf2_sha256(const uint8_t *password,

@@ -6,7 +6,7 @@ A hardened, offline CLI password manager written in C11, backed by SQLite and li
 
 `cpass` separates its UI-free core library from its CLI, TUI, and key-caching agent frontends:
 
-- **Core library (`build/libcpass.a`):** Built from `src/crypto.c`, `src/bw_crypto.c`, `src/proton_crypto.c`, `src/zip_mini.c`, `src/db.c`, `src/clipboard.c`, `src/vault.c`, `src/totp.c`, `src/transfer.c`, `src/transfer_json.c`, `src/transfer_proton.c`, `src/runtime.c`, `src/sandbox.c`, `src/session.c`, and `src/agent_client.c` (`build/debug/libcpass.a` in debug/sanitizer builds).
+- **Core library (`build/libcpass.a`):** Built from `src/crypto.c`, `src/bw_crypto.c`, `src/pgp_sym.c`, `src/proton_crypto.c`, `src/zip_mini.c`, `src/db.c`, `src/clipboard.c`, `src/vault.c`, `src/totp.c`, `src/transfer.c`, `src/transfer_json.c`, `src/transfer_proton.c`, `src/runtime.c`, `src/sandbox.c`, `src/session.c`, and `src/agent_client.c` (`build/debug/libcpass.a` in debug/sanitizer builds).
 - **CLI frontend (`src/main.c`):** Handles argument/subcommand parsing, process/terminal/signal hardening, interactive prompts, and sanitized terminal rendering.
 - **Terminal UI (`tui/`):** Optional zero-dependency raw ANSI/VT100 frontend (`cpass-tui`).
 - **Key-caching agent (`agent/agent_main.c`):** Optional Unix-domain-socket DEK cache daemon (`cpass-agent`).
@@ -23,7 +23,7 @@ A hardened, offline CLI password manager written in C11, backed by SQLite and li
   - `VaultPasskey` stores all 13 WebAuthn/FIDO2 passkey fields (`credentialId`, `keyType`, `keyAlgorithm`, `keyCurve`, `keyValue`, `rpId`, `userHandle`, `userName`, `counter`, `rpName`, `userDisplayName`, `discoverable`, `creationDate`) inside `secret_blob` as a backward-compatible 4th length-prefixed sub-blob while preserving 2-field and 3-field v3 entries unchanged.
   - `.cpass` encrypted backups export as `CPASSBK2` (same 52-byte AAD-authenticated header, Argon2id + XChaCha20-Poly1305) preserving passkeys, while imports transparently accept both `CPASSBK1` and `CPASSBK2`. Exports open output paths with `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`) to prevent symlink following or overwriting existing files.
   - Pure-C11 RFC 8259 Bitwarden/Vaultwarden JSON import and export (`transfer_import_bitwarden_json` / `transfer_export_bitwarden_json`) plus password-protected encrypted JSON support (`transfer_import_bitwarden_json_encrypted` / `transfer_export_bitwarden_json_encrypted`, implemented cleanly with pure-C11 Argon2id, PBKDF2-SHA256, AES-256-CBC, and HMAC-SHA256 in `src/bw_crypto.c` with zero OpenSSL dependency) enable lossless `fido2Credentials` passkey and `totp` disaster-recovery transfers without ever writing plaintext to disk or `tmpfs`.
-  - Pure-C11 Proton Pass `.zip` and `data.json` import/export (`src/transfer_proton.c`, `src/proton_crypto.c`, `src/zip_mini.c`) bridges **Bitwarden / Vaultwarden <-> `cpass` <-> Proton Pass** with zero zlib/OpenSSL/msgpack-c dependencies: translates ECDSA P-256 passkeys (with pure-C11 NIST P-256 scalar multiplication fallback when PKCS#8 omits `[1]`) bidirectionally across Bitwarden PKCS#8 and Proton Pass `EC2`/`ES256` MessagePack `content` blobs, and preserves Ed25519 Proton Pass passkeys losslessly.
+  - Pure-C11 Proton Pass `.zip` (`Proton Pass/data.pgp` & `Proton Pass/data.json`), `.pgp`, and `data.json` import/export (`src/transfer_proton.c`, `src/pgp_sym.c`, `src/proton_crypto.c`, `src/zip_mini.c`) bridges **Vaultwarden/Bitwarden ↔ `cpass` ↔ Proton Pass** with zero GnuPG/OpenSSL/zlib/msgpack-c dependencies: encrypts/decrypts password-protected Proton Pass OpenPGP backups natively in RFC 4880 format (AES-256-CFB + Iterated+Salted SHA-256 S2K + Tag 19 SHA-1 MDC), translates ECDSA P-256 passkeys (with pure-C11 NIST P-256 scalar multiplication fallback when PKCS#8 omits `[1]`) bidirectionally across Bitwarden PKCS#8 and Proton Pass `EC2`/`ES256` MessagePack `content` blobs, and preserves Ed25519 Proton Pass passkeys losslessly.
   - Plaintext CSV import uses a strict RFC 4180 parser (handling quoted fields, `""` escapes, CRLF/LF, and UTF-8 BOM stripping), auto-detects Bitwarden, Firefox, KeePassXC, and generic headers, falls back to URL hostname when title is empty, sanitizes control characters, wipes temporary entry buffers per row, commits atomically, and warns to securely delete the source CSV.
 - **Locked & Read-Only Key Memory:** Master password buffers, `KEK`, `DEK`, Base32 key material, backup payloads, and decrypted entry structs are allocated with `sodium_malloc()`. Immediately after vault creation or unlock, the `DEK` page is locked read-only via `sodium_mprotect_readonly()` and unlocked with `sodium_mprotect_readwrite()` only when wiping/freeing on shutdown. `db_list_entries()` grows result arrays with a wipe-on-copy helper instead of `realloc()`.
 - **Filesystem & SQLite Hardening:** Default vaults live inside a user-owned `0700` XDG directory (`$XDG_DATA_HOME/cpass` or `~/.local/share/cpass`). `db_open()` validates the parent directory (`O_DIRECTORY | O_NOFOLLOW`, owner UID match, non-world-writable), opens the vault via `openat(..., O_NOFOLLOW, 0600)`, enforces `0600` file permissions, sets `PRAGMA trusted_schema = OFF` and `PRAGMA secure_delete = ON`, and checks v3 schema compatibility *before* enabling `PRAGMA journal_mode = WAL` so older vaults are rejected without mutation. `db_close()` runs `sqlite3_wal_checkpoint_v2(..., SQLITE_CHECKPOINT_TRUNCATE)` to flush and truncate WAL frames before closing.
@@ -77,7 +77,7 @@ Build the sanitizer-instrumented debug binary (`cpass_debug` and `build/debug/li
 make debug
 ```
 
-Build and run the unit test suites (`test_vault`, `test_tui`, `test_agent`, `test_bw_crypto`, and `test_proton_crypto`, linked against `build/debug/libcpass.a` under ASan + UBSan):
+Build and run the unit test suites (`test_vault`, `test_tui`, `test_agent`, `test_bw_crypto`, `test_proton_crypto`, and `test_pgp_sym`, linked against `build/debug/libcpass.a` under ASan + UBSan):
 
 ```sh
 make test
@@ -92,7 +92,7 @@ make tui-debug
 make agent-debug
 ```
 
-Build and run the Clang `libFuzzer` + ASan + UBSan harnesses (`fuzz_totp`, `fuzz_tui`, `fuzz_bw_json`, `fuzz_csv`, `fuzz_cpass_backup`, `fuzz_bw_enc`, `fuzz_proton`) against the seed corpora under `fuzz/corpus/` (requires `clang`):
+Build and run the Clang `libFuzzer` + ASan + UBSan harnesses (`fuzz_totp`, `fuzz_tui`, `fuzz_bw_json`, `fuzz_csv`, `fuzz_cpass_backup`, `fuzz_bw_enc`, `fuzz_proton`, `fuzz_pgp`) against the seed corpora under `fuzz/corpus/` (requires `clang`):
 
 ```sh
 make fuzz
@@ -132,33 +132,35 @@ Bare `cpass [OPTIONS]` launches the interactive vault menu. The following one-sh
 cpass gen [length] [--reveal]                            # Generate password (8..128, default 24; no vault needed)
 cpass get <query> [--reveal]                             # Match ID or title/username/URL; copy or print password
 cpass totp <query> [--reveal]                            # Match single entry; copy or print TOTP + remaining time
-cpass export <file> [--format cpass|bitwarden-json|bitwarden-enc-json|proton-zip|proton-json] # Export .cpass (default), Bitwarden JSON, or Proton Pass ZIP/JSON
-cpass import <file> [--format cpass|csv|bitwarden-json|bitwarden-enc-json|proton-zip|proton-json] # Import .cpass, CSV, Bitwarden JSON, or Proton Pass ZIP/JSON (auto-detected)
+cpass export <file> [--format cpass|bitwarden-json|bitwarden-enc-json|proton-pgp-zip|proton-pgp|proton-zip|proton-json] # Export .cpass (default), Bitwarden JSON, or Proton Pass PGP/ZIP/JSON
+cpass import <file> [--format cpass|csv|bitwarden-json|bitwarden-enc-json|proton-pgp-zip|proton-pgp|proton-zip|proton-json] # Import .cpass, CSV, Bitwarden JSON, or Proton Pass PGP/ZIP/JSON (auto-detected)
 cpass agent [status|lock|stop]                           # Inspect, lock, or stop the cpass-agent daemon
 ```
 
 - By default, `gen`, `get`, and `totp` copy the secret to the clipboard with a 30-second auto-clear (`--reveal` prints to stdout instead).
 - If `get` or `totp` matches multiple entries, `cpass` prints the matching summary table and exits non-zero.
-- `export` always defaults to encrypted `.cpass`; exporting Bitwarden JSON or Proton Pass archives requires `--format bitwarden-enc-json` (`bw-enc-json`), `--format bitwarden-json` (`bw-json`), `--format proton-zip`, or `--format proton-json`.
-- `import` auto-detects `.csv` (CSV), `.zip` (Proton Pass ZIP), and `.json` (automatically probing Proton Pass `data.json`, password-protected encrypted Bitwarden JSON, and plaintext Bitwarden JSON) by extension (defaulting to `.cpass` otherwise) or honors `--format`.
+- `export` always defaults to encrypted `.cpass`; exporting Bitwarden JSON or Proton Pass archives requires `--format bitwarden-enc-json` (`bw-enc-json`), `--format bitwarden-json` (`bw-json`), `--format proton-pgp-zip` (`proton-enc-zip`), `--format proton-pgp`, `--format proton-zip`, or `--format proton-json`.
+- `import` auto-detects `.csv` (CSV), `.zip` (automatically probing `Proton Pass/data.pgp` vs plaintext `Proton Pass/data.json`), `.pgp`/`.asc` (Proton Pass OpenPGP backup), and `.json` (automatically probing Proton Pass `data.json`, password-protected encrypted Bitwarden JSON, and plaintext Bitwarden JSON) by extension (defaulting to `.cpass` otherwise) or honors `--format`.
 
-### Cross-Platform Bitwarden / Vaultwarden <-> `cpass` <-> Proton Pass Bridge
+### Zero-Plaintext Vaultwarden/Bitwarden ↔ `cpass` ↔ Proton Pass Bridge
 
-`cpass` can act as an offline encrypted archive and cross-platform migration bridge across **Bitwarden / Vaultwarden** and **Proton Pass** without losing passkeys (`fido2Credentials` / `passkeys`) or TOTP secrets (`totp` / `totpUri`):
+`cpass` provides an end-to-end zero-plaintext offline archive and cross-platform migration bridge between **Vaultwarden/Bitwarden** and **Proton Pass** — preserving passkeys (`fido2Credentials` / `passkeys`) and TOTP secrets (`totp` / `totpUri`) without writing unencrypted secrets to disk or relying on external `gpg` or `OpenSSL` binaries:
 
+- **Encrypted Wire & Backup Formats:** Reads/writes password-protected Bitwarden JSON (`--format bitwarden-enc-json`, Argon2id/PBKDF2 + AES-256-CBC + HMAC-SHA256) and Proton Pass OpenPGP backups (`--format proton-pgp-zip` / `--format proton-pgp`, pure-C11 RFC 4880 AES-256-CFB + Iterated+Salted SHA-256 S2K + Tag 19 SHA-1 MDC).
 - **ECDSA P-256 Cross-Migration:** Translates P-256 passkeys bidirectionally between Bitwarden PKCS#8 (`keyValue`) and Proton Pass v1.45.0 `EC2`/`ES256` MessagePack `content` blobs (preserving UUID/binary `credentialId` and `userHandle`).
 - **Ed25519 Lossless Proton Preservation:** Imports and exports Ed25519 (`OKP`/`EdDSA`) Proton Pass passkeys losslessly inside `cpass` vaults and `.cpass` / Proton Pass backups.
 
 ```sh
-# 1. Import a password-protected encrypted Bitwarden/Vaultwarden JSON or Proton Pass ZIP (auto-detected)
+# 1. Import an encrypted Bitwarden/Vaultwarden JSON or Proton Pass PGP ZIP (auto-detected)
 cpass import vaultwarden_encrypted.json
-cpass import proton_pass_export.zip
+cpass import proton_pass_pgp_export.zip
+cpass import proton_pass_data.pgp
 
 # 2. Keep encrypted offline backups (includes passwords, TOTP, and passkeys)
 cpass export offline-backup.cpass
 
-# 3. Export to Proton Pass ZIP or password-protected encrypted Bitwarden JSON
-cpass export to_proton.zip --format proton-zip
+# 3. Export zero-plaintext encrypted archives for Proton Pass or Vaultwarden/Bitwarden
+cpass export to_proton_encrypted.zip --format proton-pgp-zip
 cpass export restore_encrypted.json --format bitwarden-enc-json
 ```
 
@@ -171,7 +173,7 @@ cpass export restore_encrypted.json --format bitwarden-enc-json
 | `--no-agent` | Disable `cpass-agent` key caching for this invocation | Agent enabled |
 | `--no-sandbox` | Disable Linux Landlock filesystem sandbox for this invocation | Sandbox enabled |
 | `--reveal` | Print generated/fetched secret to stdout (`gen`, `get`, `totp`) | Copy to clipboard |
-| `--format <type>`, `--format=<type>` | Transfer format: `cpass`, `csv` (import), `bitwarden-json` (`bw-json`), `bitwarden-enc-json` (`bw-enc-json`), `proton-zip`, or `proton-json` | Export: `cpass`; Import: auto-detect (`.csv` / `.zip` / `.json` / `.cpass`) |
+| `--format <type>`, `--format=<type>` | Transfer format: `cpass`, `csv` (import), `bitwarden-json` (`bw-json`), `bitwarden-enc-json` (`bw-enc-json`), `proton-pgp-zip` (`proton-enc-zip`), `proton-pgp`, `proton-zip`, or `proton-json` | Export: `cpass`; Import: auto-detect (`.csv` / `.zip` / `.pgp` / `.asc` / `.json` / `.cpass`) |
 | `-h`, `--help` | Show CLI usage and exit | — |
 | `CPASS_TIMEOUT` | Environment fallback for `--timeout` (`0`..`86400`; overridden by `--timeout`) | `300` |
 | `CPASS_NO_AGENT` | Set to `1` to disable `cpass-agent` communication | Unset |
@@ -190,8 +192,8 @@ New vaults require a master password of at least 8 characters. Existing vaults a
 - `[6] Delete` — Inspect the entry title and prompt `[y/N]` before deleting
 - `[7] Gen password` — Generate a 24-character random password and copy or reveal it
 - `[8] Change master password` — Verify the current master password and re-wrap the `DEK` under a new master password
-- `[9] Export` — Export all entries into an encrypted `.cpass` backup (`[1]`), encrypted Bitwarden JSON (`[2]`), plaintext Bitwarden JSON (`[3]`), Proton Pass ZIP (`[4]`), or Proton Pass JSON (`[5]`)
-- `[10] Import` — Import entries from an encrypted `.cpass` backup (`[1]`), plaintext CSV (`[2]`), JSON (`[3]`, auto-detecting Bitwarden encrypted/plaintext or Proton Pass), Proton Pass ZIP (`[4]`), or Proton Pass JSON (`[5]`)
+- `[9] Export` — Export all entries into encrypted `.cpass` (`[1]`), encrypted Bitwarden JSON (`[2]`), encrypted Proton Pass PGP ZIP (`[3]`), encrypted Proton Pass `.pgp` (`[4]`), plaintext Bitwarden JSON (`[5]`), plaintext Proton Pass ZIP (`[6]`), or plaintext Proton Pass JSON (`[7]`)
+- `[10] Import` — Import entries from encrypted `.cpass` (`[1]`), plaintext CSV (`[2]`), JSON (`[3]`, auto-detecting Bitwarden encrypted/plaintext or Proton Pass), Proton Pass ZIP (`[4]`, auto-detecting PGP-encrypted or plaintext), encrypted Proton Pass `.pgp` (`[5]`), or plaintext Proton Pass JSON (`[6]`)
 - `[0] Lock & Exit` — Wipe locked memory, truncate WAL, and exit
 
 ## Terminal UI (`cpass-tui`)

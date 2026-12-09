@@ -177,4 +177,64 @@ bool transfer_export_proton_zip(sqlite3 *db,
                                 char *err_buf,
                                 size_t err_cap);
 
+typedef enum {
+    PROTON_ZIP_INVALID = 0,
+    PROTON_ZIP_PLAINTEXT,
+    PROTON_ZIP_PGP
+} ProtonZipKind;
+
+ProtonZipKind transfer_probe_proton_zip_file(const char *in_path,
+                                             char *err_buf,
+                                             size_t err_cap);
+
+bool transfer_import_proton_pgp_buf(sqlite3 *db,
+                                    const uint8_t dek[VAULT_KEY_LEN],
+                                    const uint8_t *buf,
+                                    size_t len,
+                                    const char *pgp_password,
+                                    TransferStats *out_stats,
+                                    char *err_buf,
+                                    size_t err_cap);
+
+bool transfer_import_proton_pgp(sqlite3 *db,
+                                const uint8_t dek[VAULT_KEY_LEN],
+                                const char *in_path,
+                                const char *pgp_password,
+                                TransferStats *out_stats,
+                                char *err_buf,
+                                size_t err_cap);
+
+bool transfer_import_proton_pgp_zip_buf(sqlite3 *db,
+                                        const uint8_t dek[VAULT_KEY_LEN],
+                                        const uint8_t *buf,
+                                        size_t len,
+                                        const char *pgp_password,
+                                        TransferStats *out_stats,
+                                        char *err_buf,
+                                        size_t err_cap);
+
+bool transfer_import_proton_pgp_zip(sqlite3 *db,
+                                    const uint8_t dek[VAULT_KEY_LEN],
+                                    const char *in_path,
+                                    const char *pgp_password,
+                                    TransferStats *out_stats,
+                                    char *err_buf,
+                                    size_t err_cap);
+
+bool transfer_export_proton_pgp(sqlite3 *db,
+                                const uint8_t dek[VAULT_KEY_LEN],
+                                const char *out_path,
+                                const char *pgp_password,
+                                size_t *out_exported_count,
+                                char *err_buf,
+                                size_t err_cap);
+
+bool transfer_export_proton_pgp_zip(sqlite3 *db,
+                                    const uint8_t dek[VAULT_KEY_LEN],
+                                    const char *out_path,
+                                    const char *pgp_password,
+                                    size_t *out_exported_count,
+                                    char *err_buf,
+                                    size_t err_cap);
+
 #endif /* TRANSFER_H */

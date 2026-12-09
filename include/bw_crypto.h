@@ -51,6 +51,18 @@ bool bw_aes256_cbc_decrypt(const uint8_t key[BW_KEY_LEN],
                            size_t out_cap,
                            size_t *out_pt_len);
 
+bool bw_aes256_cfb_encrypt(const uint8_t key[BW_KEY_LEN],
+                           const uint8_t iv[BW_IV_LEN],
+                           const uint8_t *pt,
+                           size_t pt_len,
+                           uint8_t *out_ct);
+
+bool bw_aes256_cfb_decrypt(const uint8_t key[BW_KEY_LEN],
+                           const uint8_t iv[BW_IV_LEN],
+                           const uint8_t *ct,
+                           size_t ct_len,
+                           uint8_t *out_pt);
+
 bool bw_pbkdf2_sha256(const uint8_t *password,
                       size_t password_len,
                       const uint8_t *salt,

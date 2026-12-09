@@ -24,8 +24,18 @@ bool zip_inflate_raw(const uint8_t *src,
                      size_t err_cap);
 
 /*
- * Extracts target_name (or fallback suffix /data.json / data.json when looking up
- * data.json) from a ZIP archive in memory (STORE or DEFLATE).
+ * Scans ZIP Central Directory without extracting or inflating to check whether
+ * an entry matches exact target_name or optional suffix_fallback (e.g. "/data.pgp").
+ */
+bool zip_has_entry(const uint8_t *zip_buf,
+                   size_t zip_len,
+                   const char *target_name,
+                   const char *suffix_fallback);
+
+/*
+ * Extracts target_name (with fallback suffix /data.json|data.json or
+ * /data.pgp|data.pgp when matching Proton Pass archives) from a ZIP archive in
+ * memory (STORE or DEFLATE).
  * Allocates NUL-terminated *out_buf via sodium_malloc().
  * Caller frees *out_buf with cpass_secret_free().
  */

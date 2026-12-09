@@ -4,6 +4,7 @@
 #include "clipboard.h"
 #include "crypto.h"
 #include "db.h"
+#include "pgp_sym.h"
 #include "proton_crypto.h"
 #include "runtime.h"
 #include "sandbox.h"
@@ -2528,6 +2529,292 @@ static void test_proton_pass_and_cross_platform_bridge(void) {
     printf("PASS: test_proton_pass_and_cross_platform_bridge\n");
 }
 
+static bool buf_contains_bytes(const uint8_t *haystack,
+                               size_t hay_len,
+                               const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0U || hay_len < nlen) {
+        return false;
+    }
+    for (size_t i = 0U; i <= hay_len - nlen; i++) {
+        if (memcmp(haystack + i, needle, nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_proton_pgp_and_zero_plaintext_cross_bridge(void) {
+    char dir_tmpl[] = "/tmp/cpass_proton_pgp_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    ASSERT_TRUE(dir != NULL);
+
+    char bw_enc_in[512];
+    char pgp_zip[512];
+    char pgp_zip_sym[512];
+    char pgp_only[512];
+    char pgp_only_sym[512];
+    char sess_pgp_zip[512];
+    char plain_zip[512];
+    char bad_zip[512];
+    char bw_enc_out[512];
+
+    snprintf(bw_enc_in, sizeof(bw_enc_in), "%s/bw_enc_in.json", dir);
+    snprintf(pgp_zip, sizeof(pgp_zip), "%s/proton_enc.zip", dir);
+    snprintf(pgp_zip_sym, sizeof(pgp_zip_sym), "%s/proton_enc_sym.zip", dir);
+    snprintf(pgp_only, sizeof(pgp_only), "%s/proton_only.pgp", dir);
+    snprintf(pgp_only_sym, sizeof(pgp_only_sym), "%s/proton_only_sym.pgp", dir);
+    snprintf(sess_pgp_zip, sizeof(sess_pgp_zip), "%s/sess_proton_enc.zip", dir);
+    snprintf(plain_zip, sizeof(plain_zip), "%s/proton_plain.zip", dir);
+    snprintf(bad_zip, sizeof(bad_zip), "%s/not_proton.zip", dir);
+    snprintf(bw_enc_out, sizeof(bw_enc_out), "%s/bw_enc_out.json", dir);
+
+    /* 1. Build a realistic Bitwarden encrypted JSON fixture (P-256 passkey + TOTP + password) */
+    static const char BW_INNER_P256[] =
+        "{\n"
+        "  \"encrypted\": false,\n"
+        "  \"items\": [\n"
+        "    {\n"
+        "      \"type\": 1,\n"
+        "      \"name\": \"GitHub Zero-Plaintext\",\n"
+        "      \"notes\": \"PGP zero-plaintext note\",\n"
+        "      \"login\": {\n"
+        "        \"username\": \"octocat@github.com\",\n"
+        "        \"password\": \"gh-zero-plaintext-secret-99!\",\n"
+        "        \"totp\": \"JBSWY3DPEHPK3PXP\",\n"
+        "        \"uris\": [{\"uri\": \"https://github.com\"}],\n"
+        "        \"fido2Credentials\": [\n"
+        "          {\n"
+        "            \"credentialId\": \"f47ac10b-58cc-4372-a567-0e02b2c3d479\",\n"
+        "            \"keyType\": \"public-key\",\n"
+        "            \"keyAlgorithm\": \"ECDSA\",\n"
+        "            \"keyCurve\": \"P-256\",\n"
+        "            \"keyValue\": \"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgya+p2EW6dRZrXCFXZ7HWk05Qw9s26JsSe4piKxIPZyGhRANCAARg/tS6JVqdMclh63TGNW1owEm4kjth+mzmaWIuYPKftnkD/hAIuLyZpBrp6VYovGTy8bIMLX6fUXejwpTURiKZ\",\n"
+        "            \"rpId\": \"github.com\",\n"
+        "            \"userHandle\": \"dXNlcl8xMjM\",\n"
+        "            \"userName\": \"octocat\",\n"
+        "            \"counter\": \"11\",\n"
+        "            \"rpName\": \"GitHub\",\n"
+        "            \"userDisplayName\": \"Octo Cat\",\n"
+        "            \"discoverable\": \"true\",\n"
+        "            \"creationDate\": \"2026-06-01T12:00:00Z\"\n"
+        "          }\n"
+        "        ]\n"
+        "      }\n"
+        "    }\n"
+        "  ]\n"
+        "}\n";
+
+    BwKdfParams pb_params = {BW_KDF_PBKDF2_SHA256, 5000U, 0U, 0U};
+    const char *bw_salt = "octocat@github.com";
+    const char *bw_in_pass = "BwInPass!2026";
+    uint8_t bw_enc_key[BW_KEY_LEN], bw_mac_key[BW_KEY_LEN];
+    ASSERT_TRUE(bw_derive_keys(bw_in_pass,
+                               strlen(bw_in_pass),
+                               bw_salt,
+                               strlen(bw_salt),
+                               &pb_params,
+                               bw_enc_key,
+                               bw_mac_key));
+    char *enc_val = NULL, *enc_data = NULL;
+    ASSERT_TRUE(bw_encstring_encrypt(bw_enc_key,
+                                     bw_mac_key,
+                                     (const uint8_t *)"val-ok",
+                                     6U,
+                                     &enc_val,
+                                     NULL));
+    ASSERT_TRUE(bw_encstring_encrypt(bw_enc_key,
+                                     bw_mac_key,
+                                     (const uint8_t *)BW_INNER_P256,
+                                     sizeof(BW_INNER_P256) - 1U,
+                                     &enc_data,
+                                     NULL));
+    size_t env_cap = strlen(enc_val) + strlen(enc_data) + 512U;
+    char *bw_env = malloc(env_cap);
+    ASSERT_TRUE(bw_env != NULL);
+    snprintf(bw_env,
+             env_cap,
+             "{\"encrypted\":true,\"passwordProtected\":true,\"salt\":\"%s\","
+             "\"kdfType\":0,\"kdfIterations\":5000,\"kdfMemory\":null,\"kdfParallelism\":null,"
+             "\"encKeyValidation_DO_NOT_EDIT\":\"%s\",\"data\":\"%s\"}",
+             bw_salt,
+             enc_val,
+             enc_data);
+    write_raw_file(bw_enc_in, bw_env, strlen(bw_env));
+    free(bw_env);
+    free(enc_val);
+    free(enc_data);
+    crypto_wipe(bw_enc_key, sizeof(bw_enc_key));
+    crypto_wipe(bw_mac_key, sizeof(bw_mac_key));
+
+    sqlite3 *db1 = NULL, *db2 = NULL, *db3 = NULL;
+    uint8_t dek1[VAULT_KEY_LEN], dek2[VAULT_KEY_LEN], dek3[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_open(":memory:", &db1) && db_init_vault(db1, "pgp-db1-master", dek1));
+    ASSERT_TRUE(db_open(":memory:", &db2) && db_init_vault(db2, "pgp-db2-master", dek2));
+    ASSERT_TRUE(db_open(":memory:", &db3) && db_init_vault(db3, "pgp-db3-master", dek3));
+
+    char err[256];
+    TransferStats stats = {0U, 0U};
+    ASSERT_TRUE(transfer_import_bitwarden_json_encrypted(db1, dek1, bw_enc_in, bw_in_pass, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
+
+    /* 2. Export zero-plaintext Proton Pass PGP ZIP */
+    const char *pgp_pass = "ProtonPgpPass!2026";
+    size_t exported = 0U;
+    ASSERT_TRUE(transfer_export_proton_pgp_zip(db1, dek1, pgp_zip, pgp_pass, &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 1U);
+
+    struct stat st;
+    ASSERT_TRUE(stat(pgp_zip, &st) == 0 && (st.st_mode & 0777) == 0600);
+    ASSERT_TRUE(!transfer_export_proton_pgp_zip(db1, dek1, pgp_zip, pgp_pass, &exported, err, sizeof(err)));
+    ASSERT_TRUE(symlink(pgp_zip, pgp_zip_sym) == 0);
+    ASSERT_TRUE(!transfer_export_proton_pgp_zip(db1, dek1, pgp_zip_sym, pgp_pass, &exported, err, sizeof(err)));
+    ASSERT_TRUE(!transfer_import_proton_pgp_zip(db2, dek2, pgp_zip_sym, pgp_pass, &stats, err, sizeof(err)));
+
+    /* Inspect raw ZIP bytes: valid PROTON_ZIP_PGP, zero plaintext secret leakage */
+    ASSERT_TRUE(transfer_probe_proton_zip_file(pgp_zip, err, sizeof(err)) == PROTON_ZIP_PGP);
+
+    FILE *zf = fopen(pgp_zip, "rb");
+    ASSERT_TRUE(zf != NULL);
+    ASSERT_TRUE(fseek(zf, 0, SEEK_END) == 0);
+    long zsz = ftell(zf);
+    ASSERT_TRUE(zsz > 200 && zsz < 65536);
+    ASSERT_TRUE(fseek(zf, 0, SEEK_SET) == 0);
+    uint8_t *zbuf = malloc((size_t)zsz);
+    ASSERT_TRUE(zbuf != NULL);
+    ASSERT_TRUE(fread(zbuf, 1U, (size_t)zsz, zf) == (size_t)zsz);
+    fclose(zf);
+
+    ASSERT_TRUE(zip_has_entry(zbuf, (size_t)zsz, "Proton Pass/data.pgp", "/data.pgp"));
+    ASSERT_TRUE(!zip_has_entry(zbuf, (size_t)zsz, "Proton Pass/data.json", "/data.json"));
+    ASSERT_TRUE(buf_contains_bytes(zbuf, (size_t)zsz, "-----BEGIN PGP MESSAGE-----"));
+    ASSERT_TRUE(!buf_contains_bytes(zbuf, (size_t)zsz, "gh-zero-plaintext-secret-99!"));
+    ASSERT_TRUE(!buf_contains_bytes(zbuf, (size_t)zsz, "JBSWY3DPEHPK3PXP"));
+    ASSERT_TRUE(!buf_contains_bytes(zbuf, (size_t)zsz, "octocat@github.com"));
+    ASSERT_TRUE(!buf_contains_bytes(zbuf, (size_t)zsz, "github.com"));
+    ASSERT_TRUE(!buf_contains_bytes(zbuf, (size_t)zsz, "keyValue"));
+    ASSERT_TRUE(!buf_contains_bytes(zbuf, (size_t)zsz, "MIGHAgEA"));
+    free(zbuf);
+
+    /* Wrong PGP passphrase must fail cleanly */
+    ASSERT_TRUE(!transfer_import_proton_pgp_zip(db2, dek2, pgp_zip, "WrongPgpPassword!", &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 0U);
+
+    /* Import PGP ZIP -> db2 -> export Bitwarden encrypted JSON -> import into db3 */
+    ASSERT_TRUE(transfer_import_proton_pgp_zip(db2, dek2, pgp_zip, pgp_pass, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
+
+    const char *bw_out_pass = "BwOutPass!2026";
+    ASSERT_TRUE(transfer_export_bitwarden_json_encrypted(db2, dek2, bw_enc_out, bw_out_pass, &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 1U);
+    ASSERT_TRUE(transfer_import_bitwarden_json_encrypted(db3, dek3, bw_enc_out, bw_out_pass, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
+
+    VaultSummary *l1 = NULL, *l2 = NULL, *l3 = NULL;
+    size_t c1 = 0U, c2 = 0U, c3 = 0U;
+    ASSERT_TRUE(db_list_entries(db1, dek1, NULL, &l1, &c1) && c1 == 1U);
+    ASSERT_TRUE(db_list_entries(db2, dek2, NULL, &l2, &c2) && c2 == 1U);
+    ASSERT_TRUE(db_list_entries(db3, dek3, NULL, &l3, &c3) && c3 == 1U);
+
+    VaultEntry e1, e2, e3;
+    ASSERT_TRUE(db_get_entry(db1, dek1, l1[0].id, &e1));
+    ASSERT_TRUE(db_get_entry(db2, dek2, l2[0].id, &e2));
+    ASSERT_TRUE(db_get_entry(db3, dek3, l3[0].id, &e3));
+
+    ASSERT_TRUE(strcmp(e1.password, e2.password) == 0 && strcmp(e2.password, e3.password) == 0);
+    ASSERT_TRUE(strcmp(e1.totp, e2.totp) == 0 && strcmp(e2.totp, e3.totp) == 0);
+    ASSERT_TRUE(e1.passkey.present && e2.passkey.present && e3.passkey.present);
+    ASSERT_TRUE(strcmp(e1.passkey.credential_id, e3.passkey.credential_id) == 0);
+    ASSERT_TRUE(strcmp(e1.passkey.user_handle, e3.passkey.user_handle) == 0);
+
+    ProtonRawKey rk1, rk2, rk3;
+    ASSERT_TRUE(proton_pkcs8_decode(e1.passkey.key_value, &rk1));
+    ASSERT_TRUE(proton_pkcs8_decode(e2.passkey.key_value, &rk2));
+    ASSERT_TRUE(proton_pkcs8_decode(e3.passkey.key_value, &rk3));
+    ASSERT_TRUE(rk1.alg == PROTON_KEY_P256 && rk2.alg == PROTON_KEY_P256 && rk3.alg == PROTON_KEY_P256);
+    ASSERT_TRUE(memcmp(rk1.d, rk2.d, 32U) == 0 && memcmp(rk2.d, rk3.d, 32U) == 0);
+    ASSERT_TRUE(memcmp(rk1.x, rk2.x, 32U) == 0 && memcmp(rk2.x, rk3.x, 32U) == 0);
+    ASSERT_TRUE(memcmp(rk1.y, rk2.y, 32U) == 0 && memcmp(rk2.y, rk3.y, 32U) == 0);
+
+    crypto_wipe(&rk1, sizeof(rk1));
+    crypto_wipe(&rk2, sizeof(rk2));
+    crypto_wipe(&rk3, sizeof(rk3));
+    crypto_wipe(&e2, sizeof(e2));
+    crypto_wipe(&e3, sizeof(e3));
+
+    /* 3. All 4 session wrappers (import/export .pgp and PGP .zip) + plaintext ZIP probe checks */
+    CpassSession s1, s2;
+    session_init(&s1, 60);
+    session_init(&s2, 60);
+    bool s_init = false;
+    ASSERT_TRUE(session_open(&s1, ":memory:", &s_init) && !s_init);
+    ASSERT_TRUE(session_create(&s1, "sess-pgp-s1-master"));
+    ASSERT_TRUE(session_import_proton_pgp_zip(&s1, pgp_zip, pgp_pass, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
+    ASSERT_TRUE(session_export_proton_pgp(&s1, pgp_only, "StandalonePgp!2026", &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 1U);
+    ASSERT_TRUE(stat(pgp_only, &st) == 0 && (st.st_mode & 0777) == 0600);
+    ASSERT_TRUE(symlink(pgp_only, pgp_only_sym) == 0);
+    ASSERT_TRUE(!session_export_proton_pgp(&s1, pgp_only_sym, "StandalonePgp!2026", &exported, err, sizeof(err)));
+
+    ASSERT_TRUE(session_open(&s2, ":memory:", &s_init) && !s_init);
+    ASSERT_TRUE(session_create(&s2, "sess-pgp-s2-master"));
+    ASSERT_TRUE(!session_import_proton_pgp(&s2, pgp_only, "WrongStandalone!", &stats, err, sizeof(err)));
+    ASSERT_TRUE(session_import_proton_pgp(&s2, pgp_only, "StandalonePgp!2026", &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
+    ASSERT_TRUE(session_export_proton_pgp_zip(&s2, sess_pgp_zip, "SessPgpZip!2026", &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 1U);
+    ASSERT_TRUE(transfer_probe_proton_zip_file(sess_pgp_zip, err, sizeof(err)) == PROTON_ZIP_PGP);
+
+    VaultSummary *sl2 = NULL;
+    size_t sc2 = 0U;
+    ASSERT_TRUE(session_list_entries(&s2, NULL, &sl2, &sc2) && sc2 == 1U);
+    VaultEntry se2;
+    ASSERT_TRUE(session_get_entry(&s2, sl2[0].id, &se2));
+    ASSERT_TRUE(strcmp(se2.password, e1.password) == 0);
+    ASSERT_TRUE(strcmp(se2.totp, e1.totp) == 0);
+    ASSERT_TRUE(se2.passkey.present && strcmp(se2.passkey.credential_id, e1.passkey.credential_id) == 0);
+    crypto_wipe(&se2, sizeof(se2));
+    crypto_wipe(sl2, sc2 * sizeof(VaultSummary));
+    free(sl2);
+    session_lock(&s1);
+    session_lock(&s2);
+
+    /* Probe plaintext ZIP vs PGP ZIP vs non-Proton ZIP */
+    ASSERT_TRUE(transfer_export_proton_zip(db1, dek1, plain_zip, &exported, err, sizeof(err)));
+    ASSERT_TRUE(transfer_probe_proton_zip_file(plain_zip, err, sizeof(err)) == PROTON_ZIP_PLAINTEXT);
+    ASSERT_TRUE(zip_write_single_store_file(bad_zip, "other/readme.txt", (const uint8_t *)"hi", 2U, err, sizeof(err)));
+    ASSERT_TRUE(transfer_probe_proton_zip_file(bad_zip, err, sizeof(err)) == PROTON_ZIP_INVALID);
+
+    crypto_wipe(&e1, sizeof(e1));
+    crypto_wipe(l1, c1 * sizeof(VaultSummary));
+    free(l1);
+    crypto_wipe(l2, c2 * sizeof(VaultSummary));
+    free(l2);
+    crypto_wipe(l3, c3 * sizeof(VaultSummary));
+    free(l3);
+
+    crypto_wipe(dek1, sizeof(dek1));
+    crypto_wipe(dek2, sizeof(dek2));
+    crypto_wipe(dek3, sizeof(dek3));
+    db_close(db1);
+    db_close(db2);
+    db_close(db3);
+
+    (void)unlink(bw_enc_out);
+    (void)unlink(bad_zip);
+    (void)unlink(plain_zip);
+    (void)unlink(sess_pgp_zip);
+    (void)unlink(pgp_only_sym);
+    (void)unlink(pgp_only);
+    (void)unlink(pgp_zip_sym);
+    (void)unlink(pgp_zip);
+    (void)unlink(bw_enc_in);
+    (void)rmdir(dir);
+
+    printf("PASS: test_proton_pgp_and_zero_plaintext_cross_bridge\n");
+}
+
 int main(void) {
     ASSERT_TRUE(crypto_init());
     test_kdf_bounds();
@@ -2546,6 +2833,7 @@ int main(void) {
     test_bitwarden_encrypted_json_roundtrip();
     test_landlock_sandbox();
     test_proton_pass_and_cross_platform_bridge();
+    test_proton_pgp_and_zero_plaintext_cross_bridge();
     printf("ALL TESTS PASSED\n");
     return 0;
 }
