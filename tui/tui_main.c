@@ -6,6 +6,7 @@
 #include "crypto.h"
 #include "db.h"
 #include "runtime.h"
+#include "sandbox.h"
 #include "session.h"
 #include "term.h"
 #include "totp.h"
@@ -37,6 +38,7 @@ typedef struct {
     const char *vault_override;
     int         timeout_sec;
     bool        no_agent;
+    bool        no_sandbox;
     bool        show_help;
 } TuiOptions;
 
@@ -117,7 +119,7 @@ typedef struct {
 
     VaultEntry   *inspected;
     bool          has_inspected;
-    bool          reveal_password;
+    bool          reveal_secret;
 
     ModalMode     modal;
     EntryForm    *form;
@@ -149,6 +151,7 @@ static void print_usage(const char *prog) {
     printf("  --timeout <seconds>  Idle auto-lock timeout in seconds (0 disables, default: %d)\n",
            DEFAULT_IDLE_TIMEOUT_SEC);
     printf("  --no-agent           Disable cpass-agent key caching (or set CPASS_NO_AGENT=1)\n");
+    printf("  --no-sandbox         Disable Linux Landlock sandbox (or set CPASS_NO_SANDBOX=1)\n");
     printf("  -h, --help           Show this help message and exit\n");
 }
 
@@ -167,6 +170,7 @@ static bool parse_tui_args(int argc, char **argv, TuiOptions *out_opts) {
     if (env_no_agent && strcmp(env_no_agent, "1") == 0) {
         out_opts->no_agent = true;
     }
+    out_opts->no_sandbox = cpass_sandbox_disabled_by_env();
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -205,6 +209,8 @@ static bool parse_tui_args(int argc, char **argv, TuiOptions *out_opts) {
             out_opts->timeout_sec = val;
         } else if (strcmp(arg, "--no-agent") == 0) {
             out_opts->no_agent = true;
+        } else if (strcmp(arg, "--no-sandbox") == 0) {
+            out_opts->no_sandbox = true;
         } else if (arg[0] == '-') {
             fprintf(stderr, "Unknown option: %s\n", arg);
             return false;
@@ -287,7 +293,7 @@ static void app_close_inspected(TuiApp *app) {
         crypto_wipe(app->inspected, sizeof(*app->inspected));
     }
     app->has_inspected = false;
-    app->reveal_password = false;
+    app->reveal_secret = false;
 }
 
 static void app_free_entries_cache(TuiApp *app) {
@@ -785,99 +791,6 @@ static bool run_auth_loop(TuiApp *app, bool initialized) {
     return unlocked;
 }
 
-static size_t append_sanitized_segment(FrameBuf *fb,
-                                       const char *s,
-                                       size_t *io_off,
-                                       size_t max_cols) {
-    if (!s || max_cols == 0U) {
-        return 0U;
-    }
-    size_t used = 0U;
-    uint32_t cp = 0U;
-    bool valid = false;
-
-    while (true) {
-        size_t prev = *io_off;
-        size_t next = prev;
-        if (!vault_utf8_next_cp(s, &next, &cp, &valid)) {
-            *io_off = next;
-            break;
-        }
-        size_t w = term_cp_width(cp, valid);
-        if (used + w > max_cols) {
-            break;
-        }
-        if (!valid || vault_is_disallowed_cp(cp)) {
-            fb_append_char(fb, '?');
-        } else {
-            fb_append_bytes(fb, s + prev, next - prev);
-        }
-        *io_off = next;
-        used += w;
-    }
-    return used;
-}
-
-static void draw_wrapped_field(FrameBuf *fb,
-                               int start_row,
-                               int start_col,
-                               int pane_w,
-                               int pane_h,
-                               int *io_row,
-                               const char *label,
-                               const char *value,
-                               const char *value_style) {
-    if (*io_row >= pane_h || pane_w <= 2) {
-        return;
-    }
-
-    const char *val = (value && value[0] != '\0') ? value : "(none)";
-    size_t label_w = fb_sanitized_width(label);
-
-    fb_move_to(fb, start_row + *io_row, start_col);
-    fb_append_str(fb, "\x1b[2m");
-    size_t lused = fb_append_sanitized_trunc(fb, label, (size_t)pane_w);
-    fb_append_str(fb, "\x1b[0m");
-
-    if ((int)lused >= pane_w) {
-        fb_clear_eol(fb);
-        (*io_row)++;
-        return;
-    }
-
-    size_t avail = (size_t)pane_w - lused;
-    size_t off = 0U;
-    if (value_style && value_style[0] != '\0') {
-        fb_append_str(fb, value_style);
-    }
-    (void)append_sanitized_segment(fb, val, &off, avail);
-    if (value_style && value_style[0] != '\0') {
-        fb_append_str(fb, "\x1b[0m");
-    }
-    fb_clear_eol(fb);
-    (*io_row)++;
-
-    while (val[off] != '\0' && *io_row < pane_h) {
-        fb_move_to(fb, start_row + *io_row, start_col);
-        size_t indent = (label_w < (size_t)(pane_w - 2)) ? label_w : 2U;
-        fb_append_repeat(fb, ' ', indent);
-        size_t cont_avail = (size_t)pane_w - indent;
-        size_t before = off;
-        if (value_style && value_style[0] != '\0') {
-            fb_append_str(fb, value_style);
-        }
-        (void)append_sanitized_segment(fb, val, &off, cont_avail);
-        if (value_style && value_style[0] != '\0') {
-            fb_append_str(fb, "\x1b[0m");
-        }
-        fb_clear_eol(fb);
-        (*io_row)++;
-        if (off == before) {
-            break;
-        }
-    }
-}
-
 static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane_w, int pane_h) {
     FrameBuf *fb = &app->fb;
     bool live_totp = false;
@@ -891,10 +804,11 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
         return false;
     }
 
-    int row = 0;
+    int row = start_row;
+    int max_row = start_row + pane_h;
     if (app->filtered_count == 0U) {
-        if (row < pane_h) {
-            fb_move_to(fb, start_row + row, start_col);
+        if (row < max_row) {
+            fb_move_to(fb, row, start_col);
             fb_append_str(fb, "\x1b[2m");
             (void)fb_append_sanitized_trunc(
                 fb,
@@ -909,7 +823,7 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
     const VaultSummary *sum = &app->all_entries[app->filtered_idx[app->selected]];
 
     if (!app->has_inspected) {
-        fb_move_to(fb, start_row + row++, start_col);
+        fb_move_to(fb, row++, start_col);
         fb_append_str(fb, "\x1b[1;36m ");
         char id_suffix[32];
         int idn = snprintf(id_suffix, sizeof(id_suffix), " (#%" PRId64 ")", sum->id);
@@ -923,35 +837,35 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
         fb_append_str(fb, "\x1b[0m");
         fb_clear_eol(fb);
 
-        if (row < pane_h) {
+        if (row < max_row) {
             row++;
         }
 
-        draw_wrapped_field(fb, start_row, start_col, pane_w, pane_h, &row,
-                           " Username: ", sum->username, "");
-        draw_wrapped_field(fb, start_row, start_col, pane_w, pane_h, &row,
-                           " URL:      ", sum->url, "\x1b[34m");
+        fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                              " Username: ", sum->username, "");
+        fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                              " URL:      ", sum->url, "\x1b[34m");
 
-        if (row < pane_h) {
+        if (row < max_row) {
             row++;
         }
-        if (row < pane_h) {
-            fb_move_to(fb, start_row + row++, start_col);
+        if (row < max_row) {
+            fb_move_to(fb, row++, start_col);
             fb_append_str(fb, "\x1b[2m ");
             (void)fb_append_sanitized_trunc(fb, "Secret fields encrypted at rest.", (size_t)(pane_w - 1));
             fb_append_str(fb, "\x1b[0m");
             fb_clear_eol(fb);
         }
-        if (row < pane_h) {
-            fb_move_to(fb, start_row + row++, start_col);
+        if (row < max_row) {
+            fb_move_to(fb, row++, start_col);
             fb_append_str(fb, "\x1b[33m ");
             (void)fb_append_sanitized_trunc(fb, "Press Enter or 'l' to decrypt & inspect.",
                                             (size_t)(pane_w - 1));
             fb_append_str(fb, "\x1b[0m");
             fb_clear_eol(fb);
         }
-        if (row < pane_h) {
-            fb_move_to(fb, start_row + row++, start_col);
+        if (row < max_row) {
+            fb_move_to(fb, row++, start_col);
             fb_append_str(fb, "\x1b[2m ");
             (void)fb_append_sanitized_trunc(fb, "Quick copy: [y] password  [u] username  [t] TOTP",
                                             (size_t)(pane_w - 1));
@@ -962,7 +876,7 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
     }
 
     const VaultEntry *e = app->inspected;
-    fb_move_to(fb, start_row + row++, start_col);
+    fb_move_to(fb, row++, start_col);
     fb_append_str(fb, "\x1b[1;36m ");
     char id_suffix[32];
     int idn = snprintf(id_suffix, sizeof(id_suffix), " (#%" PRId64 ")", e->id);
@@ -976,35 +890,43 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
     fb_append_str(fb, "\x1b[0m");
     fb_clear_eol(fb);
 
-    if (row < pane_h) {
+    if (row < max_row) {
         row++;
     }
 
-    draw_wrapped_field(fb, start_row, start_col, pane_w, pane_h, &row,
-                       " Username: ", e->username, "");
-    draw_wrapped_field(fb, start_row, start_col, pane_w, pane_h, &row,
-                       " URL:      ", e->url, "\x1b[34m");
+    fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                          " Username: ", e->username, "");
+    fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                          " URL:      ", e->url, "\x1b[34m");
 
-    if (!app->reveal_password) {
-        draw_wrapped_field(fb, start_row, start_col, pane_w, pane_h, &row,
-                           " Password: ", "************  [r: reveal]", "\x1b[2m");
+    if (!app->reveal_secret) {
+        fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                              " Password: ", "************  [r: reveal]", "\x1b[2m");
     } else {
         const char *pw_show = (e->password[0] != '\0') ? e->password : "(empty)";
-        draw_wrapped_field(fb, start_row, start_col, pane_w, pane_h, &row,
-                           " Password: ", pw_show, "\x1b[1;32m");
+        fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                              " Password: ", pw_show, "\x1b[1;32m");
     }
 
-    draw_wrapped_field(fb, start_row, start_col, pane_w, pane_h, &row,
-                       " Notes:    ", e->notes, "");
+    if (e->notes[0] == '\0') {
+        fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                              " Notes:    ", "(none)", "\x1b[2m");
+    } else if (!app->reveal_secret) {
+        fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                              " Notes:    ", "********  [r: reveal]", "\x1b[2m");
+    } else {
+        fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                              " Notes:    ", e->notes, "");
+    }
 
-    if (row < pane_h) {
+    if (row < max_row) {
         row++;
     }
 
-    if (row < pane_h) {
+    if (row < max_row) {
         if (e->totp[0] == '\0') {
-            draw_wrapped_field(fb, start_row, start_col, pane_w, pane_h, &row,
-                               " TOTP:     ", "(not configured)", "\x1b[2m");
+            fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                                  " TOTP:     ", "(not configured)", "\x1b[2m");
         } else {
             char code[16];
             memset(code, 0, sizeof(code));
@@ -1027,13 +949,13 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
                 const char *totp_color = (rem_sec <= 5U) ? "\x1b[1;31m"
                                        : (rem_sec <= 10U) ? "\x1b[1;33m"
                                                           : "\x1b[1;32m";
-                draw_wrapped_field(fb, start_row, start_col, pane_w, pane_h, &row,
-                                   " TOTP:     ", fmt_code, totp_color);
+                fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                                      " TOTP:     ", fmt_code, totp_color);
                 crypto_wipe(code, sizeof(code));
                 crypto_wipe(fmt_code, sizeof(fmt_code));
 
-                if (row < pane_h && pane_w > 15) {
-                    fb_move_to(fb, start_row + row++, start_col);
+                if (row < max_row && pane_w > 15) {
+                    fb_move_to(fb, row++, start_col);
                     fb_append_str(fb, "           [");
                     int max_bar = pane_w - 13;
                     if (max_bar > 24) {
@@ -1061,17 +983,17 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
                 }
             } else {
                 crypto_wipe(code, sizeof(code));
-                draw_wrapped_field(fb, start_row, start_col, pane_w, pane_h, &row,
-                                   " TOTP:     ", "[invalid TOTP configuration]", "\x1b[31m");
+                fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                                      " TOTP:     ", "[invalid TOTP configuration]", "\x1b[31m");
             }
         }
     }
 
-    if (row < pane_h && e->passkey.present) {
+    if (row < max_row && e->passkey.present) {
         char pk_summary[1024];
         vault_passkey_format_summary(&e->passkey, pk_summary, sizeof(pk_summary));
-        draw_wrapped_field(fb, start_row, start_col, pane_w, pane_h, &row,
-                           " Passkey:  ", pk_summary, "\x1b[36m");
+        fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                              " Passkey:  ", pk_summary, "\x1b[36m");
         crypto_wipe(pk_summary, sizeof(pk_summary));
     }
 
@@ -1597,7 +1519,7 @@ static void action_inspect_selected(TuiApp *app) {
         return;
     }
     app->has_inspected = true;
-    app->reveal_password = false;
+    app->reveal_secret = false;
 }
 
 static bool copy_secret_safe(const char *secret) {
@@ -2186,9 +2108,9 @@ static void handle_nav_key(TuiApp *app, const TermKey *key) {
             return;
         case 'r':
             if (app->has_inspected) {
-                app->reveal_password = !app->reveal_password;
+                app->reveal_secret = !app->reveal_secret;
             } else {
-                app_set_toast(app, true, "Inspect entry first (Enter) to toggle password");
+                app_set_toast(app, true, "Inspect entry first (Enter) to toggle reveal");
             }
             return;
         case 'y':
@@ -2307,7 +2229,7 @@ static void app_cleanup(TuiApp *app) {
         app->inspected = NULL;
     }
     app->has_inspected = false;
-    app->reveal_password = false;
+    app->reveal_secret = false;
 
     app_free_entries_cache(app);
 
@@ -2379,6 +2301,21 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Fatal: failed to open vault '%s'.\n", vault_path);
         app_cleanup(&app);
         return 1;
+    }
+
+    if (!opts.no_sandbox) {
+        char vault_dir[4096];
+        char sock_dir[128];
+        const char *vdir = cpass_sandbox_parent_dir(vault_path, vault_dir, sizeof(vault_dir))
+                               ? vault_dir : NULL;
+        const char *sdir = (app.use_agent &&
+                            cpass_sandbox_parent_dir(app.agent_sock, sock_dir, sizeof(sock_dir)))
+                               ? sock_dir : NULL;
+        if (cpass_sandbox_apply_client(vdir, sdir, NULL, NULL) == SANDBOX_ERROR) {
+            fprintf(stderr, "Fatal: failed to apply Landlock sandbox.\n");
+            app_cleanup(&app);
+            return 1;
+        }
     }
 
     if (!fb_init(&app.fb)) {

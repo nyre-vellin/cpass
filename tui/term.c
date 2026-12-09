@@ -3,6 +3,7 @@
 
 #include "term.h"
 #include "crypto.h"
+#include "tui_util.h"
 #include "vault.h"
 #include <errno.h>
 #include <limits.h>
@@ -409,6 +410,87 @@ void fb_append_col(FrameBuf *fb, const char *s, size_t max_cols) {
     size_t used = fb_append_sanitized_trunc(fb, s, max_cols);
     if (used < max_cols) {
         fb_append_repeat(fb, ' ', max_cols - used);
+    }
+}
+
+static void fb_append_sanitized_slice(FrameBuf *fb, const char *s, size_t start, size_t end) {
+    size_t off = start;
+    uint32_t cp = 0U;
+    bool valid = false;
+
+    while (off < end) {
+        size_t prev = off;
+        if (!vault_utf8_next_cp(s, &off, &cp, &valid)) {
+            break;
+        }
+        if (off > end) {
+            break;
+        }
+        if (!valid || vault_is_disallowed_cp(cp)) {
+            fb_append_char(fb, '?');
+        } else {
+            fb_append_bytes(fb, s + prev, off - prev);
+        }
+    }
+}
+
+void fb_draw_wrapped_field(FrameBuf *fb,
+                           int *io_row,
+                           int max_row,
+                           int pane_left_col,
+                           int pane_width,
+                           const char *label,
+                           const char *value,
+                           const char *value_style) {
+    if (!fb || !io_row || *io_row >= max_row || pane_width <= 2) {
+        return;
+    }
+
+    const char *lbl = label ? label : "";
+    const char *val = (value && value[0] != '\0') ? value : "(none)";
+    size_t label_w = fb_sanitized_width(lbl);
+
+    fb_move_to(fb, *io_row, pane_left_col);
+    fb_append_str(fb, "\x1b[2m");
+    size_t lused = fb_append_sanitized_trunc(fb, lbl, (size_t)pane_width);
+    fb_append_str(fb, "\x1b[0m");
+
+    if ((int)lused >= pane_width || (int)label_w >= pane_width) {
+        fb_clear_eol(fb);
+        (*io_row)++;
+        return;
+    }
+
+    size_t val_w = (size_t)(pane_width - (int)label_w);
+    size_t off = 0U;
+    bool has_style = (value_style != NULL && value_style[0] != '\0');
+    bool first_line = true;
+
+    while (val[off] != '\0' && *io_row < max_row) {
+        size_t seg_start = off;
+        size_t seg_end = off;
+        bool ellipsis = false;
+        bool is_last = (*io_row + 1 >= max_row);
+
+        if (!tui_wrap_next_line(val, &off, val_w, is_last, &seg_end, &ellipsis)) {
+            break;
+        }
+        if (!first_line) {
+            fb_move_to(fb, *io_row, pane_left_col + (int)label_w);
+        }
+        if (has_style) {
+            fb_append_str(fb, value_style);
+        }
+        fb_append_sanitized_slice(fb, val, seg_start, seg_end);
+        if (ellipsis) {
+            fb_append_str(fb, "...");
+        }
+        if (has_style) {
+            fb_append_str(fb, "\x1b[0m");
+        }
+        fb_clear_eol(fb);
+        (*io_row)++;
+        first_line = false;
     }
 }
 

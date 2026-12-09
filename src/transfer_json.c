@@ -1042,40 +1042,40 @@ static bool bw_emit_item_entries(const BwItemBuf *item,
     return true;
 }
 
-bool transfer_import_bitwarden_json(sqlite3 *db,
-                                    const uint8_t dek[VAULT_KEY_LEN],
-                                    const char *in_path,
-                                    TransferStats *out_stats,
-                                    char *err_buf,
-                                    size_t err_cap) {
-    if (!db || !dek || !in_path || in_path[0] == '\0' || !out_stats) {
+bool transfer_import_bitwarden_json_buf(sqlite3 *db,
+                                        const uint8_t dek[VAULT_KEY_LEN],
+                                        const uint8_t *buf,
+                                        size_t len,
+                                        TransferStats *out_stats,
+                                        char *err_buf,
+                                        size_t err_cap) {
+    if (!db || !dek || !out_stats || (len > 0U && !buf)) {
         transfer_int_set_err(err_buf, err_cap, "Invalid Bitwarden JSON import arguments.");
         return false;
     }
     out_stats->imported = 0;
     out_stats->skipped = 0;
 
-    uint8_t *raw = NULL;
-    size_t raw_len = 0;
-    if (!transfer_int_read_file_locked(in_path, BW_JSON_MAX_FILE_LEN, &raw, &raw_len, err_buf, err_cap)) {
+    if (len > BW_JSON_MAX_FILE_LEN) {
+        transfer_int_set_err(err_buf, err_cap, "Bitwarden JSON input is too large.");
         return false;
     }
 
-    if (raw_len > 0 && memchr(raw, '\0', raw_len) != NULL) {
-        cpass_secret_free(raw);
+    if (len > 0U && memchr(buf, '\0', len) != NULL) {
         transfer_int_set_err(err_buf, err_cap, "JSON file contains invalid NUL bytes.");
         return false;
     }
 
+    const uint8_t *raw = buf ? buf : (const uint8_t *)"";
     size_t start_pos = 0;
-    if (raw_len >= 3U && raw[0] == 0xEFU && raw[1] == 0xBBU && raw[2] == 0xBFU) {
+    if (len >= 3U && raw[0] == 0xEFU && raw[1] == 0xBBU && raw[2] == 0xBFU) {
         start_pos = 3U;
     }
 
     JsonParser parser;
     memset(&parser, 0, sizeof(parser));
     parser.src = (const char *)raw;
-    parser.len = raw_len;
+    parser.len = len;
     parser.pos = start_pos;
     parser.err_buf = err_buf;
     parser.err_cap = err_cap;
@@ -1085,7 +1085,6 @@ bool transfer_import_bitwarden_json(sqlite3 *db,
     if (!item || !scratch_entry) {
         cpass_secret_free(item);
         cpass_secret_free(scratch_entry);
-        cpass_secret_free(raw);
         transfer_int_set_err(err_buf, err_cap, "Out of locked memory.");
         return false;
     }
@@ -1199,7 +1198,6 @@ bool transfer_import_bitwarden_json(sqlite3 *db,
     item->creds = NULL;
     cpass_secret_free(item);
     cpass_secret_free(scratch_entry);
-    cpass_secret_free(raw);
 
     if (ok) {
         if (entry_count == 0) {
@@ -1221,6 +1219,30 @@ bool transfer_import_bitwarden_json(sqlite3 *db,
     }
 
     cpass_secret_free(entries);
+    return ok;
+}
+
+bool transfer_import_bitwarden_json(sqlite3 *db,
+                                    const uint8_t dek[VAULT_KEY_LEN],
+                                    const char *in_path,
+                                    TransferStats *out_stats,
+                                    char *err_buf,
+                                    size_t err_cap) {
+    if (!db || !dek || !in_path || in_path[0] == '\0' || !out_stats) {
+        transfer_int_set_err(err_buf, err_cap, "Invalid Bitwarden JSON import arguments.");
+        return false;
+    }
+    out_stats->imported = 0;
+    out_stats->skipped = 0;
+
+    uint8_t *raw = NULL;
+    size_t raw_len = 0;
+    if (!transfer_int_read_file_locked(in_path, BW_JSON_MAX_FILE_LEN, &raw, &raw_len, err_buf, err_cap)) {
+        return false;
+    }
+
+    bool ok = transfer_import_bitwarden_json_buf(db, dek, raw, raw_len, out_stats, err_buf, err_cap);
+    cpass_secret_free(raw);
     return ok;
 }
 

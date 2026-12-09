@@ -789,101 +789,99 @@ bool transfer_export_cpass(sqlite3 *db,
     return ok;
 }
 
-bool transfer_import_cpass(sqlite3 *db,
-                           const uint8_t dek[VAULT_KEY_LEN],
-                           const char *in_path,
-                           const char *backup_password,
-                           TransferStats *out_stats,
-                           char *err_buf,
-                           size_t err_cap) {
-    if (!db || !dek || !in_path || in_path[0] == '\0' || !backup_password || !out_stats) {
-        set_err(err_buf, err_cap, "Invalid import arguments.");
-        return false;
-    }
-    out_stats->imported = 0;
-    out_stats->skipped = 0;
-
-    uint8_t *file_buf = NULL;
-    size_t file_len = 0;
-    if (!transfer_int_read_file_locked(in_path, TRANSFER_MAX_FILE_LEN, &file_buf, &file_len, err_buf, err_cap)) {
+bool transfer_parse_backup_header(const uint8_t *buf,
+                                  size_t len,
+                                  uint32_t *out_format_ver,
+                                  int *out_alg,
+                                  uint64_t *out_opslimit,
+                                  size_t *out_memlimit,
+                                  uint8_t out_salt[VAULT_SALT_LEN],
+                                  uint32_t *out_entry_count,
+                                  char *err_buf,
+                                  size_t err_cap) {
+    if (!buf || len < BACKUP_HEADER_LEN) {
+        set_err(err_buf, err_cap, "Backup header is too small or truncated.");
         return false;
     }
 
-    if (file_len < BACKUP_HEADER_LEN + VAULT_NONCE_LEN + VAULT_MAC_LEN) {
-        sodium_free(file_buf);
-        set_err(err_buf, err_cap, "Backup file is too small or truncated.");
-        return false;
-    }
-
-    const uint8_t *hdr = file_buf;
-    bool is_v1 = (memcmp(hdr, BACKUP_MAGIC_V1, BACKUP_MAGIC_LEN) == 0);
-    bool is_v2 = (memcmp(hdr, BACKUP_MAGIC_V2, BACKUP_MAGIC_LEN) == 0);
-    if (!is_v1 && !is_v2) {
-        sodium_free(file_buf);
+    uint32_t format_ver = 0U;
+    if (memcmp(buf, BACKUP_MAGIC_V1, BACKUP_MAGIC_LEN) == 0) {
+        format_ver = 1U;
+    } else if (memcmp(buf, BACKUP_MAGIC_V2, BACKUP_MAGIC_LEN) == 0) {
+        format_ver = 2U;
+    } else {
         set_err(err_buf, err_cap, "Invalid backup file magic.");
         return false;
     }
 
-    uint32_t version = read_le32(hdr + 8U);
-    uint32_t alg_raw = read_le32(hdr + 12U);
-    uint64_t opslimit = read_le64(hdr + 16U);
-    uint64_t memlimit_u64 = read_le64(hdr + 24U);
-    const uint8_t *salt = hdr + 32U;
-    uint32_t entry_count = read_le32(hdr + 48U);
+    uint32_t version = read_le32(buf + 8U);
+    uint32_t alg_raw = read_le32(buf + 12U);
+    uint64_t opslimit = read_le64(buf + 16U);
+    uint64_t memlimit_u64 = read_le64(buf + 24U);
+    const uint8_t *salt = buf + 32U;
+    uint32_t entry_count = read_le32(buf + 48U);
 
     if (version != BACKUP_VERSION ||
         alg_raw > (uint32_t)INT_MAX ||
         memlimit_u64 > (uint64_t)SIZE_MAX ||
         !crypto_kdf_params_valid((int)alg_raw, opslimit, (size_t)memlimit_u64)) {
-        sodium_free(file_buf);
         set_err(err_buf, err_cap, "Unsupported backup version or invalid KDF parameters.");
         return false;
     }
 
-    uint8_t *backup_key = sodium_malloc(VAULT_KEY_LEN);
-    if (!backup_key) {
-        sodium_free(file_buf);
-        set_err(err_buf, err_cap, "Out of locked memory.");
+    if (out_format_ver) {
+        *out_format_ver = format_ver;
+    }
+    if (out_alg) {
+        *out_alg = (int)alg_raw;
+    }
+    if (out_opslimit) {
+        *out_opslimit = opslimit;
+    }
+    if (out_memlimit) {
+        *out_memlimit = (size_t)memlimit_u64;
+    }
+    if (out_salt) {
+        memcpy(out_salt, salt, VAULT_SALT_LEN);
+    }
+    if (out_entry_count) {
+        *out_entry_count = entry_count;
+    }
+    return true;
+}
+
+bool transfer_import_backup_payload(sqlite3 *db,
+                                    const uint8_t dek[VAULT_KEY_LEN],
+                                    uint32_t format_ver,
+                                    uint32_t entry_count,
+                                    const uint8_t *pt,
+                                    size_t pt_len,
+                                    TransferStats *out_stats,
+                                    char *err_buf,
+                                    size_t err_cap) {
+    if (!db || !dek || !out_stats || (format_ver != 1U && format_ver != 2U) || (pt_len > 0U && !pt)) {
+        set_err(err_buf, err_cap, "Invalid backup payload arguments.");
         return false;
     }
+    out_stats->imported = 0;
+    out_stats->skipped = 0;
 
-    uint8_t *pt = NULL;
-    size_t pt_len = 0;
-    bool dec_ok = crypto_derive_key(backup_password,
-                                    salt,
-                                    opslimit,
-                                    (size_t)memlimit_u64,
-                                    (int)alg_raw,
-                                    backup_key) &&
-                  crypto_decrypt(backup_key,
-                                 file_buf + BACKUP_HEADER_LEN,
-                                 file_len - BACKUP_HEADER_LEN,
-                                 hdr,
-                                 BACKUP_HEADER_LEN,
-                                 &pt,
-                                 &pt_len);
-
-    sodium_free(backup_key);
-    sodium_free(file_buf);
-
-    if (!dec_ok) {
-        set_err(err_buf, err_cap, "Backup decryption failed (wrong password or tampered file).");
+    if (pt_len > TRANSFER_MAX_FILE_LEN) {
+        set_err(err_buf, err_cap, "Backup payload is too large.");
         return false;
     }
 
     /* Minimum 6 * 4 = 24 bytes per CPASSBK1 entry (+1 has_passkey byte for CPASSBK2); cap at 1M */
+    bool is_v2 = (format_ver == 2U);
     size_t min_entry_bytes = is_v2 ? 25U : 24U;
     if ((uint64_t)entry_count > (uint64_t)(pt_len / min_entry_bytes) ||
         entry_count > 1000000U) {
-        sodium_free(pt);
         set_err(err_buf, err_cap, "Corrupted entry count in backup.");
         return false;
     }
 
-    if (entry_count == 0) {
-        bool empty_ok = (pt_len == 0);
-        sodium_free(pt);
-        if (!empty_ok) {
+    if (entry_count == 0U) {
+        if (pt_len != 0U) {
             set_err(err_buf, err_cap, "Corrupted trailing data in empty backup.");
             return false;
         }
@@ -893,7 +891,6 @@ bool transfer_import_cpass(sqlite3 *db,
     size_t entries_bytes = (size_t)entry_count * sizeof(VaultEntry);
     VaultEntry *entries = sodium_malloc(entries_bytes);
     if (!entries) {
-        sodium_free(pt);
         set_err(err_buf, err_cap, "Out of locked memory.");
         return false;
     }
@@ -937,8 +934,6 @@ bool transfer_import_cpass(sqlite3 *db,
         parse_ok = false;
     }
 
-    sodium_free(pt);
-
     bool ok = false;
     if (!parse_ok) {
         set_err(err_buf, err_cap, "Corrupted or invalid entry payload in backup.");
@@ -947,6 +942,99 @@ bool transfer_import_cpass(sqlite3 *db,
     }
 
     sodium_free(entries);
+    return ok;
+}
+
+bool transfer_import_cpass(sqlite3 *db,
+                           const uint8_t dek[VAULT_KEY_LEN],
+                           const char *in_path,
+                           const char *backup_password,
+                           TransferStats *out_stats,
+                           char *err_buf,
+                           size_t err_cap) {
+    if (!db || !dek || !in_path || in_path[0] == '\0' || !backup_password || !out_stats) {
+        set_err(err_buf, err_cap, "Invalid import arguments.");
+        return false;
+    }
+    out_stats->imported = 0;
+    out_stats->skipped = 0;
+
+    uint8_t *file_buf = NULL;
+    size_t file_len = 0;
+    if (!transfer_int_read_file_locked(in_path, TRANSFER_MAX_FILE_LEN, &file_buf, &file_len, err_buf, err_cap)) {
+        return false;
+    }
+
+    if (file_len < BACKUP_HEADER_LEN + VAULT_NONCE_LEN + VAULT_MAC_LEN) {
+        sodium_free(file_buf);
+        set_err(err_buf, err_cap, "Backup file is too small or truncated.");
+        return false;
+    }
+
+    uint32_t format_ver = 0U;
+    int alg = 0;
+    uint64_t opslimit = 0U;
+    size_t memlimit = 0U;
+    uint8_t salt[VAULT_SALT_LEN];
+    uint32_t entry_count = 0U;
+    if (!transfer_parse_backup_header(file_buf,
+                                      file_len,
+                                      &format_ver,
+                                      &alg,
+                                      &opslimit,
+                                      &memlimit,
+                                      salt,
+                                      &entry_count,
+                                      err_buf,
+                                      err_cap)) {
+        crypto_wipe(salt, sizeof(salt));
+        sodium_free(file_buf);
+        return false;
+    }
+
+    uint8_t *backup_key = sodium_malloc(VAULT_KEY_LEN);
+    if (!backup_key) {
+        crypto_wipe(salt, sizeof(salt));
+        sodium_free(file_buf);
+        set_err(err_buf, err_cap, "Out of locked memory.");
+        return false;
+    }
+
+    uint8_t *pt = NULL;
+    size_t pt_len = 0;
+    bool dec_ok = crypto_derive_key(backup_password,
+                                    salt,
+                                    opslimit,
+                                    memlimit,
+                                    alg,
+                                    backup_key) &&
+                  crypto_decrypt(backup_key,
+                                 file_buf + BACKUP_HEADER_LEN,
+                                 file_len - BACKUP_HEADER_LEN,
+                                 file_buf,
+                                 BACKUP_HEADER_LEN,
+                                 &pt,
+                                 &pt_len);
+
+    crypto_wipe(salt, sizeof(salt));
+    sodium_free(backup_key);
+    sodium_free(file_buf);
+
+    if (!dec_ok) {
+        set_err(err_buf, err_cap, "Backup decryption failed (wrong password or tampered file).");
+        return false;
+    }
+
+    bool ok = transfer_import_backup_payload(db,
+                                             dek,
+                                             format_ver,
+                                             entry_count,
+                                             pt,
+                                             pt_len,
+                                             out_stats,
+                                             err_buf,
+                                             err_cap);
+    sodium_free(pt);
     return ok;
 }
 
@@ -1269,40 +1357,39 @@ static bool map_csv_headers(char **fields, size_t col_count, CsvColMap *out_map)
     return out_map->password >= 0 && (out_map->title >= 0 || out_map->url >= 0);
 }
 
-bool transfer_import_csv(sqlite3 *db,
-                         const uint8_t dek[VAULT_KEY_LEN],
-                         const char *in_path,
-                         TransferStats *out_stats,
-                         char *err_buf,
-                         size_t err_cap) {
-    if (!db || !dek || !in_path || in_path[0] == '\0' || !out_stats) {
+bool transfer_import_csv_buf(sqlite3 *db,
+                             const uint8_t dek[VAULT_KEY_LEN],
+                             const uint8_t *buf,
+                             size_t len,
+                             TransferStats *out_stats,
+                             char *err_buf,
+                             size_t err_cap) {
+    if (!db || !dek || !out_stats || (len > 0U && !buf)) {
         set_err(err_buf, err_cap, "Invalid CSV import arguments.");
         return false;
     }
     out_stats->imported = 0;
     out_stats->skipped = 0;
 
-    uint8_t *raw = NULL;
-    size_t raw_len = 0;
-    if (!transfer_int_read_file_locked(in_path, TRANSFER_MAX_FILE_LEN, &raw, &raw_len, err_buf, err_cap)) {
+    if (len > TRANSFER_MAX_FILE_LEN) {
+        set_err(err_buf, err_cap, "CSV input is too large.");
         return false;
     }
 
     /* Check for embedded NUL bytes anywhere in CSV */
-    if (raw_len > 0 && memchr(raw, '\0', raw_len) != NULL) {
-        sodium_free(raw);
+    if (len > 0U && memchr(buf, '\0', len) != NULL) {
         set_err(err_buf, err_cap, "CSV file contains invalid NUL bytes.");
         return false;
     }
 
+    const uint8_t *raw = buf ? buf : (const uint8_t *)"";
     size_t pos = 0;
-    if (raw_len >= 3U && raw[0] == 0xEFU && raw[1] == 0xBBU && raw[2] == 0xBFU) {
+    if (len >= 3U && raw[0] == 0xEFU && raw[1] == 0xBBU && raw[2] == 0xBFU) {
         pos = 3U; /* Strip UTF-8 BOM */
     }
 
     char *row_block = sodium_malloc(CSV_MAX_COLS * CSV_FIELD_BUF_CAP);
     if (!row_block) {
-        sodium_free(raw);
         set_err(err_buf, err_cap, "Out of locked memory.");
         return false;
     }
@@ -1312,11 +1399,10 @@ bool transfer_import_csv(sqlite3 *db,
     }
 
     size_t hdr_cols = 0;
-    CsvRowStatus hdr_st = parse_csv_row((const char *)raw, raw_len, &pos, fields, CSV_MAX_COLS, &hdr_cols);
+    CsvRowStatus hdr_st = parse_csv_row((const char *)raw, len, &pos, fields, CSV_MAX_COLS, &hdr_cols);
     CsvColMap cols;
     if (hdr_st != CSV_ROW_OK || !map_csv_headers(fields, hdr_cols, &cols)) {
         sodium_free(row_block);
-        sodium_free(raw);
         set_err(err_buf, err_cap, "Invalid or unrecognized CSV header.");
         return false;
     }
@@ -1328,7 +1414,6 @@ bool transfer_import_csv(sqlite3 *db,
     VaultEntry *tmp = sodium_malloc(sizeof(*tmp));
     if (!tmp) {
         sodium_free(row_block);
-        sodium_free(raw);
         set_err(err_buf, err_cap, "Out of locked memory.");
         return false;
     }
@@ -1336,7 +1421,7 @@ bool transfer_import_csv(sqlite3 *db,
     bool parse_ok = true;
     for (;;) {
         size_t col_count = 0;
-        CsvRowStatus st = parse_csv_row((const char *)raw, raw_len, &pos, fields, CSV_MAX_COLS, &col_count);
+        CsvRowStatus st = parse_csv_row((const char *)raw, len, &pos, fields, CSV_MAX_COLS, &col_count);
         if (st == CSV_ROW_EOF) {
             break;
         }
@@ -1412,7 +1497,6 @@ bool transfer_import_csv(sqlite3 *db,
 
     sodium_free(tmp);
     sodium_free(row_block);
-    sodium_free(raw);
 
     bool ok = false;
     if (parse_ok) {
@@ -1421,5 +1505,29 @@ bool transfer_import_csv(sqlite3 *db,
 
     sodium_free(entries);
     free(skip_flags);
+    return ok;
+}
+
+bool transfer_import_csv(sqlite3 *db,
+                         const uint8_t dek[VAULT_KEY_LEN],
+                         const char *in_path,
+                         TransferStats *out_stats,
+                         char *err_buf,
+                         size_t err_cap) {
+    if (!db || !dek || !in_path || in_path[0] == '\0' || !out_stats) {
+        set_err(err_buf, err_cap, "Invalid CSV import arguments.");
+        return false;
+    }
+    out_stats->imported = 0;
+    out_stats->skipped = 0;
+
+    uint8_t *raw = NULL;
+    size_t raw_len = 0;
+    if (!transfer_int_read_file_locked(in_path, TRANSFER_MAX_FILE_LEN, &raw, &raw_len, err_buf, err_cap)) {
+        return false;
+    }
+
+    bool ok = transfer_import_csv_buf(db, dek, raw, raw_len, out_stats, err_buf, err_cap);
+    sodium_free(raw);
     return ok;
 }

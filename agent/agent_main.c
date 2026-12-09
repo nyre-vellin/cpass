@@ -3,6 +3,7 @@
 #include "agent.h"
 #include "crypto.h"
 #include "runtime.h"
+#include "sandbox.h"
 #include "vault.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -39,6 +40,7 @@ typedef struct {
     int         idle_timeout_sec;
     int         max_ttl_sec;
     bool        daemonize;
+    bool        no_sandbox;
     bool        show_help;
 } AgentOptions;
 
@@ -86,6 +88,7 @@ static void print_usage(const char *prog) {
            AGENT_MAX_TIMEOUT_SEC, AGENT_DEFAULT_MAX_TTL_SEC);
     printf("  -f, --foreground       Run in foreground (default)\n");
     printf("  -d, --daemon           Fork into background after socket is listening\n");
+    printf("  --no-sandbox           Disable Linux Landlock sandbox (or set CPASS_NO_SANDBOX=1)\n");
     printf("  -h, --help             Show this help message and exit\n");
 }
 
@@ -103,6 +106,7 @@ static bool parse_args(int argc, char **argv, AgentOptions *out) {
     out->cmd = CMD_SERVE;
     out->idle_timeout_sec = AGENT_DEFAULT_IDLE_SEC;
     out->max_ttl_sec = AGENT_DEFAULT_MAX_TTL_SEC;
+    out->no_sandbox = cpass_sandbox_disabled_by_env();
 
     bool seen_fg = false;
     bool seen_daemon = false;
@@ -166,6 +170,8 @@ static bool parse_args(int argc, char **argv, AgentOptions *out) {
         } else if (strcmp(arg, "-d") == 0 || strcmp(arg, "--daemon") == 0) {
             seen_daemon = true;
             out->daemonize = true;
+        } else if (strcmp(arg, "--no-sandbox") == 0) {
+            out->no_sandbox = true;
         } else if (strcmp(arg, "--status") == 0) {
             if (seen_ctrl) {
                 fprintf(stderr, "Only one control command (--status/--lock/--stop) may be used.\n");
@@ -741,6 +747,28 @@ int main(int argc, char **argv) {
         close(lock_fd);
         cpass_signals_cleanup();
         return 1;
+    }
+
+    if (!opts.daemonize) {
+        (void)cpass_sd_notify("READY=1");
+    }
+
+    if (!opts.no_sandbox) {
+        char sock_dir[PATH_MAX];
+        if (!cpass_sandbox_parent_dir(sock_path, sock_dir, sizeof(sock_dir)) ||
+            cpass_sandbox_apply_agent(sock_dir) == SANDBOX_ERROR) {
+            fprintf(stderr, "Fatal: failed to apply Landlock sandbox.\n");
+            if (sodium_mprotect_readwrite(srv.table) == 0) {
+                crypto_wipe(srv.table, sizeof(*srv.table));
+            }
+            cpass_secret_free(srv.io_buf);
+            cpass_secret_free(srv.table);
+            close(listen_fd);
+            (void)unlink(sock_path);
+            close(lock_fd);
+            cpass_signals_cleanup();
+            return 1;
+        }
     }
 
     while (srv.running && cpass_signals_term_sig() == 0) {

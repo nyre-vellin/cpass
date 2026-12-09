@@ -1,0 +1,35 @@
+{
+  "encrypted": false,
+  "folders": [],
+  "items": [
+    {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "type": 1,
+      "name": "GitHub",
+      "notes": "Recovery notes",
+      "login": {
+        "username": "octocat",
+        "password": "S3cret!Password#42",
+        "totp": "otpauth://totp/GitHub?secret=JBSWY3DPEHPK3PXP",
+        "uris": [{"match": null, "uri": "https://github.com"}],
+        "fido2Credentials": [
+          {
+            "credentialId": "cred-id-1",
+            "keyType": "public-key",
+            "keyAlgorithm": "ECDSA",
+            "keyCurve": "P-256",
+            "keyValue": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg",
+            "rpId": "github.com",
+            "userHandle": "dXNlci0x",
+            "userName": "octocat",
+            "counter": "0",
+            "rpName": "GitHub",
+            "userDisplayName": "Octo Cat",
+            "discoverable": "true",
+            "creationDate": "2026-01-15T12:00:00.000Z"
+          }
+        ]
+      }
+    }
+  ]
+}

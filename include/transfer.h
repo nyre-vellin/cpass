@@ -19,6 +19,27 @@ bool transfer_export_cpass(sqlite3 *db,
                            char *err_buf,
                            size_t err_cap);
 
+bool transfer_parse_backup_header(const uint8_t *buf,
+                                  size_t len,
+                                  uint32_t *out_format_ver,
+                                  int *out_alg,
+                                  uint64_t *out_opslimit,
+                                  size_t *out_memlimit,
+                                  uint8_t out_salt[VAULT_SALT_LEN],
+                                  uint32_t *out_entry_count,
+                                  char *err_buf,
+                                  size_t err_cap);
+
+bool transfer_import_backup_payload(sqlite3 *db,
+                                    const uint8_t dek[VAULT_KEY_LEN],
+                                    uint32_t format_ver,
+                                    uint32_t entry_count,
+                                    const uint8_t *pt,
+                                    size_t pt_len,
+                                    TransferStats *out_stats,
+                                    char *err_buf,
+                                    size_t err_cap);
+
 bool transfer_import_cpass(sqlite3 *db,
                            const uint8_t dek[VAULT_KEY_LEN],
                            const char *in_path,
@@ -27,12 +48,28 @@ bool transfer_import_cpass(sqlite3 *db,
                            char *err_buf,
                            size_t err_cap);
 
+bool transfer_import_csv_buf(sqlite3 *db,
+                             const uint8_t dek[VAULT_KEY_LEN],
+                             const uint8_t *buf,
+                             size_t len,
+                             TransferStats *out_stats,
+                             char *err_buf,
+                             size_t err_cap);
+
 bool transfer_import_csv(sqlite3 *db,
                          const uint8_t dek[VAULT_KEY_LEN],
                          const char *in_path,
                          TransferStats *out_stats,
                          char *err_buf,
                          size_t err_cap);
+
+bool transfer_import_bitwarden_json_buf(sqlite3 *db,
+                                        const uint8_t dek[VAULT_KEY_LEN],
+                                        const uint8_t *buf,
+                                        size_t len,
+                                        TransferStats *out_stats,
+                                        char *err_buf,
+                                        size_t err_cap);
 
 bool transfer_import_bitwarden_json(sqlite3 *db,
                                     const uint8_t dek[VAULT_KEY_LEN],

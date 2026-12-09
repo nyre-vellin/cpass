@@ -5,16 +5,23 @@
 #include <errno.h>
 #include <signal.h>
 #include <sodium.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/prctl.h>
+#endif
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
 #endif
 #endif
 
@@ -201,4 +208,60 @@ void cpass_secret_free(void *ptr) {
         (void)sodium_mprotect_readwrite(ptr);
         sodium_free(ptr);
     }
+}
+
+bool cpass_sd_notify(const char *state) {
+#ifdef _WIN32
+    (void)state;
+    return false;
+#else
+    if (!state || state[0] == '\0') {
+        return false;
+    }
+    const char *sock_path = getenv("NOTIFY_SOCKET");
+    if (!sock_path || sock_path[0] == '\0') {
+        return false;
+    }
+    if (sock_path[0] != '/' && sock_path[0] != '@') {
+        return false;
+    }
+
+    struct sockaddr_un addr;
+    size_t path_len = strlen(sock_path);
+    if (path_len < 2U || path_len >= sizeof(addr.sun_path)) {
+        return false;
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, sock_path, path_len);
+
+    socklen_t addr_len;
+    if (sock_path[0] == '@') {
+        addr.sun_path[0] = '\0';
+        addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + path_len);
+    } else {
+        addr.sun_path[path_len] = '\0';
+        addr_len = (socklen_t)sizeof(addr);
+    }
+
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return false;
+    }
+
+    size_t msg_len = strlen(state);
+    ssize_t sent = -1;
+    do {
+        sent = sendto(fd,
+                      state,
+                      msg_len,
+                      MSG_NOSIGNAL,
+                      (const struct sockaddr *)&addr,
+                      addr_len);
+    } while (sent < 0 && errno == EINTR);
+
+    close(fd);
+    return (sent >= 0 && (size_t)sent == msg_len);
+#endif
 }

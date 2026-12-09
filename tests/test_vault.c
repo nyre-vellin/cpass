@@ -4,15 +4,19 @@
 #include "crypto.h"
 #include "db.h"
 #include "runtime.h"
+#include "sandbox.h"
 #include "session.h"
 #include "totp.h"
 #include "transfer.h"
 #include "vault.h"
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define ASSERT_TRUE(expr)                                                                   \
@@ -1856,6 +1860,109 @@ static void test_bitwarden_json_passkey_roundtrip(void) {
     printf("PASS: test_bitwarden_json_passkey_roundtrip\n");
 }
 
+static void test_landlock_sandbox(void) {
+    /* Parent-dir helper and CPASS_NO_SANDBOX=1 checks */
+    char pbuf[256];
+    ASSERT_TRUE(cpass_sandbox_parent_dir("/tmp/a/vault.db", pbuf, sizeof(pbuf)) && strcmp(pbuf, "/tmp/a") == 0);
+    ASSERT_TRUE(cpass_sandbox_parent_dir("/vault.db", pbuf, sizeof(pbuf)) && strcmp(pbuf, "/") == 0);
+    ASSERT_TRUE(cpass_sandbox_parent_dir("vault.db", pbuf, sizeof(pbuf)) && strcmp(pbuf, ".") == 0);
+    ASSERT_TRUE(!cpass_sandbox_parent_dir(":memory:", pbuf, sizeof(pbuf)));
+    ASSERT_TRUE(!cpass_sandbox_parent_dir("", pbuf, sizeof(pbuf)));
+
+    const char *prev_ns = getenv("CPASS_NO_SANDBOX");
+    char *saved_ns = prev_ns ? strdup(prev_ns) : NULL;
+    ASSERT_TRUE(setenv("CPASS_NO_SANDBOX", "1", 1) == 0);
+    ASSERT_TRUE(cpass_sandbox_disabled_by_env());
+    ASSERT_TRUE(cpass_sandbox_apply_agent("/tmp") == SANDBOX_DISABLED);
+    ASSERT_TRUE(cpass_sandbox_apply_client(NULL, NULL, NULL, NULL) == SANDBOX_DISABLED);
+    if (saved_ns) {
+        ASSERT_TRUE(setenv("CPASS_NO_SANDBOX", saved_ns, 1) == 0);
+        free(saved_ns);
+    } else {
+        ASSERT_TRUE(unsetenv("CPASS_NO_SANDBOX") == 0);
+    }
+
+    char allowed_tmpl[] = "/tmp/cpass_ll_allow_XXXXXX";
+    char denied_tmpl[] = "/tmp/cpass_ll_deny_XXXXXX";
+    char *allowed_dir = mkdtemp(allowed_tmpl);
+    char *denied_dir = mkdtemp(denied_tmpl);
+    ASSERT_TRUE(allowed_dir != NULL && denied_dir != NULL);
+
+    char denied_file[512];
+    char allowed_file[512];
+    snprintf(denied_file, sizeof(denied_file), "%s/secret.txt", denied_dir);
+    snprintf(allowed_file, sizeof(allowed_file), "%s/work.txt", allowed_dir);
+    write_raw_file(denied_file, "denied-payload", 14U);
+
+    pid_t pid = fork();
+    ASSERT_TRUE(pid >= 0);
+    if (pid == 0) {
+        (void)unsetenv("CPASS_NO_SANDBOX");
+        SandboxResult res = cpass_sandbox_apply_agent(allowed_dir);
+        if (res == SANDBOX_UNSUPPORTED) {
+            _exit(0);
+        }
+        if (res != SANDBOX_OK) {
+            fprintf(stderr, "Child cpass_sandbox_apply_agent failed: %d\n", (int)res);
+            _exit(2);
+        }
+
+        /* Creating, writing, reading, and unlinking in allowed_dir must succeed */
+        int fd = open(allowed_file, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) {
+            fprintf(stderr, "Child open(allowed_file) failed: %s\n", strerror(errno));
+            _exit(3);
+        }
+        if (write(fd, "ok", 2U) != 2) {
+            close(fd);
+            _exit(4);
+        }
+        close(fd);
+
+        fd = open(allowed_file, O_RDONLY);
+        if (fd < 0) {
+            fprintf(stderr, "Child read open(allowed_file) failed: %s\n", strerror(errno));
+            _exit(5);
+        }
+        char buf[8];
+        if (read(fd, buf, 2U) != 2 || memcmp(buf, "ok", 2U) != 0) {
+            close(fd);
+            _exit(6);
+        }
+        close(fd);
+
+        if (unlink(allowed_file) != 0) {
+            fprintf(stderr, "Child unlink(allowed_file) failed: %s\n", strerror(errno));
+            _exit(7);
+        }
+
+        /* Opening file in denied_dir must fail with EACCES */
+        errno = 0;
+        int dfd = open(denied_file, O_RDONLY);
+        if (dfd >= 0) {
+            close(dfd);
+            fprintf(stderr, "Child unexpectedly opened denied_file!\n");
+            _exit(8);
+        }
+        if (errno != EACCES) {
+            fprintf(stderr, "Child denied_file errno=%d (expected EACCES=%d)\n", errno, EACCES);
+            _exit(9);
+        }
+        _exit(0);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    (void)unlink(allowed_file);
+    (void)unlink(denied_file);
+    (void)rmdir(allowed_dir);
+    (void)rmdir(denied_dir);
+    printf("PASS: test_landlock_sandbox\n");
+}
+
 int main(void) {
     ASSERT_TRUE(crypto_init());
     test_kdf_bounds();
@@ -1871,6 +1978,7 @@ int main(void) {
     test_session_and_runtime();
     test_passkey_storage_and_backup();
     test_bitwarden_json_passkey_roundtrip();
+    test_landlock_sandbox();
     printf("ALL TESTS PASSED\n");
     return 0;
 }

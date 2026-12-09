@@ -1,0 +1,37 @@
+{
+  "encrypted": false,
+  "items": [
+    {
+      "type": 1,
+      "name": "\uD83D\uDD11 Passkey Only",
+      "notes": null,
+      "login": {
+        "username": null,
+        "password": null,
+        "totp": null,
+        "uris": [],
+        "fido2Credentials": [
+          {
+            "credentialId": "cred-passkey-only",
+            "keyAlgorithm": "ECDSA",
+            "keyCurve": "P-256",
+            "keyValue": "pk-value-base64url",
+            "rpId": "example.org",
+            "userHandle": "user-handle-1",
+            "userName": "alice@example.org",
+            "counter": 5,
+            "rpName": "Example",
+            "userDisplayName": "Alice",
+            "discoverable": false,
+            "creationDate": "2026-02-01T00:00:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "type": 2,
+      "name": "Secure Note",
+      "notes": "ignored"
+    }
+  ]
+}

@@ -1,0 +1,1 @@
+otpauth://totp/Bank?secret=MFRGGZDFMZTWQ2LK&algorithm=SHA512&digits=6&period=30

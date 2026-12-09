@@ -3,6 +3,7 @@
 #include "agent.h"
 #include "crypto.h"
 #include "db.h"
+#include "runtime.h"
 #include "session.h"
 #include "vault.h"
 #include <errno.h>
@@ -50,7 +51,10 @@ static int raw_connect_unix(const char *sock_path) {
     return fd;
 }
 
-static pid_t spawn_agent_fg(const char *sock_path, const char *idle_s, const char *max_s) {
+static pid_t spawn_agent_fg(const char *sock_path,
+                            const char *idle_s,
+                            const char *max_s,
+                            const char *notify_sock) {
     pid_t pid = fork();
     ASSERT_TRUE(pid >= 0);
     if (pid == 0) {
@@ -62,6 +66,11 @@ static pid_t spawn_agent_fg(const char *sock_path, const char *idle_s, const cha
             if (devnull > STDERR_FILENO) {
                 close(devnull);
             }
+        }
+        if (notify_sock) {
+            (void)setenv("NOTIFY_SOCKET", notify_sock, 1);
+        } else {
+            (void)unsetenv("NOTIFY_SOCKET");
         }
         execl("./cpass-agent-debug",
               "cpass-agent-debug",
@@ -210,7 +219,43 @@ static void test_agent_daemon_lifecycle(void) {
     char lock_path[256];
     snprintf(lock_path, sizeof(lock_path), "%s/agent.lock", tmpdir);
 
-    pid_t daemon_pid = spawn_agent_fg(sock_path, "2", "4");
+    /* Validate NOTIFY_SOCKET helper edge cases before binding */
+    const char *prev_notify = getenv("NOTIFY_SOCKET");
+    char *saved_notify = prev_notify ? strdup(prev_notify) : NULL;
+    ASSERT_TRUE(unsetenv("NOTIFY_SOCKET") == 0);
+    ASSERT_TRUE(!cpass_sd_notify("READY=1"));
+    ASSERT_TRUE(setenv("NOTIFY_SOCKET", "", 1) == 0);
+    ASSERT_TRUE(!cpass_sd_notify("READY=1"));
+    ASSERT_TRUE(setenv("NOTIFY_SOCKET", "relative.sock", 1) == 0);
+    ASSERT_TRUE(!cpass_sd_notify("READY=1"));
+    if (saved_notify) {
+        ASSERT_TRUE(setenv("NOTIFY_SOCKET", saved_notify, 1) == 0);
+        free(saved_notify);
+    } else {
+        ASSERT_TRUE(unsetenv("NOTIFY_SOCKET") == 0);
+    }
+
+    char notify_path[108];
+    int nn = snprintf(notify_path, sizeof(notify_path), "%s/notify.sock", tmpdir);
+    ASSERT_TRUE(nn > 0 && (size_t)nn < sizeof(notify_path));
+
+    int notify_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    ASSERT_TRUE(notify_fd >= 0);
+    ASSERT_TRUE(agent_set_socket_timeouts(notify_fd, 3000));
+    struct sockaddr_un naddr;
+    memset(&naddr, 0, sizeof(naddr));
+    naddr.sun_family = AF_UNIX;
+    memcpy(naddr.sun_path, notify_path, (size_t)nn + 1U);
+    ASSERT_TRUE(bind(notify_fd, (const struct sockaddr *)&naddr, (socklen_t)sizeof(naddr)) == 0);
+
+    pid_t daemon_pid = spawn_agent_fg(sock_path, "2", "4", notify_path);
+
+    /* Assert READY=1 arrives over NOTIFY_SOCKET before running client pings */
+    char ready_buf[32];
+    ssize_t nrecv = recv(notify_fd, ready_buf, sizeof(ready_buf) - 1U, 0);
+    ASSERT_TRUE(nrecv == 7 && memcmp(ready_buf, "READY=1", 7U) == 0);
+    close(notify_fd);
+    (void)unlink(notify_path);
 
     /* Wait up to 3s for daemon readiness */
     AgentStatusInfo info;
@@ -361,6 +406,14 @@ static void test_agent_daemon_lifecycle(void) {
     int status = 0;
     while (waitpid(daemon_pid, &status, 0) < 0 && errno == EINTR) {
     }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr,
+                "agent exit status=0x%x exited=%d code=%d sig=%d\n",
+                status,
+                WIFEXITED(status) ? 1 : 0,
+                WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+                WIFSIGNALED(status) ? WTERMSIG(status) : -1);
+    }
     ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     ASSERT_TRUE(access(sock_path, F_OK) != 0);
 
@@ -482,7 +535,7 @@ static void test_agent_session_and_cli_integration(void) {
     snprintf(wal_path, sizeof(wal_path), "%s/vault.db-wal", tmpdir);
     snprintf(shm_path, sizeof(shm_path), "%s/vault.db-shm", tmpdir);
 
-    pid_t daemon_pid = spawn_agent_fg(sock_path, "30", "60");
+    pid_t daemon_pid = spawn_agent_fg(sock_path, "30", "60", NULL);
     AgentStatusInfo info;
     bool ready = false;
     for (int i = 0; i < 60; i++) {
@@ -595,6 +648,14 @@ static void test_agent_session_and_cli_integration(void) {
     ASSERT_TRUE(run_cli_capture(cli_stop_argv, sock_path, NULL, out_buf, sizeof(out_buf)) == 0);
     int status = 0;
     while (waitpid(daemon_pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr,
+                "agent exit status=0x%x exited=%d code=%d sig=%d\n",
+                status,
+                WIFEXITED(status) ? 1 : 0,
+                WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+                WIFSIGNALED(status) ? WTERMSIG(status) : -1);
     }
     ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     ASSERT_TRUE(access(sock_path, F_OK) != 0);

@@ -6,7 +6,7 @@ A hardened, offline CLI password manager written in C11, backed by SQLite and li
 
 `cpass` separates its UI-free core library from its CLI, TUI, and key-caching agent frontends:
 
-- **Core library (`build/libcpass.a`):** Built from `src/crypto.c`, `src/db.c`, `src/clipboard.c`, `src/vault.c`, `src/totp.c`, `src/transfer.c`, `src/transfer_json.c`, `src/runtime.c`, `src/session.c`, and `src/agent_client.c` (`build/debug/libcpass.a` in debug/sanitizer builds).
+- **Core library (`build/libcpass.a`):** Built from `src/crypto.c`, `src/db.c`, `src/clipboard.c`, `src/vault.c`, `src/totp.c`, `src/transfer.c`, `src/transfer_json.c`, `src/runtime.c`, `src/sandbox.c`, `src/session.c`, and `src/agent_client.c` (`build/debug/libcpass.a` in debug/sanitizer builds).
 - **CLI frontend (`src/main.c`):** Handles argument/subcommand parsing, process/terminal/signal hardening, interactive prompts, and sanitized terminal rendering.
 - **Terminal UI (`tui/`):** Optional zero-dependency raw ANSI/VT100 frontend (`cpass-tui`).
 - **Key-caching agent (`agent/agent_main.c`):** Optional Unix-domain-socket DEK cache daemon (`cpass-agent`).
@@ -28,6 +28,7 @@ A hardened, offline CLI password manager written in C11, backed by SQLite and li
 - **Filesystem & SQLite Hardening:** Default vaults live inside a user-owned `0700` XDG directory (`$XDG_DATA_HOME/cpass` or `~/.local/share/cpass`). `db_open()` validates the parent directory (`O_DIRECTORY | O_NOFOLLOW`, owner UID match, non-world-writable), opens the vault via `openat(..., O_NOFOLLOW, 0600)`, enforces `0600` file permissions, sets `PRAGMA trusted_schema = OFF` and `PRAGMA secure_delete = ON`, and checks v3 schema compatibility *before* enabling `PRAGMA journal_mode = WAL` so older vaults are rejected without mutation. `db_close()` runs `sqlite3_wal_checkpoint_v2(..., SQLITE_CHECKPOINT_TRUNCATE)` to flush and truncate WAL frames before closing.
 - **Process, Terminal & Signal Hardening:** Sets `umask(0077)`, disables core dumps (`RLIMIT_CORE = 0`, and `PR_SET_DUMPABLE = 0` on Linux), ignores `SIGPIPE`, and handles `SIGINT`/`SIGTERM`/`SIGHUP` via `sig_atomic_t` + a non-blocking self-pipe for clean exit and memory wiping. `read_password()` blocks termination signals with `sigprocmask()` around `tcsetattr()` transitions and unconditionally restores terminal `ECHO`. Terminal input rejects ASCII control characters, output sanitizes control characters, C1 codes, bidirectional overrides, and invalid UTF-8, and list columns align by display width (`wcwidth()`).
 - **Idle Auto-Lock & Clipboard Auto-Clear:** Interactive input wraps `read()` in `poll()` using a `CLOCK_MONOTONIC` deadline (default `300` seconds) that locks the vault, wipes secrets, truncates WAL, and exits cleanly on timeout. Passwords and TOTP codes can be copied over a pipe to `wl-copy` (Wayland) or `xclip` (X11) without exposing them in terminal scrollback or process arguments, with a background timer clearing the clipboard after `30` seconds.
+- **Linux Landlock LSM Sandboxing:** On Linux kernels supporting Landlock (ABI v1–v3+), `cpass-agent` confines itself to its runtime socket directory after `listen()`, while `cpass-tui` and one-shot `cpass` commands (`gen`, `get`, `totp`, `import`, `export`) restrict filesystem access to the vault directory, optional agent socket directory, explicit transfer file parent, clipboard sockets, and read-only system runtime libraries. Gracefully degrades on unsupported kernels and can be bypassed with `--no-sandbox` or `CPASS_NO_SANDBOX=1`.
 
 ## Dependencies
 
@@ -88,6 +89,13 @@ make tui
 make agent
 make tui-debug
 make agent-debug
+```
+
+Build and run the Clang `libFuzzer` + ASan + UBSan harnesses (`fuzz_totp`, `fuzz_tui`, `fuzz_bw_json`, `fuzz_csv`, `fuzz_cpass_backup`) against the seed corpora under `fuzz/corpus/` (requires `clang`):
+
+```sh
+make fuzz
+make fuzz-smoke FUZZ_TIME=5
 ```
 
 Install and uninstall (`PREFIX` defaults to `$(HOME)/.local`, installing to `$(DESTDIR)$(PREFIX)/bin/`):
@@ -158,11 +166,13 @@ shred -u bitwarden-restore.json
 | `--vault <path>`, `--vault=<path>` | Override path to the SQLite vault file | `$XDG_DATA_HOME/cpass/vault.db` |
 | `--timeout <seconds>`, `--timeout=<seconds>` | Idle auto-lock timeout in seconds (`0` disables, max `86400`) | `300` |
 | `--no-agent` | Disable `cpass-agent` key caching for this invocation | Agent enabled |
+| `--no-sandbox` | Disable Linux Landlock filesystem sandbox for this invocation | Sandbox enabled |
 | `--reveal` | Print generated/fetched secret to stdout (`gen`, `get`, `totp`) | Copy to clipboard |
 | `--format <type>`, `--format=<type>` | Transfer format: `cpass`, `csv` (import), or `bitwarden-json` (`bw-json`) | Export: `cpass`; Import: auto-detect (`.csv` / `.json` / `.cpass`) |
 | `-h`, `--help` | Show CLI usage and exit | — |
 | `CPASS_TIMEOUT` | Environment fallback for `--timeout` (`0`..`86400`; overridden by `--timeout`) | `300` |
 | `CPASS_NO_AGENT` | Set to `1` to disable `cpass-agent` communication | Unset |
+| `CPASS_NO_SANDBOX` | Set to `1` to disable Linux Landlock LSM sandboxing across `cpass`, `cpass-tui`, and `cpass-agent` | Unset |
 | `CPASS_AGENT_SOCK` | Override Unix domain socket path for `cpass-agent` (must be absolute) | `$XDG_RUNTIME_DIR/cpass/agent.sock` |
 
 ### Interactive Menu
@@ -183,7 +193,7 @@ New vaults require a master password of at least 8 characters. Existing vaults a
 
 ## Terminal UI (`cpass-tui`)
 
-`cpass-tui` is an optional full-screen raw ANSI/VT100 frontend linked directly against `build/libcpass.a`. It accepts `--vault <path>`, `--timeout <seconds>` (fallback `CPASS_TIMEOUT`, default `300`), `--no-agent` (fallback `CPASS_NO_AGENT=1`), and `-h`/`--help`. When `cpass-agent` is running with a cached DEK, `cpass-tui` unlocks cleanly without prompting for the master password; pressing `L` evicts the vault from `cpass-agent` and requires manual unlock.
+`cpass-tui` is an optional full-screen raw ANSI/VT100 frontend linked directly against `build/libcpass.a`. It accepts `--vault <path>`, `--timeout <seconds>` (fallback `CPASS_TIMEOUT`, default `300`), `--no-agent` (fallback `CPASS_NO_AGENT=1`), `--no-sandbox` (fallback `CPASS_NO_SANDBOX=1`), and `-h`/`--help`. When `cpass-agent` is running with a cached DEK, `cpass-tui` unlocks cleanly without prompting for the master password; pressing `L` evicts the vault from `cpass-agent` and requires manual unlock.
 
 ### Build & Install
 
@@ -202,7 +212,7 @@ make NATIVE=1 install install-tui
 | `/` | Focus live case-insensitive filter (`Backspace`, `Ctrl+U`, `Enter`/`Esc` to nav, second `Esc` clears) |
 | `Enter` / `l` / `Right` | Decrypt and inspect selected entry (with live TOTP countdown) |
 | `h` / `Left` / `Esc` | Close inspected entry and wipe plaintext from RAM |
-| `r` | Toggle password reveal in inspection view |
+| `r` | Toggle password & notes reveal in inspection view |
 | `y` / `u` / `t` | Copy password / username / TOTP to clipboard (`30s` auto-clear) |
 | `a` | Add entry modal (`Tab`/`Down`, `Shift+Tab`/`Up`, `Ctrl+G` gen 24-char pw, `Ctrl+R` mask, `Ctrl+S` save, `Esc` cancel) |
 | `e` | Edit selected entry modal |
@@ -214,7 +224,7 @@ make NATIVE=1 install install-tui
 
 ### TUI Security Guarantees
 
-- **Zero External UI Dependencies:** Built strictly on POSIX `termios`/`poll`/raw ANSI escapes with no `ncurses` or external UI libraries; untrusted vault strings are sanitized (`vault_utf8_next_cp()`, `vault_is_disallowed_cp()`, `wcwidth()`) to neutralize escape sequences, C1 controls, and BiDi overrides.
+- **Zero External UI Dependencies:** Built strictly on POSIX `termios`/`poll`/raw ANSI escapes with no `ncurses` or external UI libraries; untrusted vault strings are sanitized (`vault_utf8_next_cp()`, `vault_is_disallowed_cp()`, `wcwidth()`) to neutralize escape sequences, C1 controls, and BiDi overrides, and detail values wrap cleanly with aligned continuation indentation while masking non-empty `Notes:` behind `r`.
 - **Locked Memory (`sodium_malloc`):** Master password prompts, the on-demand `VaultEntry` inspection buffer, add/edit modal form buffers, and quick-generated passwords live in `sodium_malloc()` pages and are wiped immediately on submit, cancel, navigation, lock, signal, or timeout.
 - **Flicker-Free Single-Syscall Rendering (DEC 2026):** Frames assemble in a preallocated 64 KiB `FrameBuf` bracketed with DEC Mode 2026 synchronized updates (`\x1b[?2026h` ... `\x1b[?2026l`), flushed atomically, and wiped after each write.
 - **Idle Auto-Lock & Zero-Idle-CPU Polling:** `poll()` sleeps for `session_remaining_ms()` (or 1 s intervals only while a live TOTP code is visible) and immediately locks the vault, restores the terminal, and wipes memory on expiry or `SIGINT`/`SIGTERM`/`SIGHUP`.
@@ -241,6 +251,8 @@ cpass agent status                           # Show cached vault count, TTLs, an
 cpass agent lock                             # Wipe all cached DEKs without stopping daemon
 cpass agent stop                             # Wipe memory, remove socket, and shut down
 ```
+
+`contrib/cpass-agent.service` uses `Type=notify` (zero-dependency `NOTIFY_SOCKET` datagram readiness emitted right after `listen()`) and `cpass-agent` supports `--no-sandbox` (or `CPASS_NO_SANDBOX=1`) to opt out of Landlock confinement.
 
 ### Agent Security Guarantees
 

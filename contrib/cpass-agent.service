@@ -2,7 +2,7 @@
 Description=cpass vault key-caching agent
 
 [Service]
-Type=simple
+Type=notify
 ExecStart=%h/.local/bin/cpass-agent --foreground --idle-timeout 900 --max-ttl 3600
 Restart=on-failure
 RestartSec=2s

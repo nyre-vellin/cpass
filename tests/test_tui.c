@@ -276,6 +276,69 @@ static void test_tui_summary_filter_and_helpers(void) {
     printf("PASS: test_tui_summary_filter_and_helpers\n");
 }
 
+static void test_tui_wrapped_field_segmentation(void) {
+    /* ASCII segmentation across multiple lines */
+    const char *ascii = "abcdefghij";
+    size_t off = 0U;
+    size_t seg_end = 0U;
+    bool ellipsis = true;
+
+    ASSERT_TRUE(tui_wrap_next_line(ascii, &off, 4U, false, &seg_end, &ellipsis));
+    ASSERT_TRUE(seg_end == 4U && off == 4U && !ellipsis);
+
+    ASSERT_TRUE(tui_wrap_next_line(ascii, &off, 4U, false, &seg_end, &ellipsis));
+    ASSERT_TRUE(seg_end == 8U && off == 8U && !ellipsis);
+
+    ASSERT_TRUE(tui_wrap_next_line(ascii, &off, 4U, true, &seg_end, &ellipsis));
+    ASSERT_TRUE(seg_end == 10U && off == 10U && !ellipsis);
+    ASSERT_TRUE(!tui_wrap_next_line(ascii, &off, 4U, true, &seg_end, &ellipsis));
+
+    /* Last-row overflow triggers "..." truncation */
+    off = 0U;
+    ASSERT_TRUE(tui_wrap_next_line(ascii, &off, 5U, true, &seg_end, &ellipsis));
+    ASSERT_TRUE(seg_end == 2U && ellipsis && ascii[off] == '\0');
+
+    /* Wide UTF-8 CJK characters never split mid-codepoint */
+    const char *cjk = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E" "abc"; /* 3 wide chars + "abc" */
+    size_t cjk_w = term_cp_width(0x65E5U, true);
+    if (cjk_w == 2U) {
+        off = 0U;
+        ASSERT_TRUE(tui_wrap_next_line(cjk, &off, 5U, false, &seg_end, &ellipsis));
+        ASSERT_TRUE(seg_end == 6U && off == 6U && !ellipsis); /* 2 CJK chars = 4 cols <= 5 */
+        ASSERT_TRUE(tui_wrap_next_line(cjk, &off, 5U, true, &seg_end, &ellipsis));
+        ASSERT_TRUE(seg_end == 12U && off == 12U && !ellipsis); /* 1 CJK (2) + "abc" (3) = 5 cols */
+
+        /* Overflow on last row reserves 3 cols for "..." leaving 3 cols (1 CJK char = 2 cols) */
+        off = 0U;
+        ASSERT_TRUE(tui_wrap_next_line(cjk, &off, 6U, true, &seg_end, &ellipsis));
+        ASSERT_TRUE(seg_end == 3U && ellipsis && cjk[off] == '\0');
+    }
+
+    /* Multi-line FrameBuf rendering with aligned continuation column & control-char sanitization */
+    FrameBuf fb;
+    ASSERT_TRUE(fb_init(&fb));
+    fb.len = 0U;
+    int row = 4;
+    const char *evil = "hi\x1b[31m\r\n\t\x7f\xE2\x80\xAEworld123456";
+    /* label " URL:      " has width 11; pane_width = 20 => val_w = 9; pane_left_col = 10 */
+    fb_draw_wrapped_field(&fb, &row, 6, 10, 20, " URL:      ", evil, "\x1b[34m");
+    fb.data[fb.len] = '\0';
+
+    ASSERT_TRUE(row == 6);
+    ASSERT_TRUE(strstr(fb.data, "\x1b[4;10H") != NULL);
+    /* Continuation row 5 must start at col 10 + 11 = 21 */
+    ASSERT_TRUE(strstr(fb.data, "\x1b[5;21H") != NULL);
+    ASSERT_TRUE(strstr(fb.data, "\x1b[31m") == NULL);
+    ASSERT_TRUE(strchr(fb.data, '\r') == NULL);
+    ASSERT_TRUE(strchr(fb.data, '\n') == NULL);
+    ASSERT_TRUE(strchr(fb.data, '\t') == NULL);
+    ASSERT_TRUE(strstr(fb.data, "\xE2\x80\xAE") == NULL);
+    ASSERT_TRUE(strstr(fb.data, "...") != NULL);
+
+    fb_free(&fb);
+    printf("PASS: test_tui_wrapped_field_segmentation\n");
+}
+
 int main(void) {
     if (!setlocale(LC_CTYPE, "C.UTF-8")) {
         (void)setlocale(LC_CTYPE, "");
@@ -284,6 +347,7 @@ int main(void) {
     test_framebuf_sanitization_and_width();
     test_term_parse_key_seq();
     test_tui_summary_filter_and_helpers();
+    test_tui_wrapped_field_segmentation();
     printf("ALL TUI TESTS PASSED\n");
     return 0;
 }

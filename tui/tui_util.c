@@ -1,4 +1,5 @@
 #include "tui_util.h"
+#include "term.h"
 #include <string.h>
 
 static unsigned char ascii_tolower_uc(unsigned char c) {
@@ -127,4 +128,76 @@ size_t tui_clamp_selection(size_t prev_sel,
         }
     }
     return (prev_sel < filtered_count) ? prev_sel : (filtered_count - 1U);
+}
+
+bool tui_wrap_next_line(const char *s,
+                        size_t *io_off,
+                        size_t max_cols,
+                        bool is_last_row,
+                        size_t *out_end,
+                        bool *out_ellipsis) {
+    if (!s || !io_off || !out_end || !out_ellipsis || max_cols == 0U) {
+        return false;
+    }
+    size_t start = *io_off;
+    if (s[start] == '\0') {
+        return false;
+    }
+
+    *out_ellipsis = false;
+    size_t scan = start;
+    size_t used = 0U;
+    uint32_t cp = 0U;
+    bool valid = false;
+
+    while (true) {
+        size_t prev = scan;
+        if (!vault_utf8_next_cp(s, &scan, &cp, &valid)) {
+            *out_end = prev;
+            *io_off = prev;
+            return true;
+        }
+        size_t w = term_cp_width(cp, valid);
+        if (used + w > max_cols) {
+            if (!is_last_row) {
+                if (prev == start) {
+                    /* Single wide codepoint wider than max_cols: emit '?' replacement advance */
+                    *out_end = scan;
+                    *io_off = scan;
+                    return true;
+                }
+                *out_end = prev;
+                *io_off = prev;
+                return true;
+            }
+
+            /* Final visible row with overflow: reserve 3 columns for "..." when possible */
+            size_t limit = (max_cols > 3U) ? (max_cols - 3U) : max_cols;
+            size_t tscan = start;
+            size_t tused = 0U;
+            size_t tend = start;
+            while (true) {
+                size_t tprev = tscan;
+                if (!vault_utf8_next_cp(s, &tscan, &cp, &valid)) {
+                    tend = tprev;
+                    break;
+                }
+                size_t tw = term_cp_width(cp, valid);
+                if (tused + tw > limit) {
+                    tend = tprev;
+                    break;
+                }
+                tused += tw;
+                tend = tscan;
+            }
+            *out_end = tend;
+            *out_ellipsis = (max_cols > 3U);
+            while (s[scan] != '\0') {
+                scan++;
+            }
+            *io_off = scan;
+            return true;
+        }
+        used += w;
+    }
 }

@@ -25,7 +25,7 @@ LDLIBS      := -lsqlite3 -lsodium
 REL_LDFLAGS := -pie -Wl,-z,relro,-z,now $(LTO_LDFLAGS) $(LDLIBS)
 DBG_LDFLAGS := -fsanitize=address,undefined $(LDLIBS)
 
-LIB_SRCS    := src/crypto.c src/db.c src/clipboard.c src/vault.c src/totp.c src/transfer.c src/transfer_json.c src/runtime.c src/session.c src/agent_client.c
+LIB_SRCS    := src/crypto.c src/db.c src/clipboard.c src/vault.c src/totp.c src/transfer.c src/transfer_json.c src/runtime.c src/sandbox.c src/session.c src/agent_client.c
 LIB_OBJS    := $(patsubst src/%.c,build/lib/%.o,$(LIB_SRCS))
 LIB_DEPS    := $(LIB_OBJS:.o=.d)
 
@@ -77,7 +77,16 @@ TEST_AGENT_TARGET := build/test/test_agent
 PREFIX      ?= $(HOME)/.local
 BINDIR      := $(DESTDIR)$(PREFIX)/bin
 
-.PHONY: all lib debug test test-tui test-agent tui tui-debug agent agent-debug install install-tui install-agent uninstall clean
+FUZZ_CC         ?= clang
+FUZZ_TIME       ?= 3
+FUZZ_CFLAGS     := -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Iinclude -Itui -g -O1 -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer
+FUZZ_LIB_CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -MMD -MP -Iinclude -Itui -g -O1 -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer
+FUZZ_LIB_OBJS   := $(patsubst src/%.c,build/fuzz/lib/%.o,$(LIB_SRCS)) build/fuzz/lib/term.o build/fuzz/lib/tui_util.o
+FUZZ_LIB_DEPS   := $(FUZZ_LIB_OBJS:.o=.d)
+FUZZ_TARGET_SRCS := fuzz/fuzz_totp.c fuzz/fuzz_tui.c fuzz/fuzz_bw_json.c fuzz/fuzz_csv.c fuzz/fuzz_cpass_backup.c
+FUZZ_TARGETS    := $(patsubst fuzz/%.c,build/fuzz/%,$(FUZZ_TARGET_SRCS))
+
+.PHONY: all lib debug test test-tui test-agent tui tui-debug agent agent-debug fuzz fuzz-smoke install install-tui install-agent uninstall clean
 
 all: $(TARGET)
 
@@ -187,6 +196,32 @@ build/debug/agent/agent_main.o: $(AGENT_SRC)
 	@mkdir -p $(dir $@)
 	$(CC) $(DBG_CFLAGS) -c $< -o $@
 
+fuzz: $(FUZZ_TARGETS)
+
+fuzz-smoke: $(FUZZ_TARGETS)
+	@mkdir -p build/fuzz/work/totp build/fuzz/work/tui build/fuzz/work/bw_json build/fuzz/work/csv build/fuzz/work/cpass_backup
+	./build/fuzz/fuzz_totp build/fuzz/work/totp fuzz/corpus/totp -artifact_prefix=build/fuzz/work/totp/ -max_total_time=$(FUZZ_TIME) -max_len=16384
+	./build/fuzz/fuzz_tui build/fuzz/work/tui fuzz/corpus/tui -artifact_prefix=build/fuzz/work/tui/ -max_total_time=$(FUZZ_TIME) -max_len=16384
+	./build/fuzz/fuzz_bw_json build/fuzz/work/bw_json fuzz/corpus/bw_json -artifact_prefix=build/fuzz/work/bw_json/ -max_total_time=$(FUZZ_TIME) -max_len=16384
+	./build/fuzz/fuzz_csv build/fuzz/work/csv fuzz/corpus/csv -artifact_prefix=build/fuzz/work/csv/ -max_total_time=$(FUZZ_TIME) -max_len=16384
+	./build/fuzz/fuzz_cpass_backup build/fuzz/work/cpass_backup fuzz/corpus/cpass_backup -artifact_prefix=build/fuzz/work/cpass_backup/ -max_total_time=$(FUZZ_TIME) -max_len=16384
+
+build/fuzz/lib/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(FUZZ_CC) $(FUZZ_LIB_CFLAGS) -c $< -o $@
+
+build/fuzz/lib/term.o: tui/term.c
+	@mkdir -p $(dir $@)
+	$(FUZZ_CC) $(FUZZ_LIB_CFLAGS) -c $< -o $@
+
+build/fuzz/lib/tui_util.o: tui/tui_util.c
+	@mkdir -p $(dir $@)
+	$(FUZZ_CC) $(FUZZ_LIB_CFLAGS) -c $< -o $@
+
+build/fuzz/%: fuzz/%.c $(FUZZ_LIB_OBJS)
+	@mkdir -p $(dir $@)
+	$(FUZZ_CC) $(FUZZ_CFLAGS) $< $(FUZZ_LIB_OBJS) -o $@ $(LDLIBS)
+
 install: $(TARGET)
 	install -d "$(BINDIR)"
 	install -m 0755 $(TARGET) "$(BINDIR)/$(TARGET)"
@@ -206,4 +241,4 @@ clean:
 	rm -f $(MAIN_OBJ) $(MAIN_DEP) $(TARGET) $(DBG_TARGET) $(TUI_TARGET) $(DBG_TUI_TARGET) $(AGENT_TARGET) $(DBG_AGENT_TARGET)
 	rm -rf build
 
--include $(MAIN_DEP) $(LIB_DEPS) $(DBG_MAIN_DEP) $(DBG_LIB_DEPS) $(TEST_DEP) $(TEST_TUI_DEP) $(TEST_AGENT_DEP) $(TUI_DEPS) $(DBG_TUI_DEPS) $(AGENT_DEP) $(DBG_AGENT_DEP)
+-include $(MAIN_DEP) $(LIB_DEPS) $(DBG_MAIN_DEP) $(DBG_LIB_DEPS) $(TEST_DEP) $(TEST_TUI_DEP) $(TEST_AGENT_DEP) $(TUI_DEPS) $(DBG_TUI_DEPS) $(AGENT_DEP) $(DBG_AGENT_DEP) $(FUZZ_LIB_DEPS)

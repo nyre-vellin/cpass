@@ -1,0 +1,3 @@
+folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp
+,,login,GitHub,"line1
+""quoted""",,0,https://github.com,alice,s3cr3t,JBSWY3DPEHPK3PXP

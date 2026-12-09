@@ -45,6 +45,14 @@ size_t fb_sanitized_width(const char *s);
 void   fb_append_sanitized(FrameBuf *fb, const char *s);
 size_t fb_append_sanitized_trunc(FrameBuf *fb, const char *s, size_t max_cols);
 void   fb_append_col(FrameBuf *fb, const char *s, size_t max_cols);
+void   fb_draw_wrapped_field(FrameBuf *fb,
+                             int *io_row,
+                             int max_row,
+                             int pane_left_col,
+                             int pane_width,
+                             const char *label,
+                             const char *value,
+                             const char *value_style);
 
 /* Non-blocking terminal key decoder */
 typedef enum {

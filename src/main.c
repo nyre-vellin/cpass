@@ -5,6 +5,7 @@
 #include "crypto.h"
 #include "db.h"
 #include "runtime.h"
+#include "sandbox.h"
 #include "session.h"
 #include "totp.h"
 #include "transfer.h"
@@ -1242,6 +1243,7 @@ typedef struct {
     bool           show_help;
     bool           reveal;
     bool           no_agent;
+    bool           no_sandbox;
     int            gen_len;
     const char    *target;
     CliTransferFmt xfer_fmt;
@@ -1525,6 +1527,7 @@ static void print_usage(const char *prog) {
     printf("  --reveal             Print generated/fetched secret to stdout instead of clipboard\n");
     printf("  --format <type>      Transfer format: cpass, csv (import), or bitwarden-json (bw-json)\n");
     printf("  --no-agent           Disable cpass-agent key caching (or set CPASS_NO_AGENT=1)\n");
+    printf("  --no-sandbox         Disable Linux Landlock sandbox (or set CPASS_NO_SANDBOX=1)\n");
     printf("  -h, --help           Show this help message and exit\n");
 }
 
@@ -1546,6 +1549,7 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
     if (env_no_agent && strcmp(env_no_agent, "1") == 0) {
         out_opts->no_agent = true;
     }
+    out_opts->no_sandbox = cpass_sandbox_disabled_by_env();
 
     const char *pos[4];
     size_t pos_count = 0;
@@ -1590,6 +1594,8 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
             out_opts->reveal = true;
         } else if (strcmp(arg, "--no-agent") == 0) {
             out_opts->no_agent = true;
+        } else if (strcmp(arg, "--no-sandbox") == 0) {
+            out_opts->no_sandbox = true;
         } else if (strcmp(arg, "--format") == 0 || strncmp(arg, "--format=", 9) == 0) {
             const char *fval = NULL;
             if (strncmp(arg, "--format=", 9) == 0) {
@@ -1932,6 +1938,12 @@ int main(int argc, char **argv) {
     }
 
     if (opts.cmd == CMD_GEN) {
+        if (!opts.no_sandbox &&
+            cpass_sandbox_apply_client(NULL, NULL, NULL, NULL) == SANDBOX_ERROR) {
+            fprintf(stderr, "Fatal: failed to apply Landlock sandbox.\n");
+            cleanup_signal_pipe();
+            return 1;
+        }
         int gen_rc = run_cmd_gen(&opts);
         cleanup_signal_pipe();
         clipboard_reap_cleaner(false);
@@ -1974,6 +1986,33 @@ int main(int argc, char **argv) {
         session_lock(&session);
         cleanup_signal_pipe();
         return 1;
+    }
+
+    if (opts.cmd != CMD_INTERACTIVE && !opts.no_sandbox) {
+        char vault_dir[4096];
+        char sock_dir[108];
+        char target_dir[4096];
+        const char *vdir = cpass_sandbox_parent_dir(vault_path, vault_dir, sizeof(vault_dir))
+                               ? vault_dir : NULL;
+        const char *sdir = (use_agent &&
+                            cpass_sandbox_parent_dir(sock_path, sock_dir, sizeof(sock_dir)))
+                               ? sock_dir : NULL;
+        const char *extra_ro = NULL;
+        const char *extra_rw = NULL;
+        if (opts.cmd == CMD_IMPORT &&
+            cpass_sandbox_parent_dir(opts.target, target_dir, sizeof(target_dir))) {
+            extra_ro = target_dir;
+        } else if (opts.cmd == CMD_EXPORT &&
+                   cpass_sandbox_parent_dir(opts.target, target_dir, sizeof(target_dir))) {
+            extra_rw = target_dir;
+        }
+        if (cpass_sandbox_apply_client(vdir, sdir, extra_ro, extra_rw) == SANDBOX_ERROR) {
+            fprintf(stderr, "Fatal: failed to apply Landlock sandbox.\n");
+            g_active_session = NULL;
+            session_lock(&session);
+            cleanup_signal_pipe();
+            return 1;
+        }
     }
 
     char *pass1 = sodium_malloc(MAX_PASS_LEN);

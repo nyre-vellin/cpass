@@ -18,4 +18,7 @@ bool cpass_signals_consume_winch(void);
 /* Safely unprotects and frees sodium_malloc() buffers */
 void cpass_secret_free(void *ptr);
 
+/* Zero-dependency systemd sd_notify(3) datagram notification over NOTIFY_SOCKET */
+bool cpass_sd_notify(const char *state);
+
 #endif /* RUNTIME_H */
