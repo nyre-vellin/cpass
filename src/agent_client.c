@@ -30,7 +30,7 @@ void agent_u16_to_le(uint8_t out[2], uint16_t v) {
 }
 
 uint16_t agent_le_to_u16(const uint8_t in[2]) {
-    return (uint16_t)in[0] | ((uint16_t)in[1] << 8);
+    return (uint16_t)(((unsigned int)in[0]) | (((unsigned int)in[1]) << 8U));
 }
 
 void agent_u32_to_le(uint8_t out[4], uint32_t v) {

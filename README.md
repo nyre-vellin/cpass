@@ -6,7 +6,7 @@ A hardened, offline CLI password manager written in C11, backed by SQLite and li
 
 `cpass` separates its UI-free core library from its CLI, TUI, and key-caching agent frontends:
 
-- **Core library (`build/libcpass.a`):** Built from `src/crypto.c`, `src/db.c`, `src/clipboard.c`, `src/vault.c`, `src/totp.c`, `src/transfer.c`, `src/transfer_json.c`, `src/runtime.c`, `src/sandbox.c`, `src/session.c`, and `src/agent_client.c` (`build/debug/libcpass.a` in debug/sanitizer builds).
+- **Core library (`build/libcpass.a`):** Built from `src/crypto.c`, `src/bw_crypto.c`, `src/db.c`, `src/clipboard.c`, `src/vault.c`, `src/totp.c`, `src/transfer.c`, `src/transfer_json.c`, `src/runtime.c`, `src/sandbox.c`, `src/session.c`, and `src/agent_client.c` (`build/debug/libcpass.a` in debug/sanitizer builds).
 - **CLI frontend (`src/main.c`):** Handles argument/subcommand parsing, process/terminal/signal hardening, interactive prompts, and sanitized terminal rendering.
 - **Terminal UI (`tui/`):** Optional zero-dependency raw ANSI/VT100 frontend (`cpass-tui`).
 - **Key-caching agent (`agent/agent_main.c`):** Optional Unix-domain-socket DEK cache daemon (`cpass-agent`).
@@ -22,7 +22,7 @@ A hardened, offline CLI password manager written in C11, backed by SQLite and li
 - **Passkeys (`VaultPasskey`) & Bitwarden / Vaultwarden JSON Transfer:**
   - `VaultPasskey` stores all 13 WebAuthn/FIDO2 passkey fields (`credentialId`, `keyType`, `keyAlgorithm`, `keyCurve`, `keyValue`, `rpId`, `userHandle`, `userName`, `counter`, `rpName`, `userDisplayName`, `discoverable`, `creationDate`) inside `secret_blob` as a backward-compatible 4th length-prefixed sub-blob while preserving 2-field and 3-field v3 entries unchanged.
   - `.cpass` encrypted backups export as `CPASSBK2` (same 52-byte AAD-authenticated header, Argon2id + XChaCha20-Poly1305) preserving passkeys, while imports transparently accept both `CPASSBK1` and `CPASSBK2`. Exports open output paths with `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`) to prevent symlink following or overwriting existing files.
-  - Zero-dependency RFC 8259 Bitwarden/Vaultwarden unencrypted JSON import and export (`transfer_import_bitwarden_json` / `transfer_export_bitwarden_json`) support lossless `fido2Credentials` passkey and `totp` round-trips, reject `"encrypted": true` JSON cleanly, preserve multiple `fido2Credentials` on one login via sibling entries, and commit inside atomic SQLite transactions with exact duplicate skipping.
+  - Pure-C11 RFC 8259 Bitwarden/Vaultwarden JSON import and export (`transfer_import_bitwarden_json` / `transfer_export_bitwarden_json`) plus password-protected encrypted JSON support (`transfer_import_bitwarden_json_encrypted` / `transfer_export_bitwarden_json_encrypted`, implemented cleanly with pure-C11 Argon2id, PBKDF2-SHA256, AES-256-CBC, and HMAC-SHA256 in `src/bw_crypto.c` with zero OpenSSL dependency) enable lossless `fido2Credentials` passkey and `totp` disaster-recovery transfers without ever writing plaintext to disk or `tmpfs`.
   - Plaintext CSV import uses a strict RFC 4180 parser (handling quoted fields, `""` escapes, CRLF/LF, and UTF-8 BOM stripping), auto-detects Bitwarden, Firefox, KeePassXC, and generic headers, falls back to URL hostname when title is empty, sanitizes control characters, wipes temporary entry buffers per row, commits atomically, and warns to securely delete the source CSV.
 - **Locked & Read-Only Key Memory:** Master password buffers, `KEK`, `DEK`, Base32 key material, backup payloads, and decrypted entry structs are allocated with `sodium_malloc()`. Immediately after vault creation or unlock, the `DEK` page is locked read-only via `sodium_mprotect_readonly()` and unlocked with `sodium_mprotect_readwrite()` only when wiping/freeing on shutdown. `db_list_entries()` grows result arrays with a wipe-on-copy helper instead of `realloc()`.
 - **Filesystem & SQLite Hardening:** Default vaults live inside a user-owned `0700` XDG directory (`$XDG_DATA_HOME/cpass` or `~/.local/share/cpass`). `db_open()` validates the parent directory (`O_DIRECTORY | O_NOFOLLOW`, owner UID match, non-world-writable), opens the vault via `openat(..., O_NOFOLLOW, 0600)`, enforces `0600` file permissions, sets `PRAGMA trusted_schema = OFF` and `PRAGMA secure_delete = ON`, and checks v3 schema compatibility *before* enabling `PRAGMA journal_mode = WAL` so older vaults are rejected without mutation. `db_close()` runs `sqlite3_wal_checkpoint_v2(..., SQLITE_CHECKPOINT_TRUNCATE)` to flush and truncate WAL frames before closing.
@@ -91,7 +91,7 @@ make tui-debug
 make agent-debug
 ```
 
-Build and run the Clang `libFuzzer` + ASan + UBSan harnesses (`fuzz_totp`, `fuzz_tui`, `fuzz_bw_json`, `fuzz_csv`, `fuzz_cpass_backup`) against the seed corpora under `fuzz/corpus/` (requires `clang`):
+Build and run the Clang `libFuzzer` + ASan + UBSan harnesses (`fuzz_totp`, `fuzz_tui`, `fuzz_bw_json`, `fuzz_csv`, `fuzz_cpass_backup`, `fuzz_bw_enc`) against the seed corpora under `fuzz/corpus/` (requires `clang`):
 
 ```sh
 make fuzz
@@ -131,32 +131,29 @@ Bare `cpass [OPTIONS]` launches the interactive vault menu. The following one-sh
 cpass gen [length] [--reveal]                            # Generate password (8..128, default 24; no vault needed)
 cpass get <query> [--reveal]                             # Match ID or title/username/URL; copy or print password
 cpass totp <query> [--reveal]                            # Match single entry; copy or print TOTP + remaining time
-cpass export <file> [--format cpass|bitwarden-json]      # Export encrypted .cpass (default) or Bitwarden JSON
-cpass import <file> [--format cpass|csv|bitwarden-json]  # Import .cpass backup, CSV, or Bitwarden JSON
+cpass export <file> [--format cpass|bitwarden-json|bitwarden-enc-json] # Export .cpass (default), plaintext, or encrypted Bitwarden JSON
+cpass import <file> [--format cpass|csv|bitwarden-json|bitwarden-enc-json] # Import .cpass, CSV, or Bitwarden JSON (auto-detects encrypted)
 cpass agent [status|lock|stop]                           # Inspect, lock, or stop the cpass-agent daemon
 ```
 
 - By default, `gen`, `get`, and `totp` copy the secret to the clipboard with a 30-second auto-clear (`--reveal` prints to stdout instead).
 - If `get` or `totp` matches multiple entries, `cpass` prints the matching summary table and exits non-zero.
-- `export` always defaults to encrypted `.cpass`; exporting plaintext Bitwarden JSON requires `--format bitwarden-json` (or `bw-json`).
-- `import` auto-detects `.csv` (CSV) and `.json` (Bitwarden JSON) by extension (defaulting to `.cpass` otherwise) or honors `--format cpass|csv|bitwarden-json`.
+- `export` always defaults to encrypted `.cpass`; exporting Bitwarden JSON requires `--format bitwarden-enc-json` (`bw-enc-json`) for password-protected encrypted backups or `--format bitwarden-json` (`bw-json`) for plaintext backups.
+- `import` auto-detects `.csv` (CSV) and `.json` (Bitwarden JSON, automatically probing password-protected encrypted vs. plaintext exports) by extension (defaulting to `.cpass` otherwise) or honors `--format cpass|csv|bitwarden-json|bitwarden-enc-json`.
 
 ### Vaultwarden / Bitwarden Passkey & TOTP Disaster Recovery Workflow
 
-`cpass` can act as an offline encrypted archive and bridge between self-hosted Vaultwarden and Official Bitwarden without losing passkeys (`fido2Credentials`) or TOTP secrets:
+`cpass` can act as an offline zero-plaintext encrypted archive and bridge between self-hosted Vaultwarden and Official Bitwarden without losing passkeys (`fido2Credentials`) or TOTP secrets, and without ever writing plaintext secrets to disk or `tmpfs` (powered by pure-C11 Argon2id, PBKDF2-SHA256, AES-256-CBC, and HMAC-SHA256 with zero OpenSSL dependency):
 
 ```sh
-# 1. Import an unencrypted JSON export from Vaultwarden or Bitwarden
-cpass import vaultwarden-export.json --format bitwarden-json
-shred -u vaultwarden-export.json
+# 1. Import a password-protected encrypted JSON export directly (auto-detected)
+cpass import vaultwarden_encrypted.json
 
 # 2. Keep encrypted offline backups (includes passwords, TOTP, and passkeys)
 cpass export offline-backup.cpass
 
-# 3. Export back to Bitwarden-compatible JSON when restoring into Official Bitwarden or Vaultwarden
-cpass export bitwarden-restore.json --format bitwarden-json
-# Import bitwarden-restore.json in Bitwarden/Vaultwarden, then securely delete the plaintext file:
-shred -u bitwarden-restore.json
+# 3. Export back to password-protected encrypted Bitwarden JSON for Official Bitwarden / Vaultwarden
+cpass export restore_encrypted.json --format bitwarden-enc-json
 ```
 
 ### CLI Flags & Environment Variables
@@ -168,7 +165,7 @@ shred -u bitwarden-restore.json
 | `--no-agent` | Disable `cpass-agent` key caching for this invocation | Agent enabled |
 | `--no-sandbox` | Disable Linux Landlock filesystem sandbox for this invocation | Sandbox enabled |
 | `--reveal` | Print generated/fetched secret to stdout (`gen`, `get`, `totp`) | Copy to clipboard |
-| `--format <type>`, `--format=<type>` | Transfer format: `cpass`, `csv` (import), or `bitwarden-json` (`bw-json`) | Export: `cpass`; Import: auto-detect (`.csv` / `.json` / `.cpass`) |
+| `--format <type>`, `--format=<type>` | Transfer format: `cpass`, `csv` (import), `bitwarden-json` (`bw-json`), or `bitwarden-enc-json` (`bw-enc-json`) | Export: `cpass`; Import: auto-detect (`.csv` / `.json` / `.cpass`) |
 | `-h`, `--help` | Show CLI usage and exit | — |
 | `CPASS_TIMEOUT` | Environment fallback for `--timeout` (`0`..`86400`; overridden by `--timeout`) | `300` |
 | `CPASS_NO_AGENT` | Set to `1` to disable `cpass-agent` communication | Unset |
@@ -187,8 +184,8 @@ New vaults require a master password of at least 8 characters. Existing vaults a
 - `[6] Delete` — Inspect the entry title and prompt `[y/N]` before deleting
 - `[7] Gen password` — Generate a 24-character random password and copy or reveal it
 - `[8] Change master password` — Verify the current master password and re-wrap the `DEK` under a new master password
-- `[9] Export` — Export all entries into an encrypted `.cpass` backup (`[1]`) or plaintext Bitwarden JSON (`[2]`)
-- `[10] Import` — Import entries from an encrypted `.cpass` backup (`[1]`), plaintext CSV (`[2]`), or Bitwarden JSON (`[3]`)
+- `[9] Export` — Export all entries into an encrypted `.cpass` backup (`[1]`), encrypted Bitwarden JSON (`[2]`), or plaintext Bitwarden JSON (`[3]`)
+- `[10] Import` — Import entries from an encrypted `.cpass` backup (`[1]`), plaintext CSV (`[2]`), or Bitwarden JSON (`[3]`, auto-detecting encrypted vs. plaintext)
 - `[0] Lock & Exit` — Wipe locked memory, truncate WAL, and exit
 
 ## Terminal UI (`cpass-tui`)

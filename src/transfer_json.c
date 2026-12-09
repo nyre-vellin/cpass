@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "transfer_internal.h"
+#include "bw_crypto.h"
 #include "db.h"
 #include "runtime.h"
 #include "totp.h"
@@ -1246,28 +1247,81 @@ bool transfer_import_bitwarden_json(sqlite3 *db,
     return ok;
 }
 
-/* ---------------- Bitwarden JSON Export ---------------- */
+/* ---------------- Bitwarden JSON Export & Encrypted Envelope ---------------- */
 
 typedef struct {
-    int     fd;
     uint8_t *buf;
-    size_t  cap;
-    size_t  len;
-    bool    failed;
+    size_t   cap;
+    size_t   len;
+    bool     failed;
 } JsonWriter;
 
-static bool jw_flush(JsonWriter *w) {
-    if (w->failed) {
+static bool jw_init_locked(JsonWriter *w) {
+    memset(w, 0, sizeof(*w));
+    w->buf = sodium_malloc(JSON_WRITER_CAP);
+    if (!w->buf) {
+        w->failed = true;
         return false;
     }
-    if (w->len > 0) {
-        if (!transfer_int_write_all_fd(w->fd, w->buf, w->len)) {
-            w->failed = true;
-            return false;
-        }
-        crypto_wipe(w->buf, w->len);
-        w->len = 0;
+    w->buf[0] = '\0';
+    w->cap = JSON_WRITER_CAP;
+    return true;
+}
+
+static void jw_free_locked(JsonWriter *w) {
+    if (w && w->buf) {
+        cpass_secret_free(w->buf);
+        w->buf = NULL;
     }
+    if (w) {
+        w->cap = 0U;
+        w->len = 0U;
+    }
+}
+
+static bool jw_reserve(JsonWriter *w, size_t extra) {
+    if (!w || w->failed) {
+        return false;
+    }
+    if (extra > SIZE_MAX - 1U - w->len) {
+        w->failed = true;
+        return false;
+    }
+    size_t needed = w->len + extra + 1U;
+    if (needed <= w->cap) {
+        return true;
+    }
+    if (needed > BW_JSON_MAX_FILE_LEN) {
+        w->failed = true;
+        return false;
+    }
+    size_t new_cap = (w->cap > 0U) ? w->cap : JSON_WRITER_CAP;
+    while (new_cap < needed) {
+        if (new_cap > SIZE_MAX / 2U) {
+            new_cap = needed;
+            break;
+        }
+        new_cap *= 2U;
+    }
+    if (new_cap > BW_JSON_MAX_FILE_LEN) {
+        new_cap = BW_JSON_MAX_FILE_LEN;
+    }
+    if (new_cap < needed) {
+        w->failed = true;
+        return false;
+    }
+    uint8_t *next = sodium_malloc(new_cap);
+    if (!next) {
+        w->failed = true;
+        return false;
+    }
+    if (w->buf && w->len > 0U) {
+        memcpy(next, w->buf, w->len);
+    }
+    next[w->len] = '\0';
+    cpass_secret_free(w->buf);
+    w->buf = next;
+    w->cap = new_cap;
     return true;
 }
 
@@ -1275,19 +1329,15 @@ static bool jw_bytes(JsonWriter *w, const char *s, size_t n) {
     if (w->failed) {
         return false;
     }
-    size_t off = 0;
-    while (off < n) {
-        if (w->len == w->cap && !jw_flush(w)) {
-            return false;
-        }
-        size_t chunk = w->cap - w->len;
-        if (chunk > n - off) {
-            chunk = n - off;
-        }
-        memcpy(w->buf + w->len, s + off, chunk);
-        w->len += chunk;
-        off += chunk;
+    if (n == 0U) {
+        return true;
     }
+    if (!s || !jw_reserve(w, n)) {
+        return false;
+    }
+    memcpy(w->buf + w->len, s, n);
+    w->len += n;
+    w->buf[w->len] = '\0';
     return true;
 }
 
@@ -1432,6 +1482,108 @@ static bool jw_write_entry(JsonWriter *w, const VaultEntry *entry, bool trailing
     return ok;
 }
 
+static bool serialize_bitwarden_json_locked(sqlite3 *db,
+                                          const uint8_t dek[VAULT_KEY_LEN],
+                                          uint8_t **out_json,
+                                          size_t *out_len,
+                                          size_t *out_count,
+                                          char *err_buf,
+                                          size_t err_cap) {
+    *out_json = NULL;
+    *out_len = 0U;
+    if (out_count) {
+        *out_count = 0U;
+    }
+
+    VaultSummary *list = NULL;
+    size_t count = 0U;
+    if (!db_list_entries(db, dek, NULL, &list, &count)) {
+        transfer_int_set_err(err_buf, err_cap, "Failed to list vault entries.");
+        return false;
+    }
+
+    VaultEntry *entry = sodium_malloc(sizeof(*entry));
+    JsonWriter w;
+    if (!entry || !jw_init_locked(&w)) {
+        cpass_secret_free(entry);
+        jw_free_locked(&w);
+        if (list) {
+            crypto_wipe(list, count * sizeof(VaultSummary));
+            free(list);
+        }
+        transfer_int_set_err(err_buf, err_cap, "Out of locked memory.");
+        return false;
+    }
+
+    bool ok = jw_str(&w, "{\n  \"encrypted\": false,\n  \"folders\": [],\n  \"items\": [");
+    if (ok && count > 0U) {
+        ok = jw_str(&w, "\n");
+    }
+
+    for (size_t i = 0U; ok && i < count; i++) {
+        memset(entry, 0, sizeof(*entry));
+        if (!db_get_entry(db, dek, list[i].id, entry)) {
+            transfer_int_set_err(err_buf, err_cap, "Failed to decrypt entry during Bitwarden JSON export.");
+            ok = false;
+            break;
+        }
+        if (!jw_write_entry(&w, entry, i + 1U < count)) {
+            transfer_int_set_err(err_buf, err_cap, "Failed serializing Bitwarden JSON entries.");
+            ok = false;
+            break;
+        }
+        crypto_wipe(entry, sizeof(*entry));
+    }
+
+    if (ok) {
+        ok = jw_str(&w, (count > 0U) ? "  ]\n}\n" : "]\n}\n");
+        if (!ok) {
+            transfer_int_set_err(err_buf, err_cap, "Out of locked memory serializing Bitwarden JSON.");
+        }
+    }
+
+    cpass_secret_free(entry);
+    if (list) {
+        crypto_wipe(list, count * sizeof(VaultSummary));
+        free(list);
+    }
+
+    if (!ok) {
+        jw_free_locked(&w);
+        return false;
+    }
+
+    *out_json = w.buf;
+    *out_len = w.len;
+    if (out_count) {
+        *out_count = count;
+    }
+    return true;
+}
+
+static bool write_new_exclusive_file(const char *out_path,
+                                     const uint8_t *buf,
+                                     size_t len,
+                                     const char *fail_prefix,
+                                     char *err_buf,
+                                     size_t err_cap) {
+    int fd = -1;
+    if (!transfer_int_open_new_exclusive(out_path, err_buf, err_cap, &fd)) {
+        return false;
+    }
+    if (!transfer_int_write_all_fd(fd, buf, len)) {
+        transfer_int_set_err(err_buf, err_cap, "%s '%s': %s", fail_prefix, out_path, strerror(errno));
+#ifdef _WIN32
+        (void)_close(fd);
+#else
+        (void)close(fd);
+#endif
+        (void)remove(out_path);
+        return false;
+    }
+    return transfer_int_close_sync_fd(fd, out_path, err_buf, err_cap);
+}
+
 bool transfer_export_bitwarden_json(sqlite3 *db,
                                     const uint8_t dek[VAULT_KEY_LEN],
                                     const char *out_path,
@@ -1443,91 +1595,661 @@ bool transfer_export_bitwarden_json(sqlite3 *db,
         return false;
     }
     if (out_exported_count) {
-        *out_exported_count = 0;
+        *out_exported_count = 0U;
     }
 
-    VaultSummary *list = NULL;
-    size_t count = 0;
-    if (!db_list_entries(db, dek, NULL, &list, &count)) {
-        transfer_int_set_err(err_buf, err_cap, "Failed to list vault entries.");
+    uint8_t *json_buf = NULL;
+    size_t json_len = 0U;
+    size_t count = 0U;
+    if (!serialize_bitwarden_json_locked(db, dek, &json_buf, &json_len, &count, err_buf, err_cap)) {
         return false;
     }
 
-    VaultEntry *entry = sodium_malloc(sizeof(*entry));
-    uint8_t *wbuf = sodium_malloc(JSON_WRITER_CAP);
-    if (!entry || !wbuf) {
-        cpass_secret_free(entry);
-        cpass_secret_free(wbuf);
-        if (list) {
-            crypto_wipe(list, count * sizeof(VaultSummary));
-            free(list);
+    bool wr_ok = write_new_exclusive_file(out_path,
+                                          json_buf,
+                                          json_len,
+                                          "Failed writing Bitwarden JSON output",
+                                          err_buf,
+                                          err_cap);
+    cpass_secret_free(json_buf);
+
+    if (!wr_ok) {
+        return false;
+    }
+    if (out_exported_count) {
+        *out_exported_count = count;
+    }
+    return true;
+}
+
+/* ---------------- Bitwarden Password-Protected Encrypted JSON ---------------- */
+
+static BwJsonKind probe_bitwarden_json_buf(const uint8_t *buf,
+                                           size_t len,
+                                           char *err_buf,
+                                           size_t err_cap) {
+    if (len > BW_JSON_MAX_FILE_LEN || (len > 0U && !buf)) {
+        transfer_int_set_err(err_buf, err_cap, "Invalid Bitwarden JSON input buffer.");
+        return BW_JSON_INVALID;
+    }
+    if (len > 0U && memchr(buf, '\0', len) != NULL) {
+        transfer_int_set_err(err_buf, err_cap, "JSON file contains invalid NUL bytes.");
+        return BW_JSON_INVALID;
+    }
+
+    const uint8_t *raw = buf ? buf : (const uint8_t *)"";
+    size_t start_pos = (len >= 3U && raw[0] == 0xEFU && raw[1] == 0xBBU && raw[2] == 0xBFU) ? 3U : 0U;
+
+    JsonParser parser;
+    memset(&parser, 0, sizeof(parser));
+    parser.src = (const char *)raw;
+    parser.len = len;
+    parser.pos = start_pos;
+    parser.err_buf = err_buf;
+    parser.err_cap = err_cap;
+
+    bool has_encrypted = false;
+    bool encrypted_val = false;
+    bool pw_prot_val = false;
+    bool has_items = false;
+    char key_buf[64];
+
+    if (!jp_consume(&parser, '{')) {
+        jp_fail(&parser, "Expected top-level JSON object.");
+        return BW_JSON_INVALID;
+    }
+
+    if (!jp_consume(&parser, '}')) {
+        for (;;) {
+            if (!jp_parse_string(&parser, key_buf, sizeof(key_buf), true, NULL) ||
+                !jp_consume(&parser, ':')) {
+                if (!parser.has_err) {
+                    jp_fail(&parser, "Malformed top-level Bitwarden JSON object.");
+                }
+                return BW_JSON_INVALID;
+            }
+
+            if (strcmp(key_buf, "encrypted") == 0) {
+                if (!jp_parse_bool(&parser, &encrypted_val)) {
+                    return BW_JSON_INVALID;
+                }
+                has_encrypted = true;
+            } else if (strcmp(key_buf, "passwordProtected") == 0) {
+                char ch = '\0';
+                if (!jp_peek_char(&parser, &ch)) {
+                    jp_fail(&parser, "Unexpected end of JSON input.");
+                    return BW_JSON_INVALID;
+                }
+                if (ch == 'n') {
+                    if (!jp_parse_null(&parser)) {
+                        return BW_JSON_INVALID;
+                    }
+                    pw_prot_val = false;
+                } else if (!jp_parse_bool(&parser, &pw_prot_val)) {
+                    return BW_JSON_INVALID;
+                }
+            } else if (strcmp(key_buf, "items") == 0) {
+                char ch = '\0';
+                if (!jp_peek_char(&parser, &ch)) {
+                    jp_fail(&parser, "Unexpected end of JSON input.");
+                    return BW_JSON_INVALID;
+                }
+                if (ch == '[') {
+                    has_items = true;
+                }
+                if (!jp_skip_value(&parser, 1U)) {
+                    return BW_JSON_INVALID;
+                }
+            } else {
+                if (!jp_skip_value(&parser, 1U)) {
+                    return BW_JSON_INVALID;
+                }
+            }
+
+            if (jp_consume(&parser, ',')) {
+                continue;
+            }
+            if (jp_consume(&parser, '}')) {
+                break;
+            }
+            jp_fail(&parser, "Expected ',' or '}' in top-level Bitwarden JSON.");
+            return BW_JSON_INVALID;
         }
+    }
+
+    jp_skip_ws(&parser);
+    if (parser.pos != parser.len) {
+        jp_fail(&parser, "Unexpected trailing data after JSON root object.");
+        return BW_JSON_INVALID;
+    }
+
+    if (has_encrypted && encrypted_val) {
+        return pw_prot_val ? BW_JSON_PASSWORD_ENCRYPTED : BW_JSON_ACCOUNT_RESTRICTED;
+    }
+    if (!has_items) {
+        transfer_int_set_err(err_buf, err_cap, "Missing 'items' array in Bitwarden JSON.");
+        return BW_JSON_INVALID;
+    }
+    return BW_JSON_PLAINTEXT;
+}
+
+BwJsonKind transfer_probe_bitwarden_json_file(const char *in_path,
+                                              char *err_buf,
+                                              size_t err_cap) {
+    if (!in_path || in_path[0] == '\0') {
+        transfer_int_set_err(err_buf, err_cap, "Invalid input file path.");
+        return BW_JSON_INVALID;
+    }
+    uint8_t *raw = NULL;
+    size_t raw_len = 0U;
+    if (!transfer_int_read_file_locked(in_path, BW_JSON_MAX_FILE_LEN, &raw, &raw_len, err_buf, err_cap)) {
+        return BW_JSON_INVALID;
+    }
+    BwJsonKind kind = probe_bitwarden_json_buf(raw, raw_len, err_buf, err_cap);
+    cpass_secret_free(raw);
+    return kind;
+}
+
+static bool jp_parse_int_or_null(JsonParser *p, int *out_val, bool *out_is_null) {
+    char ch = '\0';
+    if (!jp_peek_char(p, &ch)) {
+        jp_fail(p, "Unexpected end of JSON input.");
+        return false;
+    }
+    if (ch == 'n') {
+        *out_is_null = true;
+        *out_val = 0;
+        return jp_parse_null(p);
+    }
+    char nbuf[JSON_NUM_BUF_CAP];
+    if (!jp_parse_number(p, nbuf, sizeof(nbuf))) {
+        return false;
+    }
+    if (!vault_parse_nonneg_int(nbuf, INT_MAX, out_val)) {
+        jp_fail(p, "Invalid integer KDF parameter in Bitwarden JSON.");
+        return false;
+    }
+    *out_is_null = false;
+    return true;
+}
+
+bool transfer_import_bitwarden_json_encrypted_buf(sqlite3 *db,
+                                                  const uint8_t dek[VAULT_KEY_LEN],
+                                                  const uint8_t *buf,
+                                                  size_t len,
+                                                  const char *backup_password,
+                                                  TransferStats *out_stats,
+                                                  char *err_buf,
+                                                  size_t err_cap) {
+    if (!db || !dek || !backup_password || !out_stats || (len > 0U && !buf)) {
+        transfer_int_set_err(err_buf, err_cap, "Invalid encrypted Bitwarden JSON import arguments.");
+        return false;
+    }
+    out_stats->imported = 0U;
+    out_stats->skipped = 0U;
+
+    if (len > BW_JSON_MAX_FILE_LEN) {
+        transfer_int_set_err(err_buf, err_cap, "Bitwarden JSON input is too large.");
+        return false;
+    }
+    if (len > 0U && memchr(buf, '\0', len) != NULL) {
+        transfer_int_set_err(err_buf, err_cap, "JSON file contains invalid NUL bytes.");
+        return false;
+    }
+
+    const uint8_t *raw = buf ? buf : (const uint8_t *)"";
+    size_t start_pos = (len >= 3U && raw[0] == 0xEFU && raw[1] == 0xBBU && raw[2] == 0xBFU) ? 3U : 0U;
+
+    JsonParser parser;
+    memset(&parser, 0, sizeof(parser));
+    parser.src = (const char *)raw;
+    parser.len = len;
+    parser.pos = start_pos;
+    parser.err_buf = err_buf;
+    parser.err_cap = err_cap;
+
+    bool has_enc = false;
+    bool enc_val = false;
+    bool has_pw_prot = false;
+    bool pw_prot_val = false;
+    bool has_salt = false;
+    bool has_kdf_type = false;
+    bool has_kdf_iter = false;
+    bool has_kdf_mem = false;
+    bool kdf_mem_null = true;
+    bool has_kdf_par = false;
+    bool kdf_par_null = true;
+    bool has_enc_validation = false;
+    bool has_data = false;
+
+    int kdf_type = -1;
+    int kdf_iter = 0;
+    int kdf_mem = 0;
+    int kdf_par = 0;
+    char key_buf[64];
+    char salt_str[257];
+    char enc_validation[513];
+    char *enc_data = NULL;
+    size_t enc_data_cap = 0U;
+    memset(salt_str, 0, sizeof(salt_str));
+    memset(enc_validation, 0, sizeof(enc_validation));
+
+    bool parse_ok = true;
+    if (!jp_consume(&parser, '{')) {
+        jp_fail(&parser, "Expected top-level JSON object.");
+        parse_ok = false;
+    } else if (!jp_consume(&parser, '}')) {
+        for (;;) {
+            if (!jp_parse_string(&parser, key_buf, sizeof(key_buf), true, NULL) ||
+                !jp_consume(&parser, ':')) {
+                if (!parser.has_err) {
+                    jp_fail(&parser, "Malformed encrypted Bitwarden JSON object.");
+                }
+                parse_ok = false;
+                break;
+            }
+
+            if (strcmp(key_buf, "encrypted") == 0) {
+                if (!jp_parse_bool(&parser, &enc_val)) {
+                    parse_ok = false;
+                    break;
+                }
+                has_enc = true;
+            } else if (strcmp(key_buf, "passwordProtected") == 0) {
+                char ch = '\0';
+                if (!jp_peek_char(&parser, &ch)) {
+                    jp_fail(&parser, "Unexpected end of JSON input.");
+                    parse_ok = false;
+                    break;
+                }
+                if (ch == 'n') {
+                    if (!jp_parse_null(&parser)) {
+                        parse_ok = false;
+                        break;
+                    }
+                    pw_prot_val = false;
+                } else if (!jp_parse_bool(&parser, &pw_prot_val)) {
+                    parse_ok = false;
+                    break;
+                }
+                has_pw_prot = true;
+            } else if (strcmp(key_buf, "salt") == 0) {
+                if (has_salt || !jp_parse_string(&parser, salt_str, sizeof(salt_str), false, NULL)) {
+                    if (!parser.has_err) {
+                        jp_fail(&parser, "Invalid or duplicate 'salt' in encrypted Bitwarden JSON.");
+                    }
+                    parse_ok = false;
+                    break;
+                }
+                has_salt = true;
+            } else if (strcmp(key_buf, "kdfType") == 0) {
+                bool is_null = false;
+                if (has_kdf_type || !jp_parse_int_or_null(&parser, &kdf_type, &is_null) || is_null) {
+                    if (!parser.has_err) {
+                        jp_fail(&parser, "Invalid 'kdfType' in encrypted Bitwarden JSON.");
+                    }
+                    parse_ok = false;
+                    break;
+                }
+                has_kdf_type = true;
+            } else if (strcmp(key_buf, "kdfIterations") == 0) {
+                bool is_null = false;
+                if (has_kdf_iter || !jp_parse_int_or_null(&parser, &kdf_iter, &is_null) || is_null) {
+                    if (!parser.has_err) {
+                        jp_fail(&parser, "Invalid 'kdfIterations' in encrypted Bitwarden JSON.");
+                    }
+                    parse_ok = false;
+                    break;
+                }
+                has_kdf_iter = true;
+            } else if (strcmp(key_buf, "kdfMemory") == 0) {
+                if (has_kdf_mem || !jp_parse_int_or_null(&parser, &kdf_mem, &kdf_mem_null)) {
+                    if (!parser.has_err) {
+                        jp_fail(&parser, "Invalid 'kdfMemory' in encrypted Bitwarden JSON.");
+                    }
+                    parse_ok = false;
+                    break;
+                }
+                has_kdf_mem = true;
+            } else if (strcmp(key_buf, "kdfParallelism") == 0) {
+                if (has_kdf_par || !jp_parse_int_or_null(&parser, &kdf_par, &kdf_par_null)) {
+                    if (!parser.has_err) {
+                        jp_fail(&parser, "Invalid 'kdfParallelism' in encrypted Bitwarden JSON.");
+                    }
+                    parse_ok = false;
+                    break;
+                }
+                has_kdf_par = true;
+            } else if (strcmp(key_buf, "encKeyValidation_DO_NOT_EDIT") == 0) {
+                if (has_enc_validation ||
+                    !jp_parse_string(&parser, enc_validation, sizeof(enc_validation), false, NULL)) {
+                    if (!parser.has_err) {
+                        jp_fail(&parser, "Invalid 'encKeyValidation_DO_NOT_EDIT' in encrypted Bitwarden JSON.");
+                    }
+                    parse_ok = false;
+                    break;
+                }
+                has_enc_validation = true;
+            } else if (strcmp(key_buf, "data") == 0) {
+                if (has_data) {
+                    jp_fail(&parser, "Duplicate 'data' field in encrypted Bitwarden JSON.");
+                    parse_ok = false;
+                    break;
+                }
+                size_t rem = (parser.len > parser.pos) ? (parser.len - parser.pos) : 0U;
+                enc_data_cap = rem + 1U;
+                enc_data = malloc(enc_data_cap);
+                if (!enc_data) {
+                    jp_fail(&parser, "Out of memory parsing encrypted Bitwarden JSON.");
+                    parse_ok = false;
+                    break;
+                }
+                if (!jp_parse_string(&parser, enc_data, enc_data_cap, false, NULL)) {
+                    parse_ok = false;
+                    break;
+                }
+                has_data = true;
+            } else {
+                if (!jp_skip_value(&parser, 1U)) {
+                    parse_ok = false;
+                    break;
+                }
+            }
+
+            if (jp_consume(&parser, ',')) {
+                continue;
+            }
+            if (jp_consume(&parser, '}')) {
+                break;
+            }
+            jp_fail(&parser, "Expected ',' or '}' in encrypted Bitwarden JSON.");
+            parse_ok = false;
+            break;
+        }
+    }
+
+    if (parse_ok) {
+        jp_skip_ws(&parser);
+        if (parser.pos != parser.len) {
+            jp_fail(&parser, "Unexpected trailing data after JSON root object.");
+            parse_ok = false;
+        }
+    }
+
+    bool ok = false;
+    uint8_t *enc_key = NULL;
+    uint8_t *mac_key = NULL;
+    uint8_t *pt_json = NULL;
+    size_t pt_json_len = 0U;
+
+    if (!parse_ok) {
+        goto cleanup;
+    }
+    if (!has_enc || !enc_val) {
+        transfer_int_set_err(err_buf, err_cap, "Bitwarden JSON is not encrypted.");
+        goto cleanup;
+    }
+    if (!has_pw_prot || !pw_prot_val) {
+        transfer_int_set_err(err_buf,
+                             err_cap,
+                             "Account-restricted Bitwarden encrypted JSON cannot be imported; export a Password-protected JSON from Vaultwarden/Bitwarden instead.");
+        goto cleanup;
+    }
+    if (!has_salt || salt_str[0] == '\0' || !has_kdf_type || !has_kdf_iter ||
+        !has_enc_validation || enc_validation[0] == '\0' ||
+        !has_data || !enc_data || enc_data[0] == '\0') {
+        transfer_int_set_err(err_buf, err_cap, "Encrypted Bitwarden JSON is missing required fields.");
+        goto cleanup;
+    }
+    if (kdf_type == BW_KDF_ARGON2ID &&
+        (!has_kdf_mem || kdf_mem_null || !has_kdf_par || kdf_par_null)) {
+        transfer_int_set_err(err_buf, err_cap, "Argon2id Bitwarden JSON is missing kdfMemory/kdfParallelism.");
+        goto cleanup;
+    }
+
+    BwKdfParams kdf;
+    kdf.kdf_type = kdf_type;
+    kdf.iterations = (uint32_t)kdf_iter;
+    kdf.memory_mib = (kdf_type == BW_KDF_ARGON2ID) ? (uint32_t)kdf_mem : 0U;
+    kdf.parallelism = (kdf_type == BW_KDF_ARGON2ID) ? (uint32_t)kdf_par : 0U;
+    if (!bw_kdf_params_valid(&kdf)) {
+        transfer_int_set_err(err_buf, err_cap, "Unsupported or out-of-bounds Bitwarden KDF parameters.");
+        goto cleanup;
+    }
+
+    enc_key = sodium_malloc(BW_KEY_LEN);
+    mac_key = sodium_malloc(BW_KEY_LEN);
+    if (!enc_key || !mac_key) {
+        transfer_int_set_err(err_buf, err_cap, "Out of locked memory.");
+        goto cleanup;
+    }
+
+    if (!bw_derive_keys(backup_password,
+                        strlen(backup_password),
+                        salt_str,
+                        strlen(salt_str),
+                        &kdf,
+                        enc_key,
+                        mac_key)) {
+        transfer_int_set_err(err_buf, err_cap, "Failed to derive Bitwarden backup encryption keys.");
+        goto cleanup;
+    }
+
+    uint8_t *val_pt = NULL;
+    size_t val_pt_len = 0U;
+    if (!bw_encstring_decrypt(enc_key,
+                              mac_key,
+                              enc_validation,
+                              strlen(enc_validation),
+                              &val_pt,
+                              &val_pt_len)) {
+        transfer_int_set_err(err_buf, err_cap, "Wrong Bitwarden backup password (key validation failed).");
+        goto cleanup;
+    }
+    cpass_secret_free(val_pt);
+
+    if (!bw_encstring_decrypt(enc_key,
+                              mac_key,
+                              enc_data,
+                              strlen(enc_data),
+                              &pt_json,
+                              &pt_json_len)) {
+        transfer_int_set_err(err_buf, err_cap, "Failed to decrypt Bitwarden backup data (corrupted payload).");
+        goto cleanup;
+    }
+
+    cpass_secret_free(enc_key);
+    enc_key = NULL;
+    cpass_secret_free(mac_key);
+    mac_key = NULL;
+    crypto_wipe(salt_str, sizeof(salt_str));
+    crypto_wipe(enc_validation, sizeof(enc_validation));
+    crypto_wipe(enc_data, enc_data_cap);
+    free(enc_data);
+    enc_data = NULL;
+
+    ok = transfer_import_bitwarden_json_buf(db, dek, pt_json, pt_json_len, out_stats, err_buf, err_cap);
+
+cleanup:
+    cpass_secret_free(pt_json);
+    cpass_secret_free(enc_key);
+    cpass_secret_free(mac_key);
+    crypto_wipe(salt_str, sizeof(salt_str));
+    crypto_wipe(enc_validation, sizeof(enc_validation));
+    if (enc_data) {
+        crypto_wipe(enc_data, enc_data_cap);
+        free(enc_data);
+    }
+    return ok;
+}
+
+bool transfer_import_bitwarden_json_encrypted(sqlite3 *db,
+                                              const uint8_t dek[VAULT_KEY_LEN],
+                                              const char *in_path,
+                                              const char *backup_password,
+                                              TransferStats *out_stats,
+                                              char *err_buf,
+                                              size_t err_cap) {
+    if (!db || !dek || !in_path || in_path[0] == '\0' || !backup_password || !out_stats) {
+        transfer_int_set_err(err_buf, err_cap, "Invalid encrypted Bitwarden JSON import arguments.");
+        return false;
+    }
+    out_stats->imported = 0U;
+    out_stats->skipped = 0U;
+
+    uint8_t *raw = NULL;
+    size_t raw_len = 0U;
+    if (!transfer_int_read_file_locked(in_path, BW_JSON_MAX_FILE_LEN, &raw, &raw_len, err_buf, err_cap)) {
+        return false;
+    }
+
+    bool ok = transfer_import_bitwarden_json_encrypted_buf(db,
+                                                         dek,
+                                                         raw,
+                                                         raw_len,
+                                                         backup_password,
+                                                         out_stats,
+                                                         err_buf,
+                                                         err_cap);
+    cpass_secret_free(raw);
+    return ok;
+}
+
+bool transfer_export_bitwarden_json_encrypted(sqlite3 *db,
+                                              const uint8_t dek[VAULT_KEY_LEN],
+                                              const char *out_path,
+                                              const char *backup_password,
+                                              size_t *out_exported_count,
+                                              char *err_buf,
+                                              size_t err_cap) {
+    if (!db || !dek || !out_path || out_path[0] == '\0' ||
+        !backup_password || backup_password[0] == '\0') {
+        transfer_int_set_err(err_buf, err_cap, "Invalid encrypted Bitwarden JSON export arguments.");
+        return false;
+    }
+    if (out_exported_count) {
+        *out_exported_count = 0U;
+    }
+
+    uint8_t *pt_json = NULL;
+    size_t pt_len = 0U;
+    size_t count = 0U;
+    if (!serialize_bitwarden_json_locked(db, dek, &pt_json, &pt_len, &count, err_buf, err_cap)) {
+        return false;
+    }
+
+    uint8_t salt_raw[16];
+    randombytes_buf(salt_raw, sizeof(salt_raw));
+    char salt_b64[32];
+    size_t salt_b64_len = 0U;
+    bool salt_ok = bw_b64_encode(salt_raw, sizeof(salt_raw), salt_b64, sizeof(salt_b64), &salt_b64_len);
+    crypto_wipe(salt_raw, sizeof(salt_raw));
+
+    uint8_t *enc_key = sodium_malloc(BW_KEY_LEN);
+    uint8_t *mac_key = sodium_malloc(BW_KEY_LEN);
+    if (!salt_ok || !enc_key || !mac_key) {
+        cpass_secret_free(enc_key);
+        cpass_secret_free(mac_key);
+        cpass_secret_free(pt_json);
+        crypto_wipe(salt_b64, sizeof(salt_b64));
         transfer_int_set_err(err_buf, err_cap, "Out of locked memory.");
         return false;
     }
 
-    int fd = -1;
-    if (!transfer_int_open_new_exclusive(out_path, err_buf, err_cap, &fd)) {
-        cpass_secret_free(entry);
-        cpass_secret_free(wbuf);
-        if (list) {
-            crypto_wipe(list, count * sizeof(VaultSummary));
-            free(list);
-        }
+    BwKdfParams params;
+    params.kdf_type = BW_KDF_ARGON2ID;
+    params.iterations = BW_EXPORT_ARGON2_ITER;
+    params.memory_mib = BW_EXPORT_ARGON2_MEM_MIB;
+    params.parallelism = BW_EXPORT_ARGON2_PAR;
+
+    char val_uuid[37];
+    generate_uuid_v4(val_uuid);
+    char *enc_validation = NULL;
+    size_t enc_validation_len = 0U;
+    char *enc_data = NULL;
+    size_t enc_data_len = 0U;
+
+    bool enc_ok = bw_derive_keys(backup_password,
+                                 strlen(backup_password),
+                                 salt_b64,
+                                 salt_b64_len,
+                                 &params,
+                                 enc_key,
+                                 mac_key) &&
+                  bw_encstring_encrypt(enc_key,
+                                       mac_key,
+                                       (const uint8_t *)val_uuid,
+                                       strlen(val_uuid),
+                                       &enc_validation,
+                                       &enc_validation_len) &&
+                  bw_encstring_encrypt(enc_key,
+                                       mac_key,
+                                       pt_json,
+                                       pt_len,
+                                       &enc_data,
+                                       &enc_data_len);
+
+    crypto_wipe(val_uuid, sizeof(val_uuid));
+    cpass_secret_free(pt_json);
+    cpass_secret_free(enc_key);
+    cpass_secret_free(mac_key);
+
+    if (!enc_ok) {
+        crypto_wipe(salt_b64, sizeof(salt_b64));
+        free(enc_validation);
+        free(enc_data);
+        transfer_int_set_err(err_buf, err_cap, "Failed to encrypt Bitwarden JSON backup.");
         return false;
     }
 
-    JsonWriter w = {fd, wbuf, JSON_WRITER_CAP, 0U, false};
-    bool ok = jw_str(&w, "{\n  \"encrypted\": false,\n  \"folders\": [],\n  \"items\": [");
-    if (ok && count > 0) {
-        ok = jw_str(&w, "\n");
-    }
-
-    for (size_t i = 0; ok && i < count; i++) {
-        memset(entry, 0, sizeof(*entry));
-        if (!db_get_entry(db, dek, list[i].id, entry)) {
-            transfer_int_set_err(err_buf, err_cap, "Failed to decrypt entry during Bitwarden JSON export.");
-            ok = false;
-            break;
-        }
-        if (!jw_write_entry(&w, entry, i + 1U < count)) {
-            transfer_int_set_err(err_buf, err_cap, "Failed writing Bitwarden JSON output '%s': %s",
-                                 out_path, strerror(errno));
-            ok = false;
-            break;
-        }
-        crypto_wipe(entry, sizeof(*entry));
-    }
-
-    if (ok) {
-        ok = jw_str(&w, (count > 0) ? "  ]\n}\n" : "]\n}\n") && jw_flush(&w);
-        if (!ok) {
-            transfer_int_set_err(err_buf, err_cap, "Failed writing Bitwarden JSON output '%s': %s",
-                                 out_path, strerror(errno));
+    JsonWriter env;
+    bool env_ok = false;
+    if (!jw_init_locked(&env)) {
+        transfer_int_set_err(err_buf, err_cap, "Out of locked memory.");
+    } else {
+        char kdf_hdr[256];
+        snprintf(kdf_hdr,
+                 sizeof(kdf_hdr),
+                 "  \"kdfType\": %d,\n  \"kdfIterations\": %u,\n  \"kdfMemory\": %u,\n  \"kdfParallelism\": %u,\n",
+                 BW_KDF_ARGON2ID,
+                 BW_EXPORT_ARGON2_ITER,
+                 BW_EXPORT_ARGON2_MEM_MIB,
+                 BW_EXPORT_ARGON2_PAR);
+        env_ok = jw_str(&env, "{\n  \"encrypted\": true,\n  \"passwordProtected\": true,\n") &&
+                 jw_str(&env, "  \"salt\": ") && jw_json_str(&env, salt_b64) && jw_str(&env, ",\n") &&
+                 jw_str(&env, kdf_hdr) &&
+                 jw_str(&env, "  \"encKeyValidation_DO_NOT_EDIT\": ") &&
+                 jw_json_str(&env, enc_validation) && jw_str(&env, ",\n") &&
+                 jw_str(&env, "  \"data\": ") && jw_json_str(&env, enc_data) && jw_str(&env, "\n}\n");
+        if (!env_ok) {
+            transfer_int_set_err(err_buf, err_cap, "Failed serializing encrypted Bitwarden JSON envelope.");
         }
     }
 
-    cpass_secret_free(entry);
-    cpass_secret_free(wbuf);
-    if (list) {
-        crypto_wipe(list, count * sizeof(VaultSummary));
-        free(list);
+    crypto_wipe(salt_b64, sizeof(salt_b64));
+    if (enc_validation) {
+        crypto_wipe(enc_validation, enc_validation_len);
+        free(enc_validation);
+    }
+    if (enc_data) {
+        crypto_wipe(enc_data, enc_data_len);
+        free(enc_data);
     }
 
-    if (!ok) {
-#ifdef _WIN32
-        (void)_close(fd);
-#else
-        (void)close(fd);
-#endif
-        (void)remove(out_path);
+    bool wr_ok = false;
+    if (env_ok) {
+        wr_ok = write_new_exclusive_file(out_path,
+                                         env.buf,
+                                         env.len,
+                                         "Failed writing encrypted Bitwarden JSON output",
+                                         err_buf,
+                                         err_cap);
+    }
+    jw_free_locked(&env);
+
+    if (!wr_ok) {
         return false;
     }
-
-    if (!transfer_int_close_sync_fd(fd, out_path, err_buf, err_cap)) {
-        return false;
-    }
-
     if (out_exported_count) {
         *out_exported_count = count;
     }

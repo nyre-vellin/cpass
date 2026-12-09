@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "bw_crypto.h"
 #include "clipboard.h"
 #include "crypto.h"
 #include "db.h"
@@ -1860,6 +1861,231 @@ static void test_bitwarden_json_passkey_roundtrip(void) {
     printf("PASS: test_bitwarden_json_passkey_roundtrip\n");
 }
 
+static void test_bitwarden_encrypted_json_roundtrip(void) {
+    char dir_tmpl[] = "/tmp/cpass_bwenc_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    ASSERT_TRUE(dir != NULL);
+
+    char enc_path[512];
+    char sym_path[512];
+    char tamper_path[512];
+    char acct_path[512];
+    char plain_path[512];
+    char pbkdf_path[512];
+    snprintf(enc_path, sizeof(enc_path), "%s/bw_enc.json", dir);
+    snprintf(sym_path, sizeof(sym_path), "%s/bw_sym.json", dir);
+    snprintf(tamper_path, sizeof(tamper_path), "%s/bw_tamper.json", dir);
+    snprintf(acct_path, sizeof(acct_path), "%s/bw_acct.json", dir);
+    snprintf(plain_path, sizeof(plain_path), "%s/bw_plain.json", dir);
+    snprintf(pbkdf_path, sizeof(pbkdf_path), "%s/bw_pbkdf2.json", dir);
+
+    sqlite3 *src_db = NULL;
+    ASSERT_TRUE(db_open(":memory:", &src_db));
+    uint8_t src_dek[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_init_vault(src_db, "bwenc-src-master", src_dek));
+
+    VaultEntry e1;
+    memset(&e1, 0, sizeof(e1));
+    snprintf(e1.title, sizeof(e1.title), "GitHub Encrypted");
+    snprintf(e1.username, sizeof(e1.username), "octocat");
+    snprintf(e1.url, sizeof(e1.url), "https://github.com");
+    snprintf(e1.password, sizeof(e1.password), "gh-enc-secret-pw");
+    snprintf(e1.notes, sizeof(e1.notes), "Recovery code ABC-123");
+    snprintf(e1.totp, sizeof(e1.totp), "JBSWY3DPEHPK3PXP");
+    e1.passkey.present = true;
+    snprintf(e1.passkey.credential_id, sizeof(e1.passkey.credential_id), "cred-enc-1");
+    snprintf(e1.passkey.key_type, sizeof(e1.passkey.key_type), "public-key");
+    snprintf(e1.passkey.key_algorithm, sizeof(e1.passkey.key_algorithm), "ECDSA");
+    snprintf(e1.passkey.key_curve, sizeof(e1.passkey.key_curve), "P-256");
+    snprintf(e1.passkey.key_value, sizeof(e1.passkey.key_value), "KEYVAL-ENC-P256-XYZ");
+    snprintf(e1.passkey.rp_id, sizeof(e1.passkey.rp_id), "github.com");
+    snprintf(e1.passkey.user_handle, sizeof(e1.passkey.user_handle), "dXNlci0x");
+    snprintf(e1.passkey.user_name, sizeof(e1.passkey.user_name), "octocat");
+    snprintf(e1.passkey.counter, sizeof(e1.passkey.counter), "7");
+    snprintf(e1.passkey.rp_name, sizeof(e1.passkey.rp_name), "GitHub");
+    snprintf(e1.passkey.user_display_name, sizeof(e1.passkey.user_display_name), "Octo Cat");
+    snprintf(e1.passkey.discoverable, sizeof(e1.passkey.discoverable), "true");
+    snprintf(e1.passkey.creation_date, sizeof(e1.passkey.creation_date), "2026-06-01T12:00:00Z");
+
+    VaultEntry e2;
+    memset(&e2, 0, sizeof(e2));
+    snprintf(e2.title, sizeof(e2.title), "Passkey Only Site");
+    e2.passkey.present = true;
+    snprintf(e2.passkey.credential_id, sizeof(e2.passkey.credential_id), "cred-enc-only");
+    snprintf(e2.passkey.key_type, sizeof(e2.passkey.key_type), "public-key");
+    snprintf(e2.passkey.key_algorithm, sizeof(e2.passkey.key_algorithm), "EdDSA");
+    snprintf(e2.passkey.key_curve, sizeof(e2.passkey.key_curve), "Ed25519");
+    snprintf(e2.passkey.key_value, sizeof(e2.passkey.key_value), "KEYVAL-ENC-ED25519-ONLY");
+    snprintf(e2.passkey.rp_id, sizeof(e2.passkey.rp_id), "passkey.example");
+    snprintf(e2.passkey.user_name, sizeof(e2.passkey.user_name), "alice@passkey.example");
+    snprintf(e2.passkey.counter, sizeof(e2.passkey.counter), "0");
+    snprintf(e2.passkey.discoverable, sizeof(e2.passkey.discoverable), "true");
+
+    ASSERT_TRUE(db_add_entry(src_db, src_dek, &e1, NULL));
+    ASSERT_TRUE(db_add_entry(src_db, src_dek, &e2, NULL));
+
+    /* Export password-protected encrypted Bitwarden JSON (Argon2id p=4, 64 MiB, t=3) */
+    size_t exported = 0U;
+    char err[256];
+    ASSERT_TRUE(transfer_export_bitwarden_json_encrypted(src_db,
+                                                         src_dek,
+                                                         enc_path,
+                                                         "BackupPass!2026",
+                                                         &exported,
+                                                         err,
+                                                         sizeof(err)));
+    ASSERT_TRUE(exported == 2U);
+
+    /* Verify 0600 permissions, O_EXCL / O_NOFOLLOW rejections, and zero plaintext exposure */
+    struct stat st;
+    ASSERT_TRUE(stat(enc_path, &st) == 0 && (st.st_mode & 0777) == 0600);
+    ASSERT_TRUE(!transfer_export_bitwarden_json_encrypted(src_db, src_dek, enc_path, "BackupPass!2026", &exported, err, sizeof(err)));
+    ASSERT_TRUE(symlink(enc_path, sym_path) == 0);
+    ASSERT_TRUE(!transfer_export_bitwarden_json_encrypted(src_db, src_dek, sym_path, "BackupPass!2026", &exported, err, sizeof(err)));
+
+    FILE *rf = fopen(enc_path, "rb");
+    ASSERT_TRUE(rf != NULL);
+    ASSERT_TRUE(fseek(rf, 0, SEEK_END) == 0);
+    long rsz = ftell(rf);
+    ASSERT_TRUE(rsz > 100 && rsz < 65536);
+    ASSERT_TRUE(fseek(rf, 0, SEEK_SET) == 0);
+    char *raw = malloc((size_t)rsz + 1U);
+    ASSERT_TRUE(raw != NULL);
+    ASSERT_TRUE(fread(raw, 1U, (size_t)rsz, rf) == (size_t)rsz);
+    fclose(rf);
+    raw[(size_t)rsz] = '\0';
+
+    ASSERT_TRUE(strstr(raw, "\"encrypted\": true") != NULL);
+    ASSERT_TRUE(strstr(raw, "\"passwordProtected\": true") != NULL);
+    ASSERT_TRUE(strstr(raw, "gh-enc-secret-pw") == NULL);
+    ASSERT_TRUE(strstr(raw, "KEYVAL-ENC-P256-XYZ") == NULL);
+    ASSERT_TRUE(strstr(raw, "KEYVAL-ENC-ED25519-ONLY") == NULL);
+    ASSERT_TRUE(strstr(raw, "JBSWY3DPEHPK3PXP") == NULL);
+
+    /* Probe classification checks */
+    ASSERT_TRUE(transfer_probe_bitwarden_json_file(enc_path, err, sizeof(err)) == BW_JSON_PASSWORD_ENCRYPTED);
+
+    const char plain_fixture[] = "{\"encrypted\": false, \"items\": []}";
+    write_raw_file(plain_path, plain_fixture, sizeof(plain_fixture) - 1U);
+    ASSERT_TRUE(transfer_probe_bitwarden_json_file(plain_path, err, sizeof(err)) == BW_JSON_PLAINTEXT);
+
+    const char acct_fixture[] = "{\"encrypted\": true, \"items\": []}";
+    write_raw_file(acct_path, acct_fixture, sizeof(acct_fixture) - 1U);
+    ASSERT_TRUE(transfer_probe_bitwarden_json_file(acct_path, err, sizeof(err)) == BW_JSON_ACCOUNT_RESTRICTED);
+
+    sqlite3 *dst_db = NULL;
+    ASSERT_TRUE(db_open(":memory:", &dst_db));
+    uint8_t dst_dek[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_init_vault(dst_db, "bwenc-dst-master", dst_dek));
+    TransferStats stats = {0U, 0U};
+
+    /* Account-restricted must fail with clear message */
+    ASSERT_TRUE(!transfer_import_bitwarden_json_encrypted(dst_db, dst_dek, acct_path, "BackupPass!2026", &stats, err, sizeof(err)));
+    ASSERT_TRUE(strstr(err, "Account-restricted Bitwarden encrypted JSON") != NULL);
+
+    /* Wrong password must fail cleanly on key validation */
+    ASSERT_TRUE(!transfer_import_bitwarden_json_encrypted(dst_db, dst_dek, enc_path, "WrongBackupPass!", &stats, err, sizeof(err)));
+    ASSERT_TRUE(strstr(err, "Wrong Bitwarden backup password") != NULL);
+
+    /* Tampering with data ciphertext/MAC must fail cleanly */
+    char *data_pos = strstr(raw, "\"data\": \"2.");
+    ASSERT_TRUE(data_pos != NULL);
+    char *tchar = data_pos + 11;
+    *tchar = (*tchar == 'A') ? 'B' : 'A';
+    write_raw_file(tamper_path, raw, (size_t)rsz);
+    free(raw);
+    ASSERT_TRUE(!transfer_import_bitwarden_json_encrypted(dst_db, dst_dek, tamper_path, "BackupPass!2026", &stats, err, sizeof(err)));
+
+    /* Round-trip decrypt/import into dst_db and assert byte-for-byte equality */
+    ASSERT_TRUE(transfer_import_bitwarden_json_encrypted(dst_db, dst_dek, enc_path, "BackupPass!2026", &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 2U && stats.skipped == 0U);
+
+    VaultSummary *src_list = NULL;
+    VaultSummary *dst_list = NULL;
+    size_t src_cnt = 0U, dst_cnt = 0U;
+    ASSERT_TRUE(db_list_entries(src_db, src_dek, NULL, &src_list, &src_cnt) && src_cnt == 2U);
+    ASSERT_TRUE(db_list_entries(dst_db, dst_dek, NULL, &dst_list, &dst_cnt) && dst_cnt == 2U);
+    for (size_t i = 0U; i < src_cnt; i++) {
+        VaultEntry se, de;
+        ASSERT_TRUE(db_get_entry(src_db, src_dek, src_list[i].id, &se));
+        ASSERT_TRUE(db_get_entry(dst_db, dst_dek, dst_list[i].id, &de));
+        assert_entries_byte_equal(&se, &de);
+        crypto_wipe(&se, sizeof(se));
+        crypto_wipe(&de, sizeof(de));
+    }
+    crypto_wipe(src_list, src_cnt * sizeof(VaultSummary));
+    free(src_list);
+    crypto_wipe(dst_list, dst_cnt * sizeof(VaultSummary));
+    free(dst_list);
+
+    /* Re-import skips exact duplicates */
+    ASSERT_TRUE(transfer_import_bitwarden_json_encrypted(dst_db, dst_dek, enc_path, "BackupPass!2026", &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 0U && stats.skipped == 2U);
+
+    /* PBKDF2 (kdfType=0, kdfMemory=null, kdfParallelism=null) synthetic import + session wrappers */
+    const char pbkdf_inner[] =
+        "{\"encrypted\":false,\"items\":[{\"type\":1,\"name\":\"PBKDF2 Entry\","
+        "\"login\":{\"username\":\"u0\",\"password\":\"pw0\",\"totp\":\"JBSWY3DPEHPK3PXP\","
+        "\"uris\":[{\"uri\":\"https://pbkdf2.example\"}],"
+        "\"fido2Credentials\":[{\"credentialId\":\"cid-0\",\"keyValue\":\"kv-0\",\"rpId\":\"pbkdf2.example\"}]}}]}";
+    BwKdfParams pb_params = {BW_KDF_PBKDF2_SHA256, 5000U, 0U, 0U};
+    const char *pb_salt = "user@pbkdf2.example";
+    const char *pb_pass = "Pbkdf2Master!99";
+    uint8_t pb_enc[BW_KEY_LEN], pb_mac[BW_KEY_LEN];
+    ASSERT_TRUE(bw_derive_keys(pb_pass, strlen(pb_pass), pb_salt, strlen(pb_salt), &pb_params, pb_enc, pb_mac));
+    char *pb_val = NULL, *pb_data = NULL;
+    ASSERT_TRUE(bw_encstring_encrypt(pb_enc, pb_mac, (const uint8_t *)"val-ok", 6U, &pb_val, NULL));
+    ASSERT_TRUE(bw_encstring_encrypt(pb_enc, pb_mac, (const uint8_t *)pbkdf_inner, sizeof(pbkdf_inner) - 1U, &pb_data, NULL));
+
+    char *pb_json = malloc(strlen(pb_val) + strlen(pb_data) + 512U);
+    ASSERT_TRUE(pb_json != NULL);
+    snprintf(pb_json,
+             strlen(pb_val) + strlen(pb_data) + 512U,
+             "{\"encrypted\":true,\"passwordProtected\":true,\"salt\":\"%s\","
+             "\"kdfType\":0,\"kdfIterations\":5000,\"kdfMemory\":null,\"kdfParallelism\":null,"
+             "\"encKeyValidation_DO_NOT_EDIT\":\"%s\",\"data\":\"%s\"}",
+             pb_salt,
+             pb_val,
+             pb_data);
+    write_raw_file(pbkdf_path, pb_json, strlen(pb_json));
+    free(pb_json);
+    free(pb_val);
+    free(pb_data);
+    crypto_wipe(pb_enc, sizeof(pb_enc));
+    crypto_wipe(pb_mac, sizeof(pb_mac));
+
+    CpassSession s;
+    session_init(&s, 60);
+    bool s_init = false;
+    ASSERT_TRUE(session_open(&s, ":memory:", &s_init) && !s_init);
+    ASSERT_TRUE(session_unlock_with_dek(&s, dst_dek));
+    ASSERT_TRUE(session_import_bitwarden_json_encrypted(&s, pbkdf_path, pb_pass, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
+
+    char sess_out[512];
+    snprintf(sess_out, sizeof(sess_out), "%s/bw_sess_enc.json", dir);
+    ASSERT_TRUE(session_export_bitwarden_json_encrypted(&s, sess_out, "SessExport!2026", &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 1U);
+    session_lock(&s);
+
+    crypto_wipe(&e1, sizeof(e1));
+    crypto_wipe(&e2, sizeof(e2));
+    unlink(sess_out);
+    unlink(pbkdf_path);
+    unlink(plain_path);
+    unlink(acct_path);
+    unlink(tamper_path);
+    unlink(sym_path);
+    unlink(enc_path);
+    rmdir(dir);
+
+    crypto_wipe(src_dek, sizeof(src_dek));
+    crypto_wipe(dst_dek, sizeof(dst_dek));
+    db_close(src_db);
+    db_close(dst_db);
+    printf("PASS: test_bitwarden_encrypted_json_roundtrip\n");
+}
+
 static void test_landlock_sandbox(void) {
     /* Parent-dir helper and CPASS_NO_SANDBOX=1 checks */
     char pbuf[256];
@@ -1978,6 +2204,7 @@ int main(void) {
     test_session_and_runtime();
     test_passkey_storage_and_backup();
     test_bitwarden_json_passkey_roundtrip();
+    test_bitwarden_encrypted_json_roundtrip();
     test_landlock_sandbox();
     printf("ALL TESTS PASSED\n");
     return 0;

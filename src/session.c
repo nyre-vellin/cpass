@@ -417,3 +417,43 @@ bool session_export_bitwarden_json(CpassSession *s,
     session_touch(s);
     return ok;
 }
+
+bool session_import_bitwarden_json_encrypted(CpassSession *s,
+                                             const char *in_path,
+                                             const char *backup_password,
+                                             TransferStats *out_stats,
+                                             char *err_buf,
+                                             size_t err_cap) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = transfer_import_bitwarden_json_encrypted(s->db,
+                                                       s->dek,
+                                                       in_path,
+                                                       backup_password,
+                                                       out_stats,
+                                                       err_buf,
+                                                       err_cap);
+    session_touch(s);
+    return ok;
+}
+
+bool session_export_bitwarden_json_encrypted(CpassSession *s,
+                                             const char *out_path,
+                                             const char *backup_password,
+                                             size_t *out_exported_count,
+                                             char *err_buf,
+                                             size_t err_cap) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = transfer_export_bitwarden_json_encrypted(s->db,
+                                                       s->dek,
+                                                       out_path,
+                                                       backup_password,
+                                                       out_exported_count,
+                                                       err_buf,
+                                                       err_cap);
+    session_touch(s);
+    return ok;
+}
