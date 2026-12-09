@@ -25,7 +25,7 @@ LDLIBS      := -lsqlite3 -lsodium
 REL_LDFLAGS := -pie -Wl,-z,relro,-z,now $(LTO_LDFLAGS) $(LDLIBS)
 DBG_LDFLAGS := -fsanitize=address,undefined $(LDLIBS)
 
-LIB_SRCS    := src/crypto.c src/bw_crypto.c src/db.c src/clipboard.c src/vault.c src/totp.c src/transfer.c src/transfer_json.c src/runtime.c src/sandbox.c src/session.c src/agent_client.c
+LIB_SRCS    := src/crypto.c src/bw_crypto.c src/proton_crypto.c src/zip_mini.c src/db.c src/clipboard.c src/vault.c src/totp.c src/transfer.c src/transfer_json.c src/transfer_proton.c src/runtime.c src/sandbox.c src/session.c src/agent_client.c
 LIB_OBJS    := $(patsubst src/%.c,build/lib/%.o,$(LIB_SRCS))
 LIB_DEPS    := $(LIB_OBJS:.o=.d)
 
@@ -54,6 +54,10 @@ TEST_BW_CRYPTO_SRC := tests/test_bw_crypto.c
 TEST_BW_CRYPTO_OBJ := build/test/test_bw_crypto.o
 TEST_BW_CRYPTO_DEP := build/test/test_bw_crypto.d
 
+TEST_PROTON_CRYPTO_SRC := tests/test_proton_crypto.c
+TEST_PROTON_CRYPTO_OBJ := build/test/test_proton_crypto.o
+TEST_PROTON_CRYPTO_DEP := build/test/test_proton_crypto.d
+
 TUI_SRCS     := tui/term.c tui/tui_util.c tui/tui_main.c
 TUI_OBJS     := $(patsubst tui/%.c,build/tui/%.o,$(TUI_SRCS))
 TUI_DEPS     := $(TUI_OBJS:.o=.d)
@@ -77,7 +81,8 @@ DBG_AGENT_TARGET  := cpass-agent-debug
 TEST_TARGET           := build/test/test_vault
 TEST_TUI_TARGET       := build/test/test_tui
 TEST_AGENT_TARGET     := build/test/test_agent
-TEST_BW_CRYPTO_TARGET := build/test/test_bw_crypto
+TEST_BW_CRYPTO_TARGET     := build/test/test_bw_crypto
+TEST_PROTON_CRYPTO_TARGET := build/test/test_proton_crypto
 
 PREFIX      ?= $(HOME)/.local
 BINDIR      := $(DESTDIR)$(PREFIX)/bin
@@ -88,10 +93,10 @@ FUZZ_CFLAGS     := -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Iinc
 FUZZ_LIB_CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -MMD -MP -Iinclude -Itui -g -O1 -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer
 FUZZ_LIB_OBJS   := $(patsubst src/%.c,build/fuzz/lib/%.o,$(LIB_SRCS)) build/fuzz/lib/term.o build/fuzz/lib/tui_util.o
 FUZZ_LIB_DEPS   := $(FUZZ_LIB_OBJS:.o=.d)
-FUZZ_TARGET_SRCS := fuzz/fuzz_totp.c fuzz/fuzz_tui.c fuzz/fuzz_bw_json.c fuzz/fuzz_csv.c fuzz/fuzz_cpass_backup.c fuzz/fuzz_bw_enc.c
+FUZZ_TARGET_SRCS := fuzz/fuzz_totp.c fuzz/fuzz_tui.c fuzz/fuzz_bw_json.c fuzz/fuzz_csv.c fuzz/fuzz_cpass_backup.c fuzz/fuzz_bw_enc.c fuzz/fuzz_proton.c
 FUZZ_TARGETS    := $(patsubst fuzz/%.c,build/fuzz/%,$(FUZZ_TARGET_SRCS))
 
-.PHONY: all lib debug test test-tui test-agent test-bw-crypto tui tui-debug agent agent-debug fuzz fuzz-smoke install install-tui install-agent uninstall clean
+.PHONY: all lib debug test test-tui test-agent test-bw-crypto test-proton-crypto tui tui-debug agent agent-debug fuzz fuzz-smoke install install-tui install-agent uninstall clean
 
 all: $(TARGET)
 
@@ -130,11 +135,12 @@ build/debug/lib/%.o: src/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(DBG_CFLAGS) -c $< -o $@
 
-test: $(TEST_TARGET) $(TEST_TUI_TARGET) $(TEST_AGENT_TARGET) $(TEST_BW_CRYPTO_TARGET) $(DBG_TARGET) $(DBG_AGENT_TARGET)
+test: $(TEST_TARGET) $(TEST_TUI_TARGET) $(TEST_AGENT_TARGET) $(TEST_BW_CRYPTO_TARGET) $(TEST_PROTON_CRYPTO_TARGET) $(DBG_TARGET) $(DBG_AGENT_TARGET)
 	./$(TEST_TARGET)
 	./$(TEST_TUI_TARGET)
 	./$(TEST_AGENT_TARGET)
 	./$(TEST_BW_CRYPTO_TARGET)
+	./$(TEST_PROTON_CRYPTO_TARGET)
 
 test-tui: $(TEST_TUI_TARGET)
 	./$(TEST_TUI_TARGET)
@@ -144,6 +150,9 @@ test-agent: $(TEST_AGENT_TARGET) $(DBG_TARGET) $(DBG_AGENT_TARGET)
 
 test-bw-crypto: $(TEST_BW_CRYPTO_TARGET)
 	./$(TEST_BW_CRYPTO_TARGET)
+
+test-proton-crypto: $(TEST_PROTON_CRYPTO_TARGET)
+	./$(TEST_PROTON_CRYPTO_TARGET)
 
 $(TEST_TARGET): $(TEST_OBJ) $(DBG_LIB_TARGET)
 	@mkdir -p $(dir $@)
@@ -174,6 +183,14 @@ $(TEST_BW_CRYPTO_TARGET): $(TEST_BW_CRYPTO_OBJ) $(DBG_LIB_TARGET)
 	$(CC) -o $@ $(TEST_BW_CRYPTO_OBJ) $(DBG_LIB_TARGET) $(DBG_LDFLAGS)
 
 build/test/test_bw_crypto.o: $(TEST_BW_CRYPTO_SRC)
+	@mkdir -p $(dir $@)
+	$(CC) $(DBG_CFLAGS) -c $< -o $@
+
+$(TEST_PROTON_CRYPTO_TARGET): $(TEST_PROTON_CRYPTO_OBJ) $(DBG_LIB_TARGET)
+	@mkdir -p $(dir $@)
+	$(CC) -o $@ $(TEST_PROTON_CRYPTO_OBJ) $(DBG_LIB_TARGET) $(DBG_LDFLAGS)
+
+build/test/test_proton_crypto.o: $(TEST_PROTON_CRYPTO_SRC)
 	@mkdir -p $(dir $@)
 	$(CC) $(DBG_CFLAGS) -c $< -o $@
 
@@ -216,13 +233,14 @@ build/debug/agent/agent_main.o: $(AGENT_SRC)
 fuzz: $(FUZZ_TARGETS)
 
 fuzz-smoke: $(FUZZ_TARGETS)
-	@mkdir -p build/fuzz/work/totp build/fuzz/work/tui build/fuzz/work/bw_json build/fuzz/work/csv build/fuzz/work/cpass_backup build/fuzz/work/bw_enc
+	@mkdir -p build/fuzz/work/totp build/fuzz/work/tui build/fuzz/work/bw_json build/fuzz/work/csv build/fuzz/work/cpass_backup build/fuzz/work/bw_enc build/fuzz/work/proton
 	./build/fuzz/fuzz_totp build/fuzz/work/totp fuzz/corpus/totp -artifact_prefix=build/fuzz/work/totp/ -max_total_time=$(FUZZ_TIME) -max_len=16384
 	./build/fuzz/fuzz_tui build/fuzz/work/tui fuzz/corpus/tui -artifact_prefix=build/fuzz/work/tui/ -max_total_time=$(FUZZ_TIME) -max_len=16384
 	./build/fuzz/fuzz_bw_json build/fuzz/work/bw_json fuzz/corpus/bw_json -artifact_prefix=build/fuzz/work/bw_json/ -max_total_time=$(FUZZ_TIME) -max_len=16384
 	./build/fuzz/fuzz_csv build/fuzz/work/csv fuzz/corpus/csv -artifact_prefix=build/fuzz/work/csv/ -max_total_time=$(FUZZ_TIME) -max_len=16384
 	./build/fuzz/fuzz_cpass_backup build/fuzz/work/cpass_backup fuzz/corpus/cpass_backup -artifact_prefix=build/fuzz/work/cpass_backup/ -max_total_time=$(FUZZ_TIME) -max_len=16384
 	./build/fuzz/fuzz_bw_enc build/fuzz/work/bw_enc fuzz/corpus/bw_enc -artifact_prefix=build/fuzz/work/bw_enc/ -max_total_time=$(FUZZ_TIME) -max_len=16384
+	./build/fuzz/fuzz_proton build/fuzz/work/proton fuzz/corpus/proton -artifact_prefix=build/fuzz/work/proton/ -max_total_time=$(FUZZ_TIME) -max_len=16384
 
 build/fuzz/lib/%.o: src/%.c
 	@mkdir -p $(dir $@)
@@ -259,4 +277,4 @@ clean:
 	rm -f $(MAIN_OBJ) $(MAIN_DEP) $(TARGET) $(DBG_TARGET) $(TUI_TARGET) $(DBG_TUI_TARGET) $(AGENT_TARGET) $(DBG_AGENT_TARGET)
 	rm -rf build
 
--include $(MAIN_DEP) $(LIB_DEPS) $(DBG_MAIN_DEP) $(DBG_LIB_DEPS) $(TEST_DEP) $(TEST_TUI_DEP) $(TEST_AGENT_DEP) $(TEST_BW_CRYPTO_DEP) $(TUI_DEPS) $(DBG_TUI_DEPS) $(AGENT_DEP) $(DBG_AGENT_DEP) $(FUZZ_LIB_DEPS)
+-include $(MAIN_DEP) $(LIB_DEPS) $(DBG_MAIN_DEP) $(DBG_LIB_DEPS) $(TEST_DEP) $(TEST_TUI_DEP) $(TEST_AGENT_DEP) $(TEST_BW_CRYPTO_DEP) $(TEST_PROTON_CRYPTO_DEP) $(TUI_DEPS) $(DBG_TUI_DEPS) $(AGENT_DEP) $(DBG_AGENT_DEP) $(FUZZ_LIB_DEPS)

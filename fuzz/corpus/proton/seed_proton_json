@@ -1,0 +1,1 @@
+{"encrypted":false,"version":"1.45.0","vaults":{"v1":{"name":"Personal","items":[{"state":1,"data":{"type":"login","metadata":{"name":"Example","note":"n"},"content":{"itemEmail":"u@example.com","itemUsername":"","password":"pw","urls":["https://example.com"],"totpUri":"JBSWY3DPEHPK3PXP","passkeys":[]}}}]}}}

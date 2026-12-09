@@ -4,12 +4,14 @@
 #include "clipboard.h"
 #include "crypto.h"
 #include "db.h"
+#include "proton_crypto.h"
 #include "runtime.h"
 #include "sandbox.h"
 #include "session.h"
 #include "totp.h"
 #include "transfer.h"
 #include "vault.h"
+#include "zip_mini.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -2189,6 +2191,343 @@ static void test_landlock_sandbox(void) {
     printf("PASS: test_landlock_sandbox\n");
 }
 
+static void test_proton_pass_and_cross_platform_bridge(void) {
+    char dir_tmpl[] = "/tmp/cpass_proton_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    ASSERT_TRUE(dir != NULL);
+
+    char bw_in[512];
+    char bw_enc_probe[512];
+    char proton_zip[512];
+    char proton_sym[512];
+    char bw_out[512];
+    char proton_in_json[512];
+    char proton_out_json[512];
+    char sess_zip[512];
+    char sess_json[512];
+
+    snprintf(bw_in, sizeof(bw_in), "%s/bw_in.json", dir);
+    snprintf(bw_enc_probe, sizeof(bw_enc_probe), "%s/bw_enc_probe.json", dir);
+    snprintf(proton_zip, sizeof(proton_zip), "%s/proton_export.zip", dir);
+    snprintf(proton_sym, sizeof(proton_sym), "%s/proton_sym.zip", dir);
+    snprintf(bw_out, sizeof(bw_out), "%s/bw_out.json", dir);
+    snprintf(proton_in_json, sizeof(proton_in_json), "%s/proton_live.json", dir);
+    snprintf(proton_out_json, sizeof(proton_out_json), "%s/proton_out.json", dir);
+    snprintf(sess_zip, sizeof(sess_zip), "%s/sess_proton.zip", dir);
+    snprintf(sess_json, sizeof(sess_json), "%s/sess_proton.json", dir);
+
+    /* 1. Bitwarden -> cpass -> Proton Pass ZIP -> cpass -> Bitwarden round-trip */
+    static const char BW_P256_FIXTURE[] =
+        "{\n"
+        "  \"encrypted\": false,\n"
+        "  \"items\": [\n"
+        "    {\n"
+        "      \"type\": 1,\n"
+        "      \"name\": \"GitHub Cross\",\n"
+        "      \"notes\": \"Cross-platform note\",\n"
+        "      \"login\": {\n"
+        "        \"username\": \"octocat@github.com\",\n"
+        "        \"password\": \"gh-cross-secret-pw\",\n"
+        "        \"totp\": \"JBSWY3DPEHPK3PXP\",\n"
+        "        \"uris\": [{\"uri\": \"https://github.com\"}],\n"
+        "        \"fido2Credentials\": [\n"
+        "          {\n"
+        "            \"credentialId\": \"f47ac10b-58cc-4372-a567-0e02b2c3d479\",\n"
+        "            \"keyType\": \"public-key\",\n"
+        "            \"keyAlgorithm\": \"ECDSA\",\n"
+        "            \"keyCurve\": \"P-256\",\n"
+        "            \"keyValue\": \"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgya+p2EW6dRZrXCFXZ7HWk05Qw9s26JsSe4piKxIPZyGhRANCAARg/tS6JVqdMclh63TGNW1owEm4kjth+mzmaWIuYPKftnkD/hAIuLyZpBrp6VYovGTy8bIMLX6fUXejwpTURiKZ\",\n"
+        "            \"rpId\": \"github.com\",\n"
+        "            \"userHandle\": \"dXNlcl8xMjM\",\n"
+        "            \"userName\": \"octocat\",\n"
+        "            \"counter\": \"7\",\n"
+        "            \"rpName\": \"GitHub\",\n"
+        "            \"userDisplayName\": \"Octo Cat\",\n"
+        "            \"discoverable\": \"true\",\n"
+        "            \"creationDate\": \"2026-06-01T12:00:00Z\"\n"
+        "          }\n"
+        "        ]\n"
+        "      }\n"
+        "    }\n"
+        "  ]\n"
+        "}\n";
+    write_raw_file(bw_in, BW_P256_FIXTURE, sizeof(BW_P256_FIXTURE) - 1U);
+
+    char err[256];
+    ASSERT_TRUE(transfer_probe_json_file(bw_in, err, sizeof(err)) == JSON_FMT_BITWARDEN_PLAINTEXT);
+
+    static const char BW_ENC_PROBE[] =
+        "{\"encrypted\": true, \"passwordProtected\": true, \"items\": []}";
+    write_raw_file(bw_enc_probe, BW_ENC_PROBE, sizeof(BW_ENC_PROBE) - 1U);
+    ASSERT_TRUE(transfer_probe_json_file(bw_enc_probe, err, sizeof(err)) == JSON_FMT_BITWARDEN_ENCRYPTED);
+
+    sqlite3 *db1 = NULL, *db2 = NULL, *db3 = NULL;
+    uint8_t dek1[VAULT_KEY_LEN], dek2[VAULT_KEY_LEN], dek3[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_open(":memory:", &db1) && db_init_vault(db1, "pw1-master", dek1));
+    ASSERT_TRUE(db_open(":memory:", &db2) && db_init_vault(db2, "pw2-master", dek2));
+    ASSERT_TRUE(db_open(":memory:", &db3) && db_init_vault(db3, "pw3-master", dek3));
+
+    TransferStats stats = {0U, 0U};
+    ASSERT_TRUE(transfer_import_bitwarden_json(db1, dek1, bw_in, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
+
+    size_t exported = 0U;
+    ASSERT_TRUE(transfer_export_proton_zip(db1, dek1, proton_zip, &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 1U);
+
+    struct stat st;
+    ASSERT_TRUE(stat(proton_zip, &st) == 0 && (st.st_mode & 0777) == 0600);
+    ASSERT_TRUE(!transfer_export_proton_zip(db1, dek1, proton_zip, &exported, err, sizeof(err)));
+    ASSERT_TRUE(symlink(proton_zip, proton_sym) == 0);
+    ASSERT_TRUE(!transfer_export_proton_zip(db1, dek1, proton_sym, &exported, err, sizeof(err)));
+
+    /* Inspect ZIP contents directly */
+    FILE *zf = fopen(proton_zip, "rb");
+    ASSERT_TRUE(zf != NULL);
+    ASSERT_TRUE(fseek(zf, 0, SEEK_END) == 0);
+    long zsz = ftell(zf);
+    ASSERT_TRUE(zsz > 100 && zsz < 65536);
+    ASSERT_TRUE(fseek(zf, 0, SEEK_SET) == 0);
+    uint8_t *zbuf = malloc((size_t)zsz);
+    ASSERT_TRUE(zbuf != NULL);
+    ASSERT_TRUE(fread(zbuf, 1U, (size_t)zsz, zf) == (size_t)zsz);
+    fclose(zf);
+
+    uint8_t *extracted = NULL;
+    size_t extracted_len = 0U;
+    ASSERT_TRUE(zip_extract_file_locked(zbuf,
+                                        (size_t)zsz,
+                                        "Proton Pass/data.json",
+                                        &extracted,
+                                        &extracted_len,
+                                        err,
+                                        sizeof(err)));
+    free(zbuf);
+    ASSERT_TRUE(strstr((const char *)extracted, "\"version\": \"1.45.0\"") != NULL);
+    ASSERT_TRUE(strstr((const char *)extracted, "\"contentFormatVersion\": 8") != NULL);
+    cpass_secret_free(extracted);
+
+    ASSERT_TRUE(transfer_import_proton_zip(db2, dek2, proton_zip, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
+
+    ASSERT_TRUE(transfer_export_bitwarden_json(db2, dek2, bw_out, &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 1U);
+
+    ASSERT_TRUE(transfer_import_bitwarden_json(db3, dek3, bw_out, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
+
+    VaultSummary *l1 = NULL, *l2 = NULL, *l3 = NULL;
+    size_t c1 = 0U, c2 = 0U, c3 = 0U;
+    ASSERT_TRUE(db_list_entries(db1, dek1, NULL, &l1, &c1) && c1 == 1U);
+    ASSERT_TRUE(db_list_entries(db2, dek2, NULL, &l2, &c2) && c2 == 1U);
+    ASSERT_TRUE(db_list_entries(db3, dek3, NULL, &l3, &c3) && c3 == 1U);
+
+    VaultEntry e1, e2, e3;
+    ASSERT_TRUE(db_get_entry(db1, dek1, l1[0].id, &e1));
+    ASSERT_TRUE(db_get_entry(db2, dek2, l2[0].id, &e2));
+    ASSERT_TRUE(db_get_entry(db3, dek3, l3[0].id, &e3));
+
+    ASSERT_TRUE(strcmp(e1.title, e2.title) == 0 && strcmp(e2.title, e3.title) == 0);
+    ASSERT_TRUE(strcmp(e1.username, e2.username) == 0 && strcmp(e2.username, e3.username) == 0);
+    ASSERT_TRUE(strcmp(e1.url, e2.url) == 0 && strcmp(e2.url, e3.url) == 0);
+    ASSERT_TRUE(strcmp(e1.password, e2.password) == 0 && strcmp(e2.password, e3.password) == 0);
+    ASSERT_TRUE(strcmp(e1.notes, e2.notes) == 0 && strcmp(e2.notes, e3.notes) == 0);
+    ASSERT_TRUE(strcmp(e1.totp, e2.totp) == 0 && strcmp(e2.totp, e3.totp) == 0);
+    ASSERT_TRUE(e1.passkey.present && e2.passkey.present && e3.passkey.present);
+    ASSERT_TRUE(strcmp(e1.passkey.rp_id, e3.passkey.rp_id) == 0);
+    ASSERT_TRUE(strcmp(e1.passkey.user_name, e3.passkey.user_name) == 0);
+    ASSERT_TRUE(strcmp(e1.passkey.credential_id, e3.passkey.credential_id) == 0);
+    ASSERT_TRUE(strcmp(e1.passkey.user_handle, e3.passkey.user_handle) == 0);
+    ASSERT_TRUE(strcmp(e1.passkey.counter, e3.passkey.counter) == 0);
+
+    ProtonRawKey rk1, rk2, rk3;
+    ASSERT_TRUE(proton_pkcs8_decode(e1.passkey.key_value, &rk1));
+    ASSERT_TRUE(proton_pkcs8_decode(e2.passkey.key_value, &rk2));
+    ASSERT_TRUE(proton_pkcs8_decode(e3.passkey.key_value, &rk3));
+    ASSERT_TRUE(rk1.alg == PROTON_KEY_P256 && rk2.alg == PROTON_KEY_P256 && rk3.alg == PROTON_KEY_P256);
+    ASSERT_TRUE(memcmp(rk1.d, rk2.d, 32U) == 0 && memcmp(rk2.d, rk3.d, 32U) == 0);
+    ASSERT_TRUE(memcmp(rk1.x, rk2.x, 32U) == 0 && memcmp(rk2.x, rk3.x, 32U) == 0);
+    ASSERT_TRUE(memcmp(rk1.y, rk2.y, 32U) == 0 && memcmp(rk2.y, rk3.y, 32U) == 0);
+
+    crypto_wipe(&rk1, sizeof(rk1));
+    crypto_wipe(&rk2, sizeof(rk2));
+    crypto_wipe(&rk3, sizeof(rk3));
+    crypto_wipe(&e1, sizeof(e1));
+    crypto_wipe(&e2, sizeof(e2));
+    crypto_wipe(&e3, sizeof(e3));
+    crypto_wipe(l1, c1 * sizeof(VaultSummary));
+    free(l1);
+    crypto_wipe(l2, c2 * sizeof(VaultSummary));
+    free(l2);
+    crypto_wipe(l3, c3 * sizeof(VaultSummary));
+    free(l3);
+
+    /* 2. Real Proton Pass v1.45.0 JSON -> cpass -> Proton Pass ZIP -> cpass round-trip */
+    static const char PROTON_LIVE_FIXTURE[] =
+        "{\n"
+        "  \"encrypted\": false,\n"
+        "  \"userId\": \"dGVzdC11c2Vy\",\n"
+        "  \"version\": \"1.45.0\",\n"
+        "  \"vaults\": {\n"
+        "    \"c2hhcmUx\": {\n"
+        "      \"name\": \"Personal\",\n"
+        "      \"items\": [\n"
+        "        {\n"
+        "          \"itemId\": \"aXRlbTE=\",\n"
+        "          \"state\": 1,\n"
+        "          \"contentFormatVersion\": 8,\n"
+        "          \"data\": {\n"
+        "            \"type\": \"login\",\n"
+        "            \"metadata\": {\"name\": \"WebAuthn Demo\", \"note\": \"Live v1.45.0 sample\"},\n"
+        "            \"content\": {\n"
+        "              \"itemEmail\": \"\",\n"
+        "              \"itemUsername\": \"cpass_test\",\n"
+        "              \"password\": \"\",\n"
+        "              \"urls\": [\"https://webauthn.io\"],\n"
+        "              \"totpUri\": \"otpauth://totp/webauthn.io:cpass_test?secret=JBSWY3DPEHPK3PXP&issuer=webauthn.io\",\n"
+        "              \"passkeys\": [\n"
+        "                {\n"
+        "                  \"keyId\": \"jvy05hjQKKmYNmGCDpIyXQ\",\n"
+        "                  \"content\": \"gqFj3AGIzIjMo2tlecyGzKNrdHnMgsyhdMymYXNzaWduzKFjzKNPS1DMo2tpZMyQzKNhbGfMgsyhdMymYXNzaWduzKFjzKVFZERTQcyka29wc8yQzKNiaXbMkMyjcGFyzJPMksyCzKF0zKNpbnTMoWPM/8yCzKF0zKNpbnTMoWPMgcylaW5uZXLM3AAQBgAAAAAAAAAAAAAAAAAAAMySzILMoXTMo2ludMyhY8z+zILMoXTMpWJ5dGVzzKFjzNwAIHnMzMz1zMzM/1wdaszMzIDMzMzUzMzMz2LMzMzQzMzMrhYyNDHMzMzhzMzM3THMzMyyzMzM0czMzJDMzMzgzMzMkXtLVzhZzMzM4GfMzMyszJLMgsyhdMyjaW50zKFjzPzMgsyhdMylYnl0ZXPMoWPM3AAgzMzMs8zMzOfMzMzHHMzMzNFvG8zMzNTMzMyCG1TMzMzBzMzM8MzMzKYyzMzMxszMzIYtzMzMt8zMzILMzMzkXDc/GMzMzKU/zMzMlczMzLzMzMz6zMzMohrMo2NpZMzcABDMzMyOzMzM/MzMzLTMzMzmGMzMzNAozMzMqczMzJg2YczMzIIOzMzMkjJdzKNyaWTMq3dlYmF1dGhuLmlvzKN1aGTM3AAVd2ViYXV0aG5pby1jcGFzc190ZXN0zKNjbnTMwMyjZXh0zIHMq2htYWNfc2VjcmV0zMDMo3VkbsyqY3Bhc3NfdGVzdMyidW7MqmNwYXNzX3Rlc3ShdgE=\",\n"
+        "                  \"domain\": \"webauthn.io\",\n"
+        "                  \"rpId\": \"webauthn.io\",\n"
+        "                  \"rpName\": \"WebAuthn.io\",\n"
+        "                  \"userName\": \"cpass_test\",\n"
+        "                  \"userDisplayName\": \"cpass_test\",\n"
+        "                  \"createTime\": 1733745000,\n"
+        "                  \"credentialId\": \"jvy05hjQKKmYNmGCDpIyXQ==\",\n"
+        "                  \"userHandle\": \"d2ViYXV0aG5pby1jcGFzc190ZXN0\"\n"
+        "                }\n"
+        "              ]\n"
+        "            }\n"
+        "          }\n"
+        "        },\n"
+        "        {\n"
+        "          \"itemId\": \"dHJhc2gx\",\n"
+        "          \"state\": 2,\n"
+        "          \"data\": {\n"
+        "            \"type\": \"login\",\n"
+        "            \"metadata\": {\"name\": \"Trashed Login\", \"note\": \"\"},\n"
+        "            \"content\": {\"itemEmail\": \"old@example.com\", \"itemUsername\": \"\", \"password\": \"ignored\", \"urls\": [], \"totpUri\": \"\", \"passkeys\": []}\n"
+        "          }\n"
+        "        },\n"
+        "        {\n"
+        "          \"itemId\": \"bm90ZTE=\",\n"
+        "          \"state\": 1,\n"
+        "          \"data\": {\n"
+        "            \"type\": \"note\",\n"
+        "            \"metadata\": {\"name\": \"Secure Note\", \"note\": \"skipped\"},\n"
+        "            \"content\": {}\n"
+        "          }\n"
+        "        }\n"
+        "      ]\n"
+        "    }\n"
+        "  }\n"
+        "}\n";
+    write_raw_file(proton_in_json, PROTON_LIVE_FIXTURE, sizeof(PROTON_LIVE_FIXTURE) - 1U);
+    ASSERT_TRUE(transfer_probe_json_file(proton_in_json, err, sizeof(err)) == JSON_FMT_PROTON_PASS);
+
+    sqlite3 *pdb1 = NULL, *pdb2 = NULL;
+    uint8_t pdek1[VAULT_KEY_LEN], pdek2[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_open(":memory:", &pdb1) && db_init_vault(pdb1, "pp1-master", pdek1));
+    ASSERT_TRUE(db_open(":memory:", &pdb2) && db_init_vault(pdb2, "pp2-master", pdek2));
+
+    ASSERT_TRUE(transfer_import_proton_json(pdb1, pdek1, proton_in_json, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 2U);
+
+    /* Re-importing skips exact duplicate + 2 non-active/non-login items */
+    ASSERT_TRUE(transfer_import_proton_json(pdb1, pdek1, proton_in_json, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 0U && stats.skipped == 3U);
+
+    ASSERT_TRUE(transfer_export_proton_json(pdb1, pdek1, proton_out_json, &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 1U);
+    ASSERT_TRUE(transfer_probe_json_file(proton_out_json, err, sizeof(err)) == JSON_FMT_PROTON_PASS);
+
+    char proton_out_zip[512];
+    snprintf(proton_out_zip, sizeof(proton_out_zip), "%s/proton_out.zip", dir);
+    ASSERT_TRUE(transfer_export_proton_zip(pdb1, pdek1, proton_out_zip, &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 1U);
+    ASSERT_TRUE(transfer_import_proton_zip(pdb2, pdek2, proton_out_zip, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
+    (void)unlink(proton_out_zip);
+
+    /* Session wrapper round-trip (import JSON -> export ZIP -> import ZIP -> export JSON) */
+    CpassSession ps1, ps2;
+    session_init(&ps1, 60);
+    session_init(&ps2, 60);
+    bool ps_init = false;
+    ASSERT_TRUE(session_open(&ps1, ":memory:", &ps_init) && !ps_init);
+    ASSERT_TRUE(session_create(&ps1, "sess1-master"));
+    ASSERT_TRUE(session_import_proton_json(&ps1, proton_in_json, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 2U);
+    ASSERT_TRUE(session_export_proton_zip(&ps1, sess_zip, &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 1U);
+    session_lock(&ps1);
+
+    ASSERT_TRUE(session_open(&ps2, ":memory:", &ps_init) && !ps_init);
+    ASSERT_TRUE(session_create(&ps2, "sess2-master"));
+    ASSERT_TRUE(session_import_proton_zip(&ps2, sess_zip, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
+    ASSERT_TRUE(session_export_proton_json(&ps2, sess_json, &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 1U);
+    session_lock(&ps2);
+
+    VaultSummary *pl1 = NULL, *pl2 = NULL;
+    size_t pc1 = 0U, pc2 = 0U;
+    ASSERT_TRUE(db_list_entries(pdb1, pdek1, NULL, &pl1, &pc1) && pc1 == 1U);
+    ASSERT_TRUE(db_list_entries(pdb2, pdek2, NULL, &pl2, &pc2) && pc2 == 1U);
+
+    VaultEntry pe1, pe2;
+    ASSERT_TRUE(db_get_entry(pdb1, pdek1, pl1[0].id, &pe1));
+    ASSERT_TRUE(db_get_entry(pdb2, pdek2, pl2[0].id, &pe2));
+    ASSERT_TRUE(strcmp(pe1.title, "WebAuthn Demo") == 0);
+    ASSERT_TRUE(strcmp(pe1.username, "cpass_test") == 0);
+    ASSERT_TRUE(strcmp(pe1.url, "https://webauthn.io") == 0);
+    ASSERT_TRUE(strcmp(pe1.totp, "JBSWY3DPEHPK3PXP") == 0);
+    ASSERT_TRUE(pe1.passkey.present && pe2.passkey.present);
+    ASSERT_TRUE(strcmp(pe1.passkey.key_algorithm, "EdDSA") == 0);
+    ASSERT_TRUE(strcmp(pe1.passkey.key_curve, "Ed25519") == 0);
+    ASSERT_TRUE(strcmp(pe1.passkey.key_value, pe2.passkey.key_value) == 0);
+    ASSERT_TRUE(strcmp(pe1.passkey.credential_id, pe2.passkey.credential_id) == 0);
+    ASSERT_TRUE(strcmp(pe1.passkey.user_handle, pe2.passkey.user_handle) == 0);
+    ASSERT_TRUE(strcmp(pe1.passkey.rp_id, pe2.passkey.rp_id) == 0);
+    ASSERT_TRUE(strcmp(pe1.passkey.user_name, pe2.passkey.user_name) == 0);
+    ASSERT_TRUE(strcmp(pe1.totp, pe2.totp) == 0);
+    ASSERT_TRUE(strcmp(pe1.password, pe2.password) == 0);
+    ASSERT_TRUE(strcmp(pe1.url, pe2.url) == 0);
+
+    crypto_wipe(&pe1, sizeof(pe1));
+    crypto_wipe(&pe2, sizeof(pe2));
+    crypto_wipe(pl1, pc1 * sizeof(VaultSummary));
+    free(pl1);
+    crypto_wipe(pl2, pc2 * sizeof(VaultSummary));
+    free(pl2);
+
+    crypto_wipe(dek1, sizeof(dek1));
+    crypto_wipe(dek2, sizeof(dek2));
+    crypto_wipe(dek3, sizeof(dek3));
+    crypto_wipe(pdek1, sizeof(pdek1));
+    crypto_wipe(pdek2, sizeof(pdek2));
+    db_close(db1);
+    db_close(db2);
+    db_close(db3);
+    db_close(pdb1);
+    db_close(pdb2);
+
+    (void)unlink(sess_json);
+    (void)unlink(sess_zip);
+    (void)unlink(proton_out_json);
+    (void)unlink(proton_in_json);
+    (void)unlink(bw_out);
+    (void)unlink(proton_sym);
+    (void)unlink(proton_zip);
+    (void)unlink(bw_enc_probe);
+    (void)unlink(bw_in);
+    (void)rmdir(dir);
+
+    printf("PASS: test_proton_pass_and_cross_platform_bridge\n");
+}
+
 int main(void) {
     ASSERT_TRUE(crypto_init());
     test_kdf_bounds();
@@ -2206,6 +2545,7 @@ int main(void) {
     test_bitwarden_json_passkey_roundtrip();
     test_bitwarden_encrypted_json_roundtrip();
     test_landlock_sandbox();
+    test_proton_pass_and_cross_platform_bridge();
     printf("ALL TESTS PASSED\n");
     return 0;
 }

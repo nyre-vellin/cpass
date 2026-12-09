@@ -121,4 +121,60 @@ bool transfer_export_bitwarden_json_encrypted(sqlite3 *db,
                                               char *err_buf,
                                               size_t err_cap);
 
+typedef enum {
+    JSON_FMT_UNKNOWN = 0,
+    JSON_FMT_BITWARDEN_PLAINTEXT,
+    JSON_FMT_BITWARDEN_ENCRYPTED,
+    JSON_FMT_BITWARDEN_ACCOUNT_RESTRICTED,
+    JSON_FMT_PROTON_PASS
+} JsonExportFormat;
+
+JsonExportFormat transfer_probe_json_file(const char *in_path,
+                                          char *err_buf,
+                                          size_t err_cap);
+
+bool transfer_import_proton_json_buf(sqlite3 *db,
+                                     const uint8_t dek[VAULT_KEY_LEN],
+                                     const uint8_t *buf,
+                                     size_t len,
+                                     TransferStats *out_stats,
+                                     char *err_buf,
+                                     size_t err_cap);
+
+bool transfer_import_proton_json(sqlite3 *db,
+                                 const uint8_t dek[VAULT_KEY_LEN],
+                                 const char *in_path,
+                                 TransferStats *out_stats,
+                                 char *err_buf,
+                                 size_t err_cap);
+
+bool transfer_import_proton_zip_buf(sqlite3 *db,
+                                    const uint8_t dek[VAULT_KEY_LEN],
+                                    const uint8_t *buf,
+                                    size_t len,
+                                    TransferStats *out_stats,
+                                    char *err_buf,
+                                    size_t err_cap);
+
+bool transfer_import_proton_zip(sqlite3 *db,
+                                const uint8_t dek[VAULT_KEY_LEN],
+                                const char *in_path,
+                                TransferStats *out_stats,
+                                char *err_buf,
+                                size_t err_cap);
+
+bool transfer_export_proton_json(sqlite3 *db,
+                                 const uint8_t dek[VAULT_KEY_LEN],
+                                 const char *out_path,
+                                 size_t *out_exported_count,
+                                 char *err_buf,
+                                 size_t err_cap);
+
+bool transfer_export_proton_zip(sqlite3 *db,
+                                const uint8_t dek[VAULT_KEY_LEN],
+                                const char *out_path,
+                                size_t *out_exported_count,
+                                char *err_buf,
+                                size_t err_cap);
+
 #endif /* TRANSFER_H */

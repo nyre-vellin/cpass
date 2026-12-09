@@ -44,14 +44,7 @@ static const char *const BW_PK_JSON_KEYS[VAULT_PASSKEY_FIELD_COUNT] = {
 
 /* ---------------- Strict Bounded RFC 8259 Parser ---------------- */
 
-typedef struct {
-    const char *src;
-    size_t      len;
-    size_t      pos;
-    char       *err_buf;
-    size_t      err_cap;
-    bool        has_err;
-} JsonParser;
+typedef TransferJsonParser JsonParser;
 
 static void jp_fail(JsonParser *p, const char *msg) {
     if (!p->has_err) {
@@ -502,28 +495,7 @@ typedef struct {
 } BwItemBuf;
 
 static bool bw_push_cred(BwItemBuf *item, const VaultPasskey *pk) {
-    if (item->cred_count >= BW_MAX_CREDS_ITEM) {
-        return false;
-    }
-    if (item->cred_count == item->cred_cap) {
-        size_t new_cap = (item->cred_cap == 0) ? 4U : (item->cred_cap * 2U);
-        if (new_cap > BW_MAX_CREDS_ITEM) {
-            new_cap = BW_MAX_CREDS_ITEM;
-        }
-        VaultPasskey *next = sodium_malloc(new_cap * sizeof(VaultPasskey));
-        if (!next) {
-            return false;
-        }
-        memset(next, 0, new_cap * sizeof(VaultPasskey));
-        if (item->creds && item->cred_count > 0) {
-            memcpy(next, item->creds, item->cred_count * sizeof(VaultPasskey));
-        }
-        cpass_secret_free(item->creds);
-        item->creds = next;
-        item->cred_cap = new_cap;
-    }
-    memcpy(&item->creds[item->cred_count++], pk, sizeof(*pk));
-    return true;
+    return transfer_int_push_passkey_locked(&item->creds, &item->cred_count, &item->cred_cap, pk);
 }
 
 static bool bw_parse_fido2_cred(JsonParser *p, size_t depth, BwItemBuf *item, VaultPasskey *out_pk) {
@@ -1016,28 +988,15 @@ static bool bw_emit_item_entries(const BwItemBuf *item,
         return false;
     }
 
-    for (size_t k = 1; k < item->cred_count; k++) {
-        VaultEntry sib;
-        memset(&sib, 0, sizeof(sib));
-        char suffix[32];
-        snprintf(suffix, sizeof(suffix), " (Passkey %zu)", k + 1U);
-        size_t suf_len = strlen(suffix);
-        size_t max_base = (sizeof(sib.title) - 1U > suf_len) ? (sizeof(sib.title) - 1U - suf_len) : 0U;
-        size_t pfx_len = transfer_int_utf8_safe_prefix_len(scratch_entry->title, max_base);
-        if (pfx_len > 0) {
-            memcpy(sib.title, scratch_entry->title, pfx_len);
-        }
-        memcpy(sib.title + pfx_len, suffix, suf_len + 1U);
-        memcpy(sib.username, scratch_entry->username, sizeof(sib.username));
-        memcpy(sib.url, scratch_entry->url, sizeof(sib.url));
-        memcpy(&sib.passkey, &item->creds[k], sizeof(VaultPasskey));
-
-        bool app_ok = bw_append_entry(entries, entry_count, entry_cap, &sib);
-        crypto_wipe(&sib, sizeof(sib));
-        if (!app_ok) {
-            jp_fail(p, "Out of locked memory storing imported passkey entry.");
-            return false;
-        }
+    if (item->cred_count > 1U &&
+        !transfer_int_emit_passkey_siblings(scratch_entry,
+                                            item->creds,
+                                            item->cred_count,
+                                            entries,
+                                            entry_count,
+                                            entry_cap)) {
+        jp_fail(p, "Out of locked memory storing imported passkey entry.");
+        return false;
     }
 
     return true;
@@ -1249,12 +1208,7 @@ bool transfer_import_bitwarden_json(sqlite3 *db,
 
 /* ---------------- Bitwarden JSON Export & Encrypted Envelope ---------------- */
 
-typedef struct {
-    uint8_t *buf;
-    size_t   cap;
-    size_t   len;
-    bool     failed;
-} JsonWriter;
+typedef TransferJsonWriter JsonWriter;
 
 static bool jw_init_locked(JsonWriter *w) {
     memset(w, 0, sizeof(*w));
@@ -2254,4 +2208,175 @@ bool transfer_export_bitwarden_json_encrypted(sqlite3 *db,
         *out_exported_count = count;
     }
     return true;
+}
+
+/* ---------------- Shared JSON / Buffer Helpers (transfer_internal.h) ---------------- */
+
+void transfer_int_jp_init(TransferJsonParser *p,
+                          const uint8_t *buf,
+                          size_t len,
+                          char *err_buf,
+                          size_t err_cap) {
+    memset(p, 0, sizeof(*p));
+    const uint8_t *raw = buf ? buf : (const uint8_t *)"";
+    size_t start_pos = (len >= 3U && raw[0] == 0xEFU && raw[1] == 0xBBU && raw[2] == 0xBFU) ? 3U : 0U;
+    p->src = (const char *)raw;
+    p->len = len;
+    p->pos = start_pos;
+    p->err_buf = err_buf;
+    p->err_cap = err_cap;
+}
+
+void transfer_int_jp_fail(TransferJsonParser *p, const char *msg) {
+    jp_fail(p, msg);
+}
+
+void transfer_int_jp_skip_ws(TransferJsonParser *p) {
+    jp_skip_ws(p);
+}
+
+bool transfer_int_jp_consume(TransferJsonParser *p, char expected) {
+    return jp_consume(p, expected);
+}
+
+bool transfer_int_jp_peek_char(TransferJsonParser *p, char *out_ch) {
+    return jp_peek_char(p, out_ch);
+}
+
+bool transfer_int_jp_parse_string(TransferJsonParser *p,
+                                  char *dst,
+                                  size_t dst_cap,
+                                  bool allow_truncate,
+                                  bool *out_truncated) {
+    return jp_parse_string(p, dst, dst_cap, allow_truncate, out_truncated);
+}
+
+bool transfer_int_jp_parse_string_or_null(TransferJsonParser *p,
+                                          char *dst,
+                                          size_t dst_cap,
+                                          bool allow_truncate,
+                                          bool *out_truncated) {
+    return jp_parse_string_or_null(p, dst, dst_cap, allow_truncate, out_truncated);
+}
+
+bool transfer_int_jp_parse_null(TransferJsonParser *p) {
+    return jp_parse_null(p);
+}
+
+bool transfer_int_jp_parse_bool(TransferJsonParser *p, bool *out_val) {
+    return jp_parse_bool(p, out_val);
+}
+
+bool transfer_int_jp_parse_number(TransferJsonParser *p, char *out_buf, size_t out_cap) {
+    return jp_parse_number(p, out_buf, out_cap);
+}
+
+bool transfer_int_jp_skip_value(TransferJsonParser *p, size_t depth) {
+    return jp_skip_value(p, depth);
+}
+
+bool transfer_int_jw_init_locked(TransferJsonWriter *w) {
+    return jw_init_locked(w);
+}
+
+void transfer_int_jw_free_locked(TransferJsonWriter *w) {
+    jw_free_locked(w);
+}
+
+bool transfer_int_jw_bytes(TransferJsonWriter *w, const char *s, size_t n) {
+    return jw_bytes(w, s, n);
+}
+
+bool transfer_int_jw_str(TransferJsonWriter *w, const char *s) {
+    return jw_str(w, s);
+}
+
+bool transfer_int_jw_json_str(TransferJsonWriter *w, const char *s) {
+    return jw_json_str(w, s);
+}
+
+bool transfer_int_jw_json_str_or_null(TransferJsonWriter *w, const char *s) {
+    return jw_json_str_or_null(w, s);
+}
+
+bool transfer_int_append_entry_locked(VaultEntry **entries,
+                                      size_t *count,
+                                      size_t *cap,
+                                      const VaultEntry *e) {
+    return bw_append_entry(entries, count, cap, e);
+}
+
+bool transfer_int_push_passkey_locked(VaultPasskey **creds,
+                                      size_t *count,
+                                      size_t *cap,
+                                      const VaultPasskey *pk) {
+    if (*count >= BW_MAX_CREDS_ITEM) {
+        return false;
+    }
+    if (*count == *cap) {
+        size_t new_cap = (*cap == 0) ? 4U : (*cap * 2U);
+        if (new_cap > BW_MAX_CREDS_ITEM) {
+            new_cap = BW_MAX_CREDS_ITEM;
+        }
+        VaultPasskey *next = sodium_malloc(new_cap * sizeof(VaultPasskey));
+        if (!next) {
+            return false;
+        }
+        memset(next, 0, new_cap * sizeof(VaultPasskey));
+        if (*creds && *count > 0) {
+            memcpy(next, *creds, (*count) * sizeof(VaultPasskey));
+        }
+        cpass_secret_free(*creds);
+        *creds = next;
+        *cap = new_cap;
+    }
+    memcpy(&(*creds)[(*count)++], pk, sizeof(*pk));
+    return true;
+}
+
+bool transfer_int_write_new_exclusive_file(const char *out_path,
+                                           const uint8_t *buf,
+                                           size_t len,
+                                           const char *fail_prefix,
+                                           char *err_buf,
+                                           size_t err_cap) {
+    return write_new_exclusive_file(out_path, buf, len, fail_prefix, err_buf, err_cap);
+}
+
+bool transfer_int_emit_passkey_siblings(const VaultEntry *base_entry,
+                                        const VaultPasskey *creds,
+                                        size_t cred_count,
+                                        VaultEntry **entries,
+                                        size_t *entry_count,
+                                        size_t *entry_cap) {
+    for (size_t k = 1U; k < cred_count; k++) {
+        VaultEntry sib;
+        memset(&sib, 0, sizeof(sib));
+        char suffix[32];
+        snprintf(suffix, sizeof(suffix), " (Passkey %zu)", k + 1U);
+        size_t suf_len = strlen(suffix);
+        size_t max_base = (sizeof(sib.title) - 1U > suf_len) ? (sizeof(sib.title) - 1U - suf_len) : 0U;
+        size_t pfx_len = transfer_int_utf8_safe_prefix_len(base_entry->title, max_base);
+        if (pfx_len > 0U) {
+            memcpy(sib.title, base_entry->title, pfx_len);
+        }
+        memcpy(sib.title + pfx_len, suffix, suf_len + 1U);
+        memcpy(sib.username, base_entry->username, sizeof(sib.username));
+        memcpy(sib.url, base_entry->url, sizeof(sib.url));
+        memcpy(&sib.passkey, &creds[k], sizeof(VaultPasskey));
+
+        bool app_ok = bw_append_entry(entries, entry_count, entry_cap, &sib);
+        crypto_wipe(&sib, sizeof(sib));
+        if (!app_ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+BwJsonKind transfer_int_probe_bitwarden_json_buf(const uint8_t *buf,
+                                                 size_t len,
+                                                 char *err_buf,
+                                                 size_t err_cap) {
+    return probe_bitwarden_json_buf(buf, len, err_buf, err_cap);
 }

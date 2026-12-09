@@ -457,3 +457,55 @@ bool session_export_bitwarden_json_encrypted(CpassSession *s,
     session_touch(s);
     return ok;
 }
+
+bool session_import_proton_json(CpassSession *s,
+                                const char *in_path,
+                                TransferStats *out_stats,
+                                char *err_buf,
+                                size_t err_cap) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = transfer_import_proton_json(s->db, s->dek, in_path, out_stats, err_buf, err_cap);
+    session_touch(s);
+    return ok;
+}
+
+bool session_import_proton_zip(CpassSession *s,
+                               const char *in_path,
+                               TransferStats *out_stats,
+                               char *err_buf,
+                               size_t err_cap) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = transfer_import_proton_zip(s->db, s->dek, in_path, out_stats, err_buf, err_cap);
+    session_touch(s);
+    return ok;
+}
+
+bool session_export_proton_json(CpassSession *s,
+                                const char *out_path,
+                                size_t *out_exported_count,
+                                char *err_buf,
+                                size_t err_cap) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = transfer_export_proton_json(s->db, s->dek, out_path, out_exported_count, err_buf, err_cap);
+    session_touch(s);
+    return ok;
+}
+
+bool session_export_proton_zip(CpassSession *s,
+                               const char *out_path,
+                               size_t *out_exported_count,
+                               char *err_buf,
+                               size_t err_cap) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = transfer_export_proton_zip(s->db, s->dek, out_path, out_exported_count, err_buf, err_cap);
+    session_touch(s);
+    return ok;
+}
