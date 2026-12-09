@@ -51,7 +51,9 @@ size_t tui_filter_summaries(const VaultSummary *entries,
         if (!has_query ||
             tui_str_contains_ci(e->title, query) ||
             tui_str_contains_ci(e->username, query) ||
-            tui_str_contains_ci(e->url, query)) {
+            tui_str_contains_ci(e->url, query) ||
+            tui_str_contains_ci(e->folder, query) ||
+            tui_str_contains_ci(e->collection, query)) {
             out_idx[matched++] = i;
         }
     }

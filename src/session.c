@@ -418,6 +418,19 @@ bool session_export_bitwarden_json(CpassSession *s,
     return ok;
 }
 
+bool session_export_bitwarden_org_json(CpassSession *s,
+                                       const char *out_path,
+                                       size_t *out_exported_count,
+                                       char *err_buf,
+                                       size_t err_cap) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = transfer_export_bitwarden_org_json(s->db, s->dek, out_path, out_exported_count, err_buf, err_cap);
+    session_touch(s);
+    return ok;
+}
+
 bool session_import_bitwarden_json_encrypted(CpassSession *s,
                                              const char *in_path,
                                              const char *backup_password,
@@ -454,6 +467,26 @@ bool session_export_bitwarden_json_encrypted(CpassSession *s,
                                                        out_exported_count,
                                                        err_buf,
                                                        err_cap);
+    session_touch(s);
+    return ok;
+}
+
+bool session_export_bitwarden_org_json_encrypted(CpassSession *s,
+                                                 const char *out_path,
+                                                 const char *backup_password,
+                                                 size_t *out_exported_count,
+                                                 char *err_buf,
+                                                 size_t err_cap) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = transfer_export_bitwarden_org_json_encrypted(s->db,
+                                                           s->dek,
+                                                           out_path,
+                                                           backup_password,
+                                                           out_exported_count,
+                                                           err_buf,
+                                                           err_cap);
     session_touch(s);
     return ok;
 }
@@ -562,6 +595,97 @@ bool session_export_proton_pgp_zip(CpassSession *s,
         return false;
     }
     bool ok = transfer_export_proton_pgp_zip(s->db, s->dek, out_path, pgp_password, out_exported_count, err_buf, err_cap);
+    session_touch(s);
+    return ok;
+}
+
+bool session_add_keyslot(CpassSession *s,
+                         const uint8_t recovery_key[VAULT_KEY_LEN],
+                         uint32_t slot_type,
+                         uint32_t threshold,
+                         uint32_t total_shares,
+                         const char *label,
+                         int64_t *out_slot_id) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = db_add_keyslot(s->db,
+                             s->dek,
+                             recovery_key,
+                             slot_type,
+                             threshold,
+                             total_shares,
+                             label,
+                             out_slot_id);
+    session_touch(s);
+    return ok;
+}
+
+bool session_list_keyslots(CpassSession *s, KeyslotInfo **out_slots, size_t *out_count) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = db_list_keyslots(s->db, out_slots, out_count);
+    session_touch(s);
+    return ok;
+}
+
+bool session_revoke_keyslot(CpassSession *s, int64_t slot_id) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = db_revoke_keyslot(s->db, slot_id);
+    session_touch(s);
+    return ok;
+}
+
+bool session_rotate_dek(CpassSession *s,
+                        const char *master_password,
+                        const char *vault_path,
+                        const char *sock_path) {
+    if (!session_ready(s) || !master_password) {
+        return false;
+    }
+
+    uint8_t old_salt[VAULT_SALT_LEN];
+    uint8_t old_vid[AGENT_VAULT_ID_LEN];
+    bool have_vid = (vault_path && vault_path[0] != '\0' &&
+                     strcmp(vault_path, ":memory:") != 0 &&
+                     sock_path && sock_path[0] != '\0' &&
+                     db_get_vault_salt(s->db, old_salt) &&
+                     agent_compute_vault_id(vault_path, old_salt, old_vid));
+    crypto_wipe(old_salt, sizeof(old_salt));
+
+    uint8_t *new_dek = sodium_malloc(VAULT_KEY_LEN);
+    if (!new_dek) {
+        crypto_wipe(old_vid, sizeof(old_vid));
+        return false;
+    }
+    memset(new_dek, 0, VAULT_KEY_LEN);
+
+    bool ok = db_rotate_dek(s->db, s->dek, master_password, new_dek);
+    if (ok) {
+        if (sodium_mprotect_readwrite(s->dek) == 0) {
+            memcpy(s->dek, new_dek, VAULT_KEY_LEN);
+            if (sodium_mprotect_readonly(s->dek) != 0) {
+                session_lock(s);
+                ok = false;
+            }
+        } else {
+            ok = false;
+        }
+        if (ok) {
+            if (have_vid) {
+                (void)agent_lock_vault(sock_path, old_vid);
+            } else if (sock_path && sock_path[0] != '\0') {
+                (void)agent_lock_all(sock_path);
+            }
+        }
+    }
+
+    crypto_wipe(old_vid, sizeof(old_vid));
+    crypto_wipe(new_dek, VAULT_KEY_LEN);
+    cpass_secret_free(new_dek);
     session_touch(s);
     return ok;
 }

@@ -16,13 +16,18 @@
 #include <string.h>
 #include <time.h>
 
-#define PROTON_PK_CONTENT_SCRATCH 16384U
-#define PROTON_MAX_PK_STR         512U
+#define PROTON_PK_CONTENT_SCRATCH       16384U
+#define PROTON_MAX_PK_STR               512U
+#define PROTON_CONTENT_FORMAT_SUPPORTED 8
 
 typedef struct {
     bool          has_state;
     int64_t       state;
+    bool          has_content_format_version;
+    int64_t       content_format_version;
     bool          has_data;
+    bool          pk_decode_failed;
+    char          pk_decode_err[256];
     char          type[64];
     char          name_raw[TRANSFER_JSON_TEXT_SCRATCH];
     char          notes_raw[TRANSFER_JSON_TEXT_SCRATCH];
@@ -356,13 +361,27 @@ static bool proton_parse_passkey_obj(TransferJsonParser *p,
             }
 
             if (strcmp(item->key_buf, "content") == 0) {
-                if (!transfer_int_jp_parse_string_or_null(p,
-                                                          item->pk_content,
-                                                          sizeof(item->pk_content),
-                                                          false,
-                                                          NULL)) {
+                char c_ch = '\0';
+                if (!transfer_int_jp_peek_char(p, &c_ch)) {
+                    transfer_int_jp_fail(p, "Unexpected end of JSON in passkey content.");
                     crypto_wipe(item->pk_content, sizeof(item->pk_content));
                     return false;
+                }
+                if (c_ch == '"' || c_ch == 'n') {
+                    if (!transfer_int_jp_parse_string_or_null(p,
+                                                              item->pk_content,
+                                                              sizeof(item->pk_content),
+                                                              false,
+                                                              NULL)) {
+                        crypto_wipe(item->pk_content, sizeof(item->pk_content));
+                        return false;
+                    }
+                } else {
+                    if (!transfer_int_jp_skip_value(p, depth + 1U)) {
+                        crypto_wipe(item->pk_content, sizeof(item->pk_content));
+                        return false;
+                    }
+                    item->pk_content[0] = '\0';
                 }
             } else if (strcmp(item->key_buf, "rpId") == 0) {
                 if (!transfer_int_jp_parse_string_or_null(p,
@@ -450,8 +469,17 @@ static bool proton_parse_passkey_obj(TransferJsonParser *p,
     }
 
     if (item->pk_content[0] == '\0') {
-        transfer_int_jp_fail(p, "Proton passkey object is missing 'content'.");
-        return false;
+        if (!item->pk_decode_failed) {
+            item->pk_decode_failed = true;
+            snprintf(item->pk_decode_err,
+                     sizeof(item->pk_decode_err),
+                     "Proton passkey object is missing 'content'.");
+        }
+        crypto_wipe(fb_rp_id, sizeof(fb_rp_id));
+        crypto_wipe(fb_rp_name, sizeof(fb_rp_name));
+        crypto_wipe(fb_user_name, sizeof(fb_user_name));
+        crypto_wipe(fb_user_disp, sizeof(fb_user_disp));
+        return true;
     }
 
     char pk_err[256];
@@ -459,9 +487,19 @@ static bool proton_parse_passkey_obj(TransferJsonParser *p,
     bool dec_ok = proton_passkey_decode_content(item->pk_content, out_pk, pk_err, sizeof(pk_err));
     crypto_wipe(item->pk_content, sizeof(item->pk_content));
     if (!dec_ok) {
-        transfer_int_jp_fail(p, pk_err[0] != '\0' ? pk_err : "Failed to decode Proton passkey content.");
+        if (!item->pk_decode_failed) {
+            item->pk_decode_failed = true;
+            snprintf(item->pk_decode_err,
+                     sizeof(item->pk_decode_err),
+                     "%s",
+                     pk_err[0] != '\0' ? pk_err : "Failed to decode Proton passkey content.");
+        }
         crypto_wipe(out_pk, sizeof(*out_pk));
-        return false;
+        crypto_wipe(fb_rp_id, sizeof(fb_rp_id));
+        crypto_wipe(fb_rp_name, sizeof(fb_rp_name));
+        crypto_wipe(fb_user_name, sizeof(fb_user_name));
+        crypto_wipe(fb_user_disp, sizeof(fb_user_disp));
+        return true;
     }
 
     if (out_pk->rp_id[0] == '\0' && fb_rp_id[0] != '\0') {
@@ -486,9 +524,14 @@ static bool proton_parse_passkey_obj(TransferJsonParser *p,
     crypto_wipe(fb_user_disp, sizeof(fb_user_disp));
 
     if (!vault_passkey_is_valid(out_pk)) {
-        transfer_int_jp_fail(p, "Decoded Proton passkey failed validation.");
+        if (!item->pk_decode_failed) {
+            item->pk_decode_failed = true;
+            snprintf(item->pk_decode_err,
+                     sizeof(item->pk_decode_err),
+                     "Decoded Proton passkey failed validation.");
+        }
         crypto_wipe(out_pk, sizeof(*out_pk));
-        return false;
+        return true;
     }
     return true;
 }
@@ -527,7 +570,8 @@ static bool proton_parse_passkeys_array(TransferJsonParser *p, size_t depth, Pro
             ok = false;
             break;
         }
-        if (!transfer_int_push_passkey_locked(&item->creds, &item->cred_count, &item->cred_cap, tmp_pk)) {
+        if (tmp_pk->present &&
+            !transfer_int_push_passkey_locked(&item->creds, &item->cred_count, &item->cred_cap, tmp_pk)) {
             transfer_int_jp_fail(p, "Too many passkeys on a single Proton item or out of locked memory.");
             ok = false;
             break;
@@ -769,6 +813,16 @@ static bool proton_parse_item(TransferJsonParser *p, size_t depth, ProtonItemBuf
                 return false;
             }
             item->has_state = true;
+        } else if (strcmp(item->key_buf, "contentFormatVersion") == 0) {
+            char nbuf[TRANSFER_JSON_NUM_BUF_CAP];
+            if (!transfer_int_jp_parse_number(p, nbuf, sizeof(nbuf)) ||
+                !parse_int64_str(nbuf, &item->content_format_version)) {
+                if (!p->has_err) {
+                    transfer_int_jp_fail(p, "Invalid 'contentFormatVersion' in Proton item.");
+                }
+                return false;
+            }
+            item->has_content_format_version = true;
         } else if (strcmp(item->key_buf, "data") == 0) {
             if (!proton_parse_data_obj(p, depth + 1U, item)) {
                 return false;
@@ -783,6 +837,24 @@ static bool proton_parse_item(TransferJsonParser *p, size_t depth, ProtonItemBuf
             continue;
         }
         if (transfer_int_jp_consume(p, '}')) {
+            if (item->pk_decode_failed) {
+                if (!item->has_content_format_version ||
+                    item->content_format_version <= PROTON_CONTENT_FORMAT_SUPPORTED) {
+                    transfer_int_jp_fail(p,
+                                         item->pk_decode_err[0] != '\0'
+                                             ? item->pk_decode_err
+                                             : "Failed to decode Proton passkey content.");
+                    return false;
+                }
+                if (!p->has_err && p->err_buf && p->err_cap > 0U && p->err_buf[0] == '\0') {
+                    transfer_int_set_err(
+                        p->err_buf,
+                        p->err_cap,
+                        "Skipped passkey using unsupported Proton contentFormatVersion %lld (> %d); imported other fields.",
+                        (long long)item->content_format_version,
+                        PROTON_CONTENT_FORMAT_SUPPORTED);
+                }
+            }
             return true;
         }
         transfer_int_jp_fail(p, "Expected ',' or '}' in Proton item object.");
@@ -883,28 +955,47 @@ static bool proton_parse_vault_obj(TransferJsonParser *p,
         return true;
     }
 
+    size_t vault_start = *entry_count;
+    char vault_name[MAX_FOLDER_LEN];
+    memset(vault_name, 0, sizeof(vault_name));
+
     for (;;) {
         if (!transfer_int_jp_parse_string(p, item->key_buf, sizeof(item->key_buf), true, NULL) ||
             !transfer_int_jp_consume(p, ':')) {
             if (!p->has_err) {
                 transfer_int_jp_fail(p, "Malformed Proton vault object.");
             }
+            crypto_wipe(vault_name, sizeof(vault_name));
             return false;
         }
 
-        if (strcmp(item->key_buf, "items") == 0) {
+        if (strcmp(item->key_buf, "name") == 0) {
+            if (!transfer_int_jp_parse_string_or_null(p,
+                                                      item->str_scratch,
+                                                      sizeof(item->str_scratch),
+                                                      true,
+                                                      NULL)) {
+                crypto_wipe(vault_name, sizeof(vault_name));
+                return false;
+            }
+            transfer_int_sanitize_text(item->str_scratch, vault_name, sizeof(vault_name));
+            crypto_wipe(item->str_scratch, sizeof(item->str_scratch));
+        } else if (strcmp(item->key_buf, "items") == 0) {
             char ch = '\0';
             if (!transfer_int_jp_peek_char(p, &ch)) {
                 transfer_int_jp_fail(p, "Unexpected end of JSON in Proton vault items.");
+                crypto_wipe(vault_name, sizeof(vault_name));
                 return false;
             }
             if (ch == 'n') {
                 if (!transfer_int_jp_parse_null(p)) {
+                    crypto_wipe(vault_name, sizeof(vault_name));
                     return false;
                 }
             } else {
                 if (!transfer_int_jp_consume(p, '[')) {
                     transfer_int_jp_fail(p, "Expected 'items' array in Proton vault.");
+                    crypto_wipe(vault_name, sizeof(vault_name));
                     return false;
                 }
                 if (!transfer_int_jp_consume(p, ']')) {
@@ -918,6 +1009,7 @@ static bool proton_parse_vault_obj(TransferJsonParser *p,
                                                       entry_cap,
                                                       pre_skipped,
                                                       p)) {
+                            crypto_wipe(vault_name, sizeof(vault_name));
                             return false;
                         }
                         if (transfer_int_jp_consume(p, ',')) {
@@ -927,12 +1019,14 @@ static bool proton_parse_vault_obj(TransferJsonParser *p,
                             break;
                         }
                         transfer_int_jp_fail(p, "Expected ',' or ']' in Proton 'items' array.");
+                        crypto_wipe(vault_name, sizeof(vault_name));
                         return false;
                     }
                 }
             }
         } else {
             if (!transfer_int_jp_skip_value(p, depth + 1U)) {
+                crypto_wipe(vault_name, sizeof(vault_name));
                 return false;
             }
         }
@@ -941,9 +1035,16 @@ static bool proton_parse_vault_obj(TransferJsonParser *p,
             continue;
         }
         if (transfer_int_jp_consume(p, '}')) {
+            if (vault_name[0] != '\0' && *entries) {
+                for (size_t k = vault_start; k < *entry_count; k++) {
+                    memcpy((*entries)[k].folder, vault_name, sizeof((*entries)[k].folder));
+                }
+            }
+            crypto_wipe(vault_name, sizeof(vault_name));
             return true;
         }
         transfer_int_jp_fail(p, "Expected ',' or '}' in Proton vault object.");
+        crypto_wipe(vault_name, sizeof(vault_name));
         return false;
     }
 }
@@ -961,6 +1062,9 @@ bool transfer_import_proton_json_buf(sqlite3 *db,
     }
     out_stats->imported = 0U;
     out_stats->skipped = 0U;
+    if (err_buf && err_cap > 0U) {
+        err_buf[0] = '\0';
+    }
 
     if (len > TRANSFER_JSON_MAX_FILE_LEN) {
         transfer_int_set_err(err_buf, err_cap, "Proton Pass JSON input is too large.");
@@ -1129,6 +1233,9 @@ bool transfer_import_proton_json(sqlite3 *db,
     }
     out_stats->imported = 0U;
     out_stats->skipped = 0U;
+    if (err_buf && err_cap > 0U) {
+        err_buf[0] = '\0';
+    }
 
     uint8_t *raw = NULL;
     size_t raw_len = 0U;
@@ -1159,6 +1266,9 @@ bool transfer_import_proton_zip_buf(sqlite3 *db,
     }
     out_stats->imported = 0U;
     out_stats->skipped = 0U;
+    if (err_buf && err_cap > 0U) {
+        err_buf[0] = '\0';
+    }
 
     uint8_t *json_buf = NULL;
     size_t json_len = 0U;
@@ -1195,6 +1305,9 @@ bool transfer_import_proton_zip(sqlite3 *db,
     }
     out_stats->imported = 0U;
     out_stats->skipped = 0U;
+    if (err_buf && err_cap > 0U) {
+        err_buf[0] = '\0';
+    }
 
     uint8_t *raw = NULL;
     size_t raw_len = 0U;
@@ -1596,6 +1709,9 @@ bool transfer_import_proton_pgp_buf(sqlite3 *db,
     }
     out_stats->imported = 0U;
     out_stats->skipped = 0U;
+    if (err_buf && err_cap > 0U) {
+        err_buf[0] = '\0';
+    }
 
     uint8_t *json_buf = NULL;
     size_t json_len = 0U;
@@ -1638,6 +1754,9 @@ static bool import_proton_pgp_file_common(sqlite3 *db,
     }
     out_stats->imported = 0U;
     out_stats->skipped = 0U;
+    if (err_buf && err_cap > 0U) {
+        err_buf[0] = '\0';
+    }
 
     size_t max_len = as_zip
                          ? TRANSFER_JSON_MAX_FILE_LEN
@@ -1700,6 +1819,9 @@ bool transfer_import_proton_pgp_zip_buf(sqlite3 *db,
     }
     out_stats->imported = 0U;
     out_stats->skipped = 0U;
+    if (err_buf && err_cap > 0U) {
+        err_buf[0] = '\0';
+    }
 
     uint8_t *pgp_buf = NULL;
     size_t pgp_len = 0U;

@@ -25,6 +25,9 @@
 #define JSON_NUM_BUF_CAP     64U
 #define JSON_WRITER_CAP      4096U
 #define BW_MAX_CREDS_ITEM    256U
+#define BW_ID_STR_MAX        64U
+#define BW_MAP_MAX           4096U
+#define BW_ITEM_COLL_MAX     64U
 
 static const char *const BW_PK_JSON_KEYS[VAULT_PASSKEY_FIELD_COUNT] = {
     "credentialId",
@@ -477,22 +480,42 @@ static bool jp_parse_string_or_null(JsonParser *p,
 /* ---------------- Bitwarden JSON Import ---------------- */
 
 typedef struct {
-    bool         has_type;
-    int64_t      item_type;
-    bool         has_login;
-    char         name_raw[JSON_TEXT_SCRATCH];
-    char         notes_raw[JSON_TEXT_SCRATCH];
-    char         user_raw[JSON_TEXT_SCRATCH];
-    char         url[MAX_URL_LEN];
-    char         password[MAX_PASS_LEN];
-    char         totp_raw[JSON_TOTP_SCRATCH];
-    bool         totp_trunc;
+    bool          has_type;
+    int64_t       item_type;
+    bool          has_login;
+    char          folder_id[BW_ID_STR_MAX];
+    char          coll_ids[BW_ITEM_COLL_MAX][BW_ID_STR_MAX];
+    size_t        coll_count;
+    char          name_raw[JSON_TEXT_SCRATCH];
+    char          notes_raw[JSON_TEXT_SCRATCH];
+    char          user_raw[JSON_TEXT_SCRATCH];
+    char          url[MAX_URL_LEN];
+    char          password[MAX_PASS_LEN];
+    char          totp_raw[JSON_TOTP_SCRATCH];
+    bool          totp_trunc;
     VaultPasskey *creds;
-    size_t       cred_count;
-    size_t       cred_cap;
-    char         key_buf[64];
-    char         str_scratch[JSON_TEXT_SCRATCH];
+    size_t        cred_count;
+    size_t        cred_cap;
+    char          key_buf[64];
+    char          str_scratch[JSON_TEXT_SCRATCH];
 } BwItemBuf;
+
+typedef struct {
+    char id[BW_ID_STR_MAX];
+    char name[MAX_COLLECTION_LEN];
+} BwIdName;
+
+typedef struct {
+    BwIdName *items;
+    size_t    count;
+    size_t    cap;
+} BwIdNameMap;
+
+typedef struct {
+    char   folder_id[BW_ID_STR_MAX];
+    char (*coll_ids)[BW_ID_STR_MAX];
+    size_t coll_count;
+} BwEntryOrgLinks;
 
 static bool bw_push_cred(BwItemBuf *item, const VaultPasskey *pk) {
     return transfer_int_push_passkey_locked(&item->creds, &item->cred_count, &item->cred_cap, pk);
@@ -835,6 +858,317 @@ static bool bw_parse_login_obj(JsonParser *p, size_t depth, BwItemBuf *item) {
     }
 }
 
+static void bw_id_name_map_free(BwIdNameMap *m) {
+    if (!m) {
+        return;
+    }
+    if (m->items && m->cap > 0U) {
+        crypto_wipe(m->items, m->cap * sizeof(BwIdName));
+        free(m->items);
+    }
+    m->items = NULL;
+    m->count = 0U;
+    m->cap = 0U;
+}
+
+static bool bw_id_name_map_push(BwIdNameMap *m, const char *entry_id, const char *entry_name) {
+    if (!m || !entry_id || entry_id[0] == '\0' || !entry_name || entry_name[0] == '\0') {
+        return true;
+    }
+    for (size_t i = 0U; i < m->count; i++) {
+        if (strcmp(m->items[i].id, entry_id) == 0) {
+            return true;
+        }
+    }
+    if (m->count >= BW_MAP_MAX) {
+        return true;
+    }
+    if (m->count == m->cap) {
+        size_t new_cap = (m->cap == 0U) ? 16U : (m->cap * 2U);
+        if (new_cap > BW_MAP_MAX) {
+            new_cap = BW_MAP_MAX;
+        }
+        BwIdName *next = calloc(new_cap, sizeof(BwIdName));
+        if (!next) {
+            return false;
+        }
+        if (m->items && m->count > 0U) {
+            memcpy(next, m->items, m->count * sizeof(BwIdName));
+            crypto_wipe(m->items, m->count * sizeof(BwIdName));
+            free(m->items);
+        }
+        m->items = next;
+        m->cap = new_cap;
+    }
+    BwIdName *dst = &m->items[m->count++];
+    (void)snprintf(dst->id, sizeof(dst->id), "%s", entry_id);
+    transfer_int_sanitize_text(entry_name, dst->name, sizeof(dst->name));
+    if (dst->name[0] == '\0') {
+        m->count--;
+        crypto_wipe(dst, sizeof(*dst));
+    }
+    return true;
+}
+
+static const char *bw_id_name_map_find(const BwIdNameMap *m, const char *entry_id) {
+    if (!m || !entry_id || entry_id[0] == '\0') {
+        return NULL;
+    }
+    for (size_t i = 0U; i < m->count; i++) {
+        if (strcmp(m->items[i].id, entry_id) == 0) {
+            return m->items[i].name;
+        }
+    }
+    return NULL;
+}
+
+static void bw_links_free(BwEntryOrgLinks *links, size_t count) {
+    if (!links) {
+        return;
+    }
+    for (size_t i = 0U; i < count; i++) {
+        if (links[i].coll_ids) {
+            crypto_wipe(links[i].coll_ids, links[i].coll_count * BW_ID_STR_MAX);
+            free(links[i].coll_ids);
+        }
+    }
+    crypto_wipe(links, count * sizeof(BwEntryOrgLinks));
+    free(links);
+}
+
+static bool bw_links_append_copies(BwEntryOrgLinks **links,
+                                   size_t *link_count,
+                                   size_t *link_cap,
+                                   const BwItemBuf *item,
+                                   size_t copies) {
+    for (size_t c = 0U; c < copies; c++) {
+        if (*link_count == *link_cap) {
+            size_t new_cap = (*link_cap == 0U) ? 16U : (*link_cap * 2U);
+            if (new_cap <= *link_cap || new_cap > SIZE_MAX / sizeof(BwEntryOrgLinks)) {
+                return false;
+            }
+            BwEntryOrgLinks *next = calloc(new_cap, sizeof(BwEntryOrgLinks));
+            if (!next) {
+                return false;
+            }
+            if (*links && *link_count > 0U) {
+                memcpy(next, *links, (*link_count) * sizeof(BwEntryOrgLinks));
+                crypto_wipe(*links, (*link_count) * sizeof(BwEntryOrgLinks));
+                free(*links);
+            }
+            *links = next;
+            *link_cap = new_cap;
+        }
+        BwEntryOrgLinks *dst = &(*links)[*link_count];
+        memset(dst, 0, sizeof(*dst));
+        memcpy(dst->folder_id, item->folder_id, sizeof(dst->folder_id));
+        if (item->coll_count > 0U) {
+            dst->coll_ids = calloc(item->coll_count, BW_ID_STR_MAX);
+            if (!dst->coll_ids) {
+                return false;
+            }
+            memcpy(dst->coll_ids, item->coll_ids, item->coll_count * BW_ID_STR_MAX);
+            dst->coll_count = item->coll_count;
+        }
+        (*link_count)++;
+    }
+    return true;
+}
+
+static void bw_resolve_org_links(VaultEntry *entries,
+                                 const BwEntryOrgLinks *links,
+                                 size_t count,
+                                 const BwIdNameMap *folders_map,
+                                 const BwIdNameMap *colls_map) {
+    if (!entries || !links) {
+        return;
+    }
+    for (size_t i = 0U; i < count; i++) {
+        if (links[i].folder_id[0] != '\0') {
+            const char *fname = bw_id_name_map_find(folders_map, links[i].folder_id);
+            if (fname && fname[0] != '\0') {
+                transfer_int_sanitize_text(fname, entries[i].folder, sizeof(entries[i].folder));
+            }
+        }
+        if (links[i].coll_count > 0U) {
+            const char *seen_names[BW_ITEM_COLL_MAX];
+            size_t seen_count = 0U;
+            size_t off = 0U;
+            entries[i].collection[0] = '\0';
+            for (size_t k = 0U; k < links[i].coll_count; k++) {
+                const char *cname = bw_id_name_map_find(colls_map, links[i].coll_ids[k]);
+                if (!cname || cname[0] == '\0') {
+                    continue;
+                }
+                bool dup_name = false;
+                for (size_t s = 0U; s < seen_count; s++) {
+                    if (strcmp(seen_names[s], cname) == 0) {
+                        dup_name = true;
+                        break;
+                    }
+                }
+                if (dup_name) {
+                    continue;
+                }
+                if (seen_count < BW_ITEM_COLL_MAX) {
+                    seen_names[seen_count++] = cname;
+                }
+                size_t clen = strlen(cname);
+                if (off == 0U) {
+                    if (clen < sizeof(entries[i].collection)) {
+                        memcpy(entries[i].collection, cname, clen + 1U);
+                        off = clen;
+                    } else {
+                        transfer_int_sanitize_text(cname,
+                                                   entries[i].collection,
+                                                   sizeof(entries[i].collection));
+                        off = strlen(entries[i].collection);
+                        break;
+                    }
+                } else {
+                    if (off + 2U + clen >= sizeof(entries[i].collection)) {
+                        break;
+                    }
+                    entries[i].collection[off++] = ',';
+                    entries[i].collection[off++] = ' ';
+                    memcpy(entries[i].collection + off, cname, clen + 1U);
+                    off += clen;
+                }
+            }
+        }
+    }
+}
+
+static bool bw_parse_id_name_array(JsonParser *p,
+                                   size_t depth,
+                                   BwIdNameMap *map,
+                                   const char *arr_label,
+                                   BwItemBuf *scratch) {
+    char ch = '\0';
+    if (!jp_peek_char(p, &ch)) {
+        jp_fail(p, "Unexpected end of JSON reading metadata array.");
+        return false;
+    }
+    if (ch == 'n') {
+        return jp_parse_null(p);
+    }
+    if (depth >= JSON_MAX_DEPTH) {
+        jp_fail(p, "JSON nesting depth exceeds maximum.");
+        return false;
+    }
+    if (!jp_consume(p, '[')) {
+        jp_fail(p, "Expected array in Bitwarden metadata field.");
+        return false;
+    }
+    if (jp_consume(p, ']')) {
+        return true;
+    }
+
+    for (;;) {
+        if (!jp_consume(p, '{')) {
+            jp_fail(p, "Expected object inside Bitwarden folders/collections array.");
+            return false;
+        }
+        char entry_id[BW_ID_STR_MAX];
+        char raw_name[JSON_TEXT_SCRATCH];
+        entry_id[0] = '\0';
+        raw_name[0] = '\0';
+
+        if (!jp_consume(p, '}')) {
+            for (;;) {
+                if (!jp_parse_string(p, scratch->key_buf, sizeof(scratch->key_buf), true, NULL) ||
+                    !jp_consume(p, ':')) {
+                    if (!p->has_err) {
+                        jp_fail(p, "Malformed object inside Bitwarden folders/collections.");
+                    }
+                    return false;
+                }
+                if (strcmp(scratch->key_buf, "id") == 0) {
+                    if (!jp_parse_string_or_null(p, entry_id, sizeof(entry_id), true, NULL)) {
+                        return false;
+                    }
+                } else if (strcmp(scratch->key_buf, "name") == 0) {
+                    if (!jp_parse_string_or_null(p, raw_name, sizeof(raw_name), true, NULL)) {
+                        return false;
+                    }
+                } else {
+                    if (!jp_skip_value(p, depth + 2U)) {
+                        return false;
+                    }
+                }
+
+                if (jp_consume(p, ',')) {
+                    continue;
+                }
+                if (jp_consume(p, '}')) {
+                    break;
+                }
+                jp_fail(p, "Expected ',' or '}' in Bitwarden folder/collection object.");
+                return false;
+            }
+        }
+
+        if (!bw_id_name_map_push(map, entry_id, raw_name)) {
+            jp_fail(p, "Out of memory storing Bitwarden metadata.");
+            crypto_wipe(raw_name, sizeof(raw_name));
+            return false;
+        }
+        crypto_wipe(raw_name, sizeof(raw_name));
+
+        if (jp_consume(p, ',')) {
+            continue;
+        }
+        if (jp_consume(p, ']')) {
+            (void)arr_label;
+            return true;
+        }
+        jp_fail(p, "Expected ',' or ']' in Bitwarden folders/collections array.");
+        return false;
+    }
+}
+
+static bool bw_parse_collection_ids_array(JsonParser *p, size_t depth, BwItemBuf *item) {
+    char ch = '\0';
+    if (!jp_peek_char(p, &ch)) {
+        jp_fail(p, "Unexpected end of JSON in item collectionIds.");
+        return false;
+    }
+    if (ch == 'n') {
+        return jp_parse_null(p);
+    }
+    if (depth >= JSON_MAX_DEPTH) {
+        jp_fail(p, "JSON nesting depth exceeds maximum.");
+        return false;
+    }
+    if (!jp_consume(p, '[')) {
+        jp_fail(p, "Expected array for item collectionIds.");
+        return false;
+    }
+    if (jp_consume(p, ']')) {
+        return true;
+    }
+
+    for (;;) {
+        char cid[BW_ID_STR_MAX];
+        cid[0] = '\0';
+        if (!jp_parse_string_or_null(p, cid, sizeof(cid), true, NULL)) {
+            return false;
+        }
+        if (cid[0] != '\0' && item->coll_count < BW_ITEM_COLL_MAX) {
+            memcpy(item->coll_ids[item->coll_count++], cid, sizeof(cid));
+        }
+
+        if (jp_consume(p, ',')) {
+            continue;
+        }
+        if (jp_consume(p, ']')) {
+            return true;
+        }
+        jp_fail(p, "Expected ',' or ']' in Bitwarden collectionIds array.");
+        return false;
+    }
+}
+
 static bool bw_parse_item(JsonParser *p, size_t depth, BwItemBuf *item) {
     if (depth >= JSON_MAX_DEPTH) {
         jp_fail(p, "JSON nesting depth exceeds maximum.");
@@ -868,6 +1202,14 @@ static bool bw_parse_item(JsonParser *p, size_t depth, BwItemBuf *item) {
                 return false;
             }
             item->has_type = true;
+        } else if (strcmp(item->key_buf, "folderId") == 0) {
+            if (!jp_parse_string_or_null(p, item->folder_id, sizeof(item->folder_id), true, NULL)) {
+                return false;
+            }
+        } else if (strcmp(item->key_buf, "collectionIds") == 0) {
+            if (!bw_parse_collection_ids_array(p, depth + 1U, item)) {
+                return false;
+            }
         } else if (strcmp(item->key_buf, "name") == 0) {
             if (!jp_parse_string_or_null(p, item->name_raw, sizeof(item->name_raw), true, NULL)) {
                 return false;
@@ -1054,7 +1396,14 @@ bool transfer_import_bitwarden_json_buf(sqlite3 *db,
     VaultEntry *entries = NULL;
     size_t entry_count = 0;
     size_t entry_cap = 0;
+    BwEntryOrgLinks *links = NULL;
+    size_t link_count = 0U;
+    size_t link_cap = 0U;
+    BwIdNameMap folders_map = {NULL, 0U, 0U};
+    BwIdNameMap colls_map = {NULL, 0U, 0U};
     size_t pre_skipped = 0;
+    bool has_folders = false;
+    bool has_colls = false;
     bool has_items = false;
     bool ok = true;
 
@@ -1084,6 +1433,28 @@ bool transfer_import_bitwarden_json_buf(sqlite3 *db,
                     ok = false;
                     break;
                 }
+            } else if (strcmp(item->key_buf, "folders") == 0) {
+                if (has_folders) {
+                    jp_fail(&parser, "Duplicate 'folders' array in Bitwarden JSON.");
+                    ok = false;
+                    break;
+                }
+                has_folders = true;
+                if (!bw_parse_id_name_array(&parser, 1U, &folders_map, "folders", item)) {
+                    ok = false;
+                    break;
+                }
+            } else if (strcmp(item->key_buf, "collections") == 0) {
+                if (has_colls) {
+                    jp_fail(&parser, "Duplicate 'collections' array in Bitwarden JSON.");
+                    ok = false;
+                    break;
+                }
+                has_colls = true;
+                if (!bw_parse_id_name_array(&parser, 1U, &colls_map, "collections", item)) {
+                    ok = false;
+                    break;
+                }
             } else if (strcmp(item->key_buf, "items") == 0) {
                 if (has_items) {
                     jp_fail(&parser, "Duplicate 'items' array in Bitwarden JSON.");
@@ -1099,6 +1470,7 @@ bool transfer_import_bitwarden_json_buf(sqlite3 *db,
                 if (!jp_consume(&parser, ']')) {
                     for (;;) {
                         bw_reset_item(item);
+                        size_t prev_count = entry_count;
                         if (!bw_parse_item(&parser, 2U, item) ||
                             !bw_emit_item_entries(item,
                                                   scratch_entry,
@@ -1107,6 +1479,16 @@ bool transfer_import_bitwarden_json_buf(sqlite3 *db,
                                                   &entry_cap,
                                                   &pre_skipped,
                                                   &parser)) {
+                            ok = false;
+                            break;
+                        }
+                        if (entry_count > prev_count &&
+                            !bw_links_append_copies(&links,
+                                                    &link_count,
+                                                    &link_cap,
+                                                    item,
+                                                    entry_count - prev_count)) {
+                            jp_fail(&parser, "Out of memory recording Bitwarden folder/collection links.");
                             ok = false;
                             break;
                         }
@@ -1164,6 +1546,7 @@ bool transfer_import_bitwarden_json_buf(sqlite3 *db,
             out_stats->imported = 0;
             out_stats->skipped = pre_skipped;
         } else {
+            bw_resolve_org_links(entries, links, entry_count, &folders_map, &colls_map);
             ok = transfer_int_insert_entries_atomic(db,
                                                     dek,
                                                     entries,
@@ -1178,6 +1561,9 @@ bool transfer_import_bitwarden_json_buf(sqlite3 *db,
         }
     }
 
+    bw_links_free(links, link_count);
+    bw_id_name_map_free(&folders_map);
+    bw_id_name_map_free(&colls_map);
     cpass_secret_free(entries);
     return ok;
 }
@@ -1398,22 +1784,200 @@ static bool jw_write_passkey(JsonWriter *w, const VaultPasskey *pk) {
     return jw_str(w, "          }\n        ]");
 }
 
-static bool jw_write_entry(JsonWriter *w, const VaultEntry *entry, bool trailing_comma) {
+typedef struct {
+    char name[MAX_COLLECTION_LEN];
+    char uuid[37];
+} BwUuidEntry;
+
+typedef struct {
+    BwUuidEntry *items;
+    size_t       count;
+    size_t       cap;
+} BwUuidMap;
+
+static void bw_uuid_map_free(BwUuidMap *m) {
+    if (!m) {
+        return;
+    }
+    if (m->items && m->cap > 0U) {
+        crypto_wipe(m->items, m->cap * sizeof(BwUuidEntry));
+        free(m->items);
+    }
+    m->items = NULL;
+    m->count = 0U;
+    m->cap = 0U;
+}
+
+static const char *bw_uuid_map_find(const BwUuidMap *m, const char *name) {
+    if (!m || !name || name[0] == '\0') {
+        return NULL;
+    }
+    for (size_t i = 0U; i < m->count; i++) {
+        if (strcmp(m->items[i].name, name) == 0) {
+            return m->items[i].uuid;
+        }
+    }
+    return NULL;
+}
+
+static const char *bw_uuid_map_get_or_add(BwUuidMap *m, const char *name) {
+    if (!m || !name || name[0] == '\0') {
+        return NULL;
+    }
+    const char *existing = bw_uuid_map_find(m, name);
+    if (existing) {
+        return existing;
+    }
+    if (m->count == m->cap) {
+        size_t new_cap = (m->cap == 0U) ? 16U : (m->cap * 2U);
+        if (new_cap <= m->cap || new_cap > SIZE_MAX / sizeof(BwUuidEntry)) {
+            return NULL;
+        }
+        BwUuidEntry *next = calloc(new_cap, sizeof(BwUuidEntry));
+        if (!next) {
+            return NULL;
+        }
+        if (m->items && m->count > 0U) {
+            memcpy(next, m->items, m->count * sizeof(BwUuidEntry));
+            crypto_wipe(m->items, m->count * sizeof(BwUuidEntry));
+            free(m->items);
+        }
+        m->items = next;
+        m->cap = new_cap;
+    }
+    BwUuidEntry *dst = &m->items[m->count++];
+    (void)snprintf(dst->name, sizeof(dst->name), "%s", name);
+    generate_uuid_v4(dst->uuid);
+    return dst->uuid;
+}
+
+static bool bw_collect_org_colls(const char *collection,
+                                 const char *folder,
+                                 BwUuidMap *colls_map,
+                                 const char **out_uuids,
+                                 size_t *out_count,
+                                 size_t max_out) {
+    if (out_count) {
+        *out_count = 0U;
+    }
+    size_t collected = 0U;
+
+    if (collection && collection[0] != '\0') {
+        const char *p = collection;
+        while (*p != '\0') {
+            while (*p == ',' || *p == ' ' || *p == '\t') {
+                p++;
+            }
+            if (*p == '\0') {
+                break;
+            }
+            const char *start = p;
+            while (*p != '\0' && *p != ',') {
+                p++;
+            }
+            size_t len = (size_t)(p - start);
+            while (len > 0U && (start[len - 1U] == ' ' || start[len - 1U] == '\t')) {
+                len--;
+            }
+            if (len > 0U) {
+                if (len >= MAX_COLLECTION_LEN) {
+                    len = MAX_COLLECTION_LEN - 1U;
+                }
+                char tok[MAX_COLLECTION_LEN];
+                memcpy(tok, start, len);
+                tok[len] = '\0';
+                const char *uuid = bw_uuid_map_get_or_add(colls_map, tok);
+                crypto_wipe(tok, sizeof(tok));
+                if (!uuid) {
+                    return false;
+                }
+                bool dup = false;
+                for (size_t i = 0U; i < collected; i++) {
+                    if (strcmp(out_uuids[i], uuid) == 0) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && collected < max_out) {
+                    out_uuids[collected++] = uuid;
+                }
+            }
+            if (*p == ',') {
+                p++;
+            }
+        }
+    }
+
+    if (collected == 0U) {
+        const char *fb = (folder && folder[0] != '\0') ? folder : "Default";
+        const char *uuid = bw_uuid_map_get_or_add(colls_map, fb);
+        if (!uuid) {
+            return false;
+        }
+        if (collected < max_out) {
+            out_uuids[collected++] = uuid;
+        }
+    }
+
+    if (out_count) {
+        *out_count = collected;
+    }
+    return true;
+}
+
+static bool jw_write_entry(JsonWriter *w,
+                           const VaultEntry *entry,
+                           bool org_mode,
+                           const char *org_uuid,
+                           const BwUuidMap *folders_map,
+                           BwUuidMap *colls_map,
+                           bool trailing_comma) {
     char uuid[37];
     generate_uuid_v4(uuid);
 
+    const char *folder_uuid = NULL;
+    if (!org_mode && entry->folder[0] != '\0') {
+        folder_uuid = bw_uuid_map_find(folders_map, entry->folder);
+    }
+
     bool ok = jw_str(w, "    {\n") &&
               jw_str(w, "      \"id\": ") && jw_json_str(w, uuid) && jw_str(w, ",\n") &&
-              jw_str(w, "      \"organizationId\": null,\n") &&
-              jw_str(w, "      \"folderId\": null,\n") &&
-              jw_str(w, "      \"type\": 1,\n") &&
-              jw_str(w, "      \"reprompt\": 0,\n") &&
-              jw_str(w, "      \"name\": ") && jw_json_str(w, entry->title) && jw_str(w, ",\n") &&
-              jw_str(w, "      \"notes\": ") && jw_json_str_or_null(w, entry->notes) && jw_str(w, ",\n") &&
-              jw_str(w, "      \"favorite\": false,\n") &&
-              jw_str(w, "      \"login\": {\n") &&
-              jw_str(w, "        \"fido2Credentials\": ") && jw_write_passkey(w, &entry->passkey) && jw_str(w, ",\n") &&
-              jw_str(w, "        \"uris\": ");
+              jw_str(w, "      \"organizationId\": ") &&
+              jw_json_str_or_null(w, org_mode ? org_uuid : NULL) && jw_str(w, ",\n") &&
+              jw_str(w, "      \"folderId\": ") && jw_json_str_or_null(w, folder_uuid) && jw_str(w, ",\n");
+
+    if (ok && org_mode) {
+        const char *item_cuuids[BW_ITEM_COLL_MAX];
+        size_t item_ccount = 0U;
+        if (!bw_collect_org_colls(entry->collection,
+                                  entry->folder,
+                                  colls_map,
+                                  item_cuuids,
+                                  &item_ccount,
+                                  BW_ITEM_COLL_MAX)) {
+            ok = false;
+        } else {
+            ok = jw_str(w, "      \"collectionIds\": [");
+            for (size_t c = 0U; ok && c < item_ccount; c++) {
+                ok = (c == 0U ? jw_str(w, "\n        ") : jw_str(w, ",\n        ")) &&
+                     jw_json_str(w, item_cuuids[c]);
+            }
+            if (ok) {
+                ok = jw_str(w, item_ccount > 0U ? "\n      ],\n" : "],\n");
+            }
+        }
+    }
+
+    if (ok) {
+        ok = jw_str(w, "      \"type\": 1,\n") &&
+             jw_str(w, "      \"reprompt\": 0,\n") &&
+             jw_str(w, "      \"name\": ") && jw_json_str(w, entry->title) && jw_str(w, ",\n") &&
+             jw_str(w, "      \"notes\": ") && jw_json_str_or_null(w, entry->notes) && jw_str(w, ",\n") &&
+             jw_str(w, "      \"favorite\": false,\n") &&
+             jw_str(w, "      \"login\": {\n") &&
+             jw_str(w, "        \"fido2Credentials\": ") && jw_write_passkey(w, &entry->passkey) && jw_str(w, ",\n") &&
+             jw_str(w, "        \"uris\": ");
+    }
 
     if (ok) {
         if (entry->url[0] != '\0') {
@@ -1438,6 +2002,7 @@ static bool jw_write_entry(JsonWriter *w, const VaultEntry *entry, bool trailing
 
 static bool serialize_bitwarden_json_locked(sqlite3 *db,
                                           const uint8_t dek[VAULT_KEY_LEN],
+                                          bool org_mode,
                                           uint8_t **out_json,
                                           size_t *out_len,
                                           size_t *out_count,
@@ -1469,7 +2034,57 @@ static bool serialize_bitwarden_json_locked(sqlite3 *db,
         return false;
     }
 
-    bool ok = jw_str(&w, "{\n  \"encrypted\": false,\n  \"folders\": [],\n  \"items\": [");
+    BwUuidMap folders_map = {NULL, 0U, 0U};
+    BwUuidMap colls_map = {NULL, 0U, 0U};
+    char org_uuid[37];
+    generate_uuid_v4(org_uuid);
+
+    bool ok = true;
+    for (size_t i = 0U; ok && i < count; i++) {
+        if (org_mode) {
+            const char *dummy[BW_ITEM_COLL_MAX];
+            size_t dummy_n = 0U;
+            if (!bw_collect_org_colls(list[i].collection,
+                                      list[i].folder,
+                                      &colls_map,
+                                      dummy,
+                                      &dummy_n,
+                                      BW_ITEM_COLL_MAX)) {
+                ok = false;
+            }
+        } else if (list[i].folder[0] != '\0') {
+            if (!bw_uuid_map_get_or_add(&folders_map, list[i].folder)) {
+                ok = false;
+            }
+        }
+    }
+
+    if (ok) {
+        if (org_mode) {
+            ok = jw_str(&w, "{\n  \"encrypted\": false,\n  \"collections\": [");
+            for (size_t i = 0U; ok && i < colls_map.count; i++) {
+                ok = jw_str(&w, i == 0U ? "\n    {\n      \"id\": " : ",\n    {\n      \"id\": ") &&
+                     jw_json_str(&w, colls_map.items[i].uuid) && jw_str(&w, ",\n") &&
+                     jw_str(&w, "      \"organizationId\": ") && jw_json_str(&w, org_uuid) && jw_str(&w, ",\n") &&
+                     jw_str(&w, "      \"name\": ") && jw_json_str(&w, colls_map.items[i].name) && jw_str(&w, ",\n") &&
+                     jw_str(&w, "      \"externalId\": null\n    }");
+            }
+            if (ok) {
+                ok = jw_str(&w, colls_map.count > 0U ? "\n  ],\n  \"items\": [" : "],\n  \"items\": [");
+            }
+        } else {
+            ok = jw_str(&w, "{\n  \"encrypted\": false,\n  \"folders\": [");
+            for (size_t i = 0U; ok && i < folders_map.count; i++) {
+                ok = jw_str(&w, i == 0U ? "\n    {\n      \"id\": " : ",\n    {\n      \"id\": ") &&
+                     jw_json_str(&w, folders_map.items[i].uuid) && jw_str(&w, ",\n") &&
+                     jw_str(&w, "      \"name\": ") && jw_json_str(&w, folders_map.items[i].name) && jw_str(&w, "\n    }");
+            }
+            if (ok) {
+                ok = jw_str(&w, folders_map.count > 0U ? "\n  ],\n  \"items\": [" : "],\n  \"items\": [");
+            }
+        }
+    }
+
     if (ok && count > 0U) {
         ok = jw_str(&w, "\n");
     }
@@ -1481,7 +2096,13 @@ static bool serialize_bitwarden_json_locked(sqlite3 *db,
             ok = false;
             break;
         }
-        if (!jw_write_entry(&w, entry, i + 1U < count)) {
+        if (!jw_write_entry(&w,
+                            entry,
+                            org_mode,
+                            org_uuid,
+                            &folders_map,
+                            &colls_map,
+                            i + 1U < count)) {
             transfer_int_set_err(err_buf, err_cap, "Failed serializing Bitwarden JSON entries.");
             ok = false;
             break;
@@ -1496,6 +2117,8 @@ static bool serialize_bitwarden_json_locked(sqlite3 *db,
         }
     }
 
+    bw_uuid_map_free(&folders_map);
+    bw_uuid_map_free(&colls_map);
     cpass_secret_free(entry);
     if (list) {
         crypto_wipe(list, count * sizeof(VaultSummary));
@@ -1538,12 +2161,13 @@ static bool write_new_exclusive_file(const char *out_path,
     return transfer_int_close_sync_fd(fd, out_path, err_buf, err_cap);
 }
 
-bool transfer_export_bitwarden_json(sqlite3 *db,
-                                    const uint8_t dek[VAULT_KEY_LEN],
-                                    const char *out_path,
-                                    size_t *out_exported_count,
-                                    char *err_buf,
-                                    size_t err_cap) {
+static bool export_bitwarden_json_common(sqlite3 *db,
+                                         const uint8_t dek[VAULT_KEY_LEN],
+                                         const char *out_path,
+                                         bool org_mode,
+                                         size_t *out_exported_count,
+                                         char *err_buf,
+                                         size_t err_cap) {
     if (!db || !dek || !out_path || out_path[0] == '\0') {
         transfer_int_set_err(err_buf, err_cap, "Invalid Bitwarden JSON export arguments.");
         return false;
@@ -1555,7 +2179,7 @@ bool transfer_export_bitwarden_json(sqlite3 *db,
     uint8_t *json_buf = NULL;
     size_t json_len = 0U;
     size_t count = 0U;
-    if (!serialize_bitwarden_json_locked(db, dek, &json_buf, &json_len, &count, err_buf, err_cap)) {
+    if (!serialize_bitwarden_json_locked(db, dek, org_mode, &json_buf, &json_len, &count, err_buf, err_cap)) {
         return false;
     }
 
@@ -1574,6 +2198,24 @@ bool transfer_export_bitwarden_json(sqlite3 *db,
         *out_exported_count = count;
     }
     return true;
+}
+
+bool transfer_export_bitwarden_json(sqlite3 *db,
+                                    const uint8_t dek[VAULT_KEY_LEN],
+                                    const char *out_path,
+                                    size_t *out_exported_count,
+                                    char *err_buf,
+                                    size_t err_cap) {
+    return export_bitwarden_json_common(db, dek, out_path, false, out_exported_count, err_buf, err_cap);
+}
+
+bool transfer_export_bitwarden_org_json(sqlite3 *db,
+                                        const uint8_t dek[VAULT_KEY_LEN],
+                                        const char *out_path,
+                                        size_t *out_exported_count,
+                                        char *err_buf,
+                                        size_t err_cap) {
+    return export_bitwarden_json_common(db, dek, out_path, true, out_exported_count, err_buf, err_cap);
 }
 
 /* ---------------- Bitwarden Password-Protected Encrypted JSON ---------------- */
@@ -2069,13 +2711,14 @@ bool transfer_import_bitwarden_json_encrypted(sqlite3 *db,
     return ok;
 }
 
-bool transfer_export_bitwarden_json_encrypted(sqlite3 *db,
-                                              const uint8_t dek[VAULT_KEY_LEN],
-                                              const char *out_path,
-                                              const char *backup_password,
-                                              size_t *out_exported_count,
-                                              char *err_buf,
-                                              size_t err_cap) {
+static bool export_bitwarden_json_encrypted_common(sqlite3 *db,
+                                                   const uint8_t dek[VAULT_KEY_LEN],
+                                                   const char *out_path,
+                                                   const char *backup_password,
+                                                   bool org_mode,
+                                                   size_t *out_exported_count,
+                                                   char *err_buf,
+                                                   size_t err_cap) {
     if (!db || !dek || !out_path || out_path[0] == '\0' ||
         !backup_password || backup_password[0] == '\0') {
         transfer_int_set_err(err_buf, err_cap, "Invalid encrypted Bitwarden JSON export arguments.");
@@ -2088,7 +2731,7 @@ bool transfer_export_bitwarden_json_encrypted(sqlite3 *db,
     uint8_t *pt_json = NULL;
     size_t pt_len = 0U;
     size_t count = 0U;
-    if (!serialize_bitwarden_json_locked(db, dek, &pt_json, &pt_len, &count, err_buf, err_cap)) {
+    if (!serialize_bitwarden_json_locked(db, dek, org_mode, &pt_json, &pt_len, &count, err_buf, err_cap)) {
         return false;
     }
 
@@ -2208,6 +2851,40 @@ bool transfer_export_bitwarden_json_encrypted(sqlite3 *db,
         *out_exported_count = count;
     }
     return true;
+}
+
+bool transfer_export_bitwarden_json_encrypted(sqlite3 *db,
+                                              const uint8_t dek[VAULT_KEY_LEN],
+                                              const char *out_path,
+                                              const char *backup_password,
+                                              size_t *out_exported_count,
+                                              char *err_buf,
+                                              size_t err_cap) {
+    return export_bitwarden_json_encrypted_common(db,
+                                                  dek,
+                                                  out_path,
+                                                  backup_password,
+                                                  false,
+                                                  out_exported_count,
+                                                  err_buf,
+                                                  err_cap);
+}
+
+bool transfer_export_bitwarden_org_json_encrypted(sqlite3 *db,
+                                                  const uint8_t dek[VAULT_KEY_LEN],
+                                                  const char *out_path,
+                                                  const char *backup_password,
+                                                  size_t *out_exported_count,
+                                                  char *err_buf,
+                                                  size_t err_cap) {
+    return export_bitwarden_json_encrypted_common(db,
+                                                  dek,
+                                                  out_path,
+                                                  backup_password,
+                                                  true,
+                                                  out_exported_count,
+                                                  err_buf,
+                                                  err_cap);
 }
 
 /* ---------------- Shared JSON / Buffer Helpers (transfer_internal.h) ---------------- */

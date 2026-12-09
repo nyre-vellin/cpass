@@ -7,6 +7,7 @@
 #include "runtime.h"
 #include "sandbox.h"
 #include "session.h"
+#include "sss.h"
 #include "totp.h"
 #include "transfer.h"
 #include "vault.h"
@@ -195,7 +196,7 @@ static size_t sanitized_display_width(const char *s) {
     return total;
 }
 
-static void print_sanitized(const char *s) {
+static void fprint_sanitized(FILE *stream, const char *s) {
     if (!s) {
         return;
     }
@@ -209,11 +210,15 @@ static void print_sanitized(const char *s) {
             break;
         }
         if (!valid || vault_is_disallowed_cp(cp)) {
-            putchar('?');
+            fputc('?', stream);
         } else {
-            fwrite(s + prev, 1U, off - prev, stdout);
+            fwrite(s + prev, 1U, off - prev, stream);
         }
     }
+}
+
+static void print_sanitized(const char *s) {
+    fprint_sanitized(stdout, s);
 }
 
 static void print_utf8_col(const char *s, size_t col_width) {
@@ -707,6 +712,22 @@ static bool handle_add(CpassSession *session) {
         goto cleanup;
     }
 
+    printf("Folder (optional): ");
+    fflush(stdout);
+    st = read_line(entry->folder, sizeof(entry->folder));
+    if (st != INPUT_OK) {
+        keep_running = report_bad_input(st, "Folder", sizeof(entry->folder) - 1U);
+        goto cleanup;
+    }
+
+    printf("Collection (optional): ");
+    fflush(stdout);
+    st = read_line(entry->collection, sizeof(entry->collection));
+    if (st != INPUT_OK) {
+        keep_running = report_bad_input(st, "Collection", sizeof(entry->collection) - 1U);
+        goto cleanup;
+    }
+
     char choice[8];
     printf("Generate strong random password? [Y/n]: ");
     fflush(stdout);
@@ -843,6 +864,16 @@ static bool handle_view(CpassSession *session) {
     printf("\nURL:      ");
     print_sanitized(entry->url);
     printf("\n");
+    if (entry->folder[0] != '\0') {
+        printf("Folder:   ");
+        print_sanitized(entry->folder);
+        printf("\n");
+    }
+    if (entry->collection[0] != '\0') {
+        printf("Collection: ");
+        print_sanitized(entry->collection);
+        printf("\n");
+    }
     if (entry->notes[0] != '\0') {
         printf("Notes:    ");
         print_sanitized(entry->notes);
@@ -950,7 +981,9 @@ static bool handle_edit(CpassSession *session) {
 
     if (!prompt_edit_field("Title", cur->title, upd->title, sizeof(upd->title), true, &keep_running) ||
         !prompt_edit_field("Username", cur->username, upd->username, sizeof(upd->username), false, &keep_running) ||
-        !prompt_edit_field("URL", cur->url, upd->url, sizeof(upd->url), false, &keep_running)) {
+        !prompt_edit_field("URL", cur->url, upd->url, sizeof(upd->url), false, &keep_running) ||
+        !prompt_edit_field("Folder", cur->folder, upd->folder, sizeof(upd->folder), false, &keep_running) ||
+        !prompt_edit_field("Collection", cur->collection, upd->collection, sizeof(upd->collection), false, &keep_running)) {
         goto cleanup;
     }
 
@@ -1221,7 +1254,8 @@ typedef enum {
     CMD_TOTP,
     CMD_EXPORT,
     CMD_IMPORT,
-    CMD_AGENT
+    CMD_AGENT,
+    CMD_EMERGENCY
 } CliCommand;
 
 typedef enum {
@@ -1231,6 +1265,13 @@ typedef enum {
 } AgentSubCmd;
 
 typedef enum {
+    EM_SUB_SETUP = 0,
+    EM_SUB_STATUS,
+    EM_SUB_REVOKE,
+    EM_SUB_RECOVER
+} EmergencySubCmd;
+
+typedef enum {
     XFER_FMT_AUTO = 0,
     XFER_FMT_CPASS,
     XFER_FMT_CSV,
@@ -1238,6 +1279,8 @@ typedef enum {
     XFER_FMT_ZIP_AUTO,
     XFER_FMT_BW_JSON,
     XFER_FMT_BW_ENC_JSON,
+    XFER_FMT_BW_ORG_JSON,
+    XFER_FMT_BW_ORG_ENC_JSON,
     XFER_FMT_PROTON_ZIP,
     XFER_FMT_PROTON_JSON,
     XFER_FMT_PROTON_PGP_ZIP,
@@ -1245,16 +1288,22 @@ typedef enum {
 } CliTransferFmt;
 
 typedef struct {
-    CliCommand     cmd;
-    const char    *vault_override;
-    bool           show_help;
-    bool           reveal;
-    bool           no_agent;
-    bool           no_sandbox;
-    int            gen_len;
-    const char    *target;
-    CliTransferFmt xfer_fmt;
-    AgentSubCmd    agent_sub;
+    CliCommand      cmd;
+    const char     *vault_override;
+    bool            show_help;
+    bool            reveal;
+    bool            no_agent;
+    bool            no_sandbox;
+    int             gen_len;
+    const char     *target;
+    CliTransferFmt  xfer_fmt;
+    AgentSubCmd     agent_sub;
+    EmergencySubCmd em_sub;
+    int             em_threshold;
+    int             em_shares;
+    const char     *em_label;
+    bool            em_rotate_dek;
+    int64_t         em_slot_id;
 } CliOptions;
 
 static bool ascii_streq_ci(const char *a, const char *b) {
@@ -1309,17 +1358,23 @@ static bool exec_export_file(CpassSession *session,
     char err[256];
     err[0] = '\0';
 
-    if (fmt == XFER_FMT_BW_JSON || fmt == XFER_FMT_PROTON_ZIP || fmt == XFER_FMT_PROTON_JSON) {
+    if (fmt == XFER_FMT_BW_JSON || fmt == XFER_FMT_BW_ORG_JSON ||
+        fmt == XFER_FMT_PROTON_ZIP || fmt == XFER_FMT_PROTON_JSON) {
         const char *label = (fmt == XFER_FMT_BW_JSON)
                                 ? "Plaintext Bitwarden JSON"
-                                : (fmt == XFER_FMT_PROTON_ZIP ? "Plaintext Proton Pass ZIP"
-                                                              : "Plaintext Proton Pass JSON");
-        const char *fail_pfx = (fmt == XFER_FMT_BW_JSON)
+                            : (fmt == XFER_FMT_BW_ORG_JSON)
+                                ? "Plaintext Bitwarden Organization JSON"
+                            : (fmt == XFER_FMT_PROTON_ZIP
+                                ? "Plaintext Proton Pass ZIP"
+                                : "Plaintext Proton Pass JSON");
+        const char *fail_pfx = (fmt == XFER_FMT_BW_JSON || fmt == XFER_FMT_BW_ORG_JSON)
                                    ? "Bitwarden JSON export failed"
                                    : (fmt == XFER_FMT_PROTON_ZIP ? "Proton Pass ZIP export failed"
                                                                  : "Proton Pass JSON export failed");
         bool ok = (fmt == XFER_FMT_BW_JSON)
                       ? session_export_bitwarden_json(session, path, &exported, err, sizeof(err))
+                  : (fmt == XFER_FMT_BW_ORG_JSON)
+                      ? session_export_bitwarden_org_json(session, path, &exported, err, sizeof(err))
                   : (fmt == XFER_FMT_PROTON_ZIP)
                       ? session_export_proton_zip(session, path, &exported, err, sizeof(err))
                       : session_export_proton_json(session, path, &exported, err, sizeof(err));
@@ -1328,7 +1383,7 @@ static bool exec_export_file(CpassSession *session,
             *out_success = true;
         } else {
             fprintf(stderr, "%s: ", fail_pfx);
-            print_sanitized(err[0] != '\0' ? err : "unknown error");
+            fprint_sanitized(stderr, err[0] != '\0' ? err : "unknown error");
             fprintf(stderr, "\n");
         }
         return g_term_signal == 0 && !g_timed_out;
@@ -1346,7 +1401,8 @@ static bool exec_export_file(CpassSession *session,
     memset(pass2, 0, MAX_PASS_LEN);
 
     bool keep_running = true;
-    bool is_bw_enc = (fmt == XFER_FMT_BW_ENC_JSON);
+    bool is_bw_enc = (fmt == XFER_FMT_BW_ENC_JSON || fmt == XFER_FMT_BW_ORG_ENC_JSON);
+    bool is_bw_org_enc = (fmt == XFER_FMT_BW_ORG_ENC_JSON);
     bool is_proton_pgp = (fmt == XFER_FMT_PROTON_PGP_ZIP || fmt == XFER_FMT_PROTON_PGP);
     const char *p1 = is_bw_enc      ? "Set Bitwarden backup password: "
                    : is_proton_pgp  ? "Set Proton Pass PGP password: "
@@ -1364,17 +1420,21 @@ static bool exec_export_file(CpassSession *session,
     }
 
     if (is_bw_enc) {
-        printf("Encrypting Bitwarden backup with Argon2id...\n");
-        if (session_export_bitwarden_json_encrypted(session, path, pass1, &exported, err, sizeof(err))) {
-            printf("Exported %zu entr%s (encrypted Bitwarden JSON, Argon2id) to '",
+        printf("Encrypting Bitwarden%s backup with Argon2id...\n", is_bw_org_enc ? " Organization" : "");
+        bool ok = is_bw_org_enc
+                      ? session_export_bitwarden_org_json_encrypted(session, path, pass1, &exported, err, sizeof(err))
+                      : session_export_bitwarden_json_encrypted(session, path, pass1, &exported, err, sizeof(err));
+        if (ok) {
+            printf("Exported %zu entr%s (encrypted Bitwarden%s JSON, Argon2id) to '",
                    exported,
-                   exported == 1U ? "y" : "ies");
+                   exported == 1U ? "y" : "ies",
+                   is_bw_org_enc ? " Organization" : "");
             print_sanitized(path);
             printf("'.\n");
             *out_success = true;
         } else {
             fprintf(stderr, "Encrypted Bitwarden JSON export failed: ");
-            print_sanitized(err[0] != '\0' ? err : "unknown error");
+            fprint_sanitized(stderr, err[0] != '\0' ? err : "unknown error");
             fprintf(stderr, "\n");
         }
     } else if (is_proton_pgp) {
@@ -1393,7 +1453,7 @@ static bool exec_export_file(CpassSession *session,
             *out_success = true;
         } else {
             fprintf(stderr, "Proton Pass PGP%s export failed: ", as_zip ? " ZIP" : "");
-            print_sanitized(err[0] != '\0' ? err : "unknown error");
+            fprint_sanitized(stderr, err[0] != '\0' ? err : "unknown error");
             fprintf(stderr, "\n");
         }
     } else {
@@ -1405,7 +1465,7 @@ static bool exec_export_file(CpassSession *session,
             *out_success = true;
         } else {
             fprintf(stderr, "Export failed: ");
-            print_sanitized(err[0] != '\0' ? err : "unknown error");
+            fprint_sanitized(stderr, err[0] != '\0' ? err : "unknown error");
             fprintf(stderr, "\n");
         }
     }
@@ -1418,7 +1478,7 @@ cleanup:
 
 static bool handle_export(CpassSession *session) {
     char fmt_in[32];
-    printf("Export format ([1] Encrypted .cpass  [2] Encrypted Bitwarden JSON  [3] Encrypted Proton Pass PGP ZIP  [4] Encrypted Proton Pass .pgp  [5] Plaintext Bitwarden JSON  [6] Plaintext Proton Pass ZIP  [7] Plaintext Proton Pass JSON): ");
+    printf("Export format ([1] Encrypted .cpass  [2] Encrypted Bitwarden JSON  [3] Encrypted Bitwarden Org JSON  [4] Encrypted Proton Pass PGP ZIP  [5] Encrypted Proton Pass .pgp  [6] Plaintext Bitwarden JSON  [7] Plaintext Bitwarden Org JSON  [8] Plaintext Proton Pass ZIP  [9] Plaintext Proton Pass JSON): ");
     fflush(stdout);
     InputStatus st = read_line(fmt_in, sizeof(fmt_in));
     if (st != INPUT_OK) {
@@ -1433,19 +1493,27 @@ static bool handle_export(CpassSession *session) {
                ascii_streq_ci(fmt_in, "bw-enc-json")) {
         fmt = XFER_FMT_BW_ENC_JSON;
     } else if (strcmp(fmt_in, "3") == 0 ||
+               ascii_streq_ci(fmt_in, "bitwarden-org-enc-json") ||
+               ascii_streq_ci(fmt_in, "bw-org-enc-json")) {
+        fmt = XFER_FMT_BW_ORG_ENC_JSON;
+    } else if (strcmp(fmt_in, "4") == 0 ||
                ascii_streq_ci(fmt_in, "proton-pgp-zip") ||
                ascii_streq_ci(fmt_in, "proton-enc-zip")) {
         fmt = XFER_FMT_PROTON_PGP_ZIP;
-    } else if (strcmp(fmt_in, "4") == 0 || ascii_streq_ci(fmt_in, "proton-pgp")) {
+    } else if (strcmp(fmt_in, "5") == 0 || ascii_streq_ci(fmt_in, "proton-pgp")) {
         fmt = XFER_FMT_PROTON_PGP;
-    } else if (strcmp(fmt_in, "5") == 0 ||
+    } else if (strcmp(fmt_in, "6") == 0 ||
                ascii_streq_ci(fmt_in, "bitwarden-json") ||
                ascii_streq_ci(fmt_in, "bw-json") ||
                ascii_streq_ci(fmt_in, "json")) {
         fmt = XFER_FMT_BW_JSON;
-    } else if (strcmp(fmt_in, "6") == 0 || ascii_streq_ci(fmt_in, "proton-zip")) {
+    } else if (strcmp(fmt_in, "7") == 0 ||
+               ascii_streq_ci(fmt_in, "bitwarden-org-json") ||
+               ascii_streq_ci(fmt_in, "bw-org-json")) {
+        fmt = XFER_FMT_BW_ORG_JSON;
+    } else if (strcmp(fmt_in, "8") == 0 || ascii_streq_ci(fmt_in, "proton-zip")) {
         fmt = XFER_FMT_PROTON_ZIP;
-    } else if (strcmp(fmt_in, "7") == 0 || ascii_streq_ci(fmt_in, "proton-json")) {
+    } else if (strcmp(fmt_in, "9") == 0 || ascii_streq_ci(fmt_in, "proton-json")) {
         fmt = XFER_FMT_PROTON_JSON;
     } else {
         printf("Unknown export format.\n");
@@ -1453,7 +1521,8 @@ static bool handle_export(CpassSession *session) {
     }
 
     char path[4096];
-    const char *path_prompt = (fmt == XFER_FMT_BW_JSON || fmt == XFER_FMT_BW_ENC_JSON)
+    const char *path_prompt = (fmt == XFER_FMT_BW_JSON || fmt == XFER_FMT_BW_ENC_JSON ||
+                               fmt == XFER_FMT_BW_ORG_JSON || fmt == XFER_FMT_BW_ORG_ENC_JSON)
                                   ? "Bitwarden JSON output path (.json): "
                               : (fmt == XFER_FMT_PROTON_PGP_ZIP)
                                   ? "Proton Pass PGP ZIP output path (.zip): "
@@ -1498,10 +1567,15 @@ static void report_import_outcome(bool ok,
             print_sanitized(path);
             printf("' now.\n");
         }
+        if (err != NULL && err[0] != '\0') {
+            printf("Warning: ");
+            print_sanitized(err);
+            printf("\n");
+        }
         *out_success = true;
     } else {
         fprintf(stderr, "%s: ", fail_pfx);
-        print_sanitized(err[0] != '\0' ? err : "unknown error");
+        fprint_sanitized(stderr, err[0] != '\0' ? err : "unknown error");
         fprintf(stderr, "\n");
     }
 }
@@ -1649,7 +1723,7 @@ static bool exec_import_file(CpassSession *session,
         } else if (zkind == PROTON_ZIP_PGP) {
             if (fmt == XFER_FMT_PROTON_ZIP) {
                 fprintf(stderr, "Error: '");
-                print_sanitized(path);
+                fprint_sanitized(stderr, path);
                 fprintf(stderr,
                         "' is a PGP-encrypted Proton Pass ZIP, not plaintext (use --format proton-pgp-zip).\n");
             } else {
@@ -1668,7 +1742,7 @@ static bool exec_import_file(CpassSession *session,
         } else {
             if (fmt == XFER_FMT_PROTON_PGP_ZIP) {
                 fprintf(stderr, "Error: '");
-                print_sanitized(path);
+                fprint_sanitized(stderr, path);
                 fprintf(stderr,
                         "' is an unencrypted plaintext Proton Pass ZIP, not a PGP-encrypted ZIP (use --format proton-zip).\n");
             } else {
@@ -1749,9 +1823,9 @@ static bool exec_import_file(CpassSession *session,
             fprintf(stderr,
                     "Error: Account-restricted Bitwarden encrypted JSON cannot be imported; export a Password-protected JSON from Vaultwarden/Bitwarden instead.\n");
         } else if (kind == BW_JSON_PLAINTEXT) {
-            if (fmt == XFER_FMT_BW_ENC_JSON) {
+            if (fmt == XFER_FMT_BW_ENC_JSON || fmt == XFER_FMT_BW_ORG_ENC_JSON) {
                 fprintf(stderr, "Error: '");
-                print_sanitized(path);
+                fprint_sanitized(stderr, path);
                 fprintf(stderr, "' is plaintext Bitwarden JSON, not password-protected encrypted JSON.\n");
             } else {
                 bool ok = session_import_bitwarden_json(session, path, &stats, err, sizeof(err));
@@ -1832,17 +1906,27 @@ static void print_usage(const char *prog) {
            prog, GEN_PASS_MIN, GEN_PASS_MAX, GEN_PASS_DEFAULT);
     printf("  %s get <query> [--reveal]          Copy (or reveal) password for single match\n", prog);
     printf("  %s totp <query> [--reveal]         Copy (or reveal) TOTP code for single match\n", prog);
-    printf("  %s export <file> [--format cpass|bitwarden-json|bitwarden-enc-json|proton-pgp-zip|proton-pgp|proton-zip|proton-json]\n", prog);
-    printf("                                     Export encrypted .cpass (default), Bitwarden JSON, or Proton Pass PGP/ZIP/JSON\n");
+    printf("  %s export <file> [--format cpass|bitwarden-json|bitwarden-enc-json|bitwarden-org-json|bitwarden-org-enc-json|proton-pgp-zip|proton-pgp|proton-zip|proton-json]\n", prog);
+    printf("                                     Export encrypted .cpass (default), Bitwarden Personal/Org JSON, or Proton Pass PGP/ZIP/JSON\n");
     printf("  %s import <file> [--format cpass|csv|bitwarden-json|bitwarden-enc-json|proton-pgp-zip|proton-pgp|proton-zip|proton-json]\n", prog);
     printf("                                     Import .cpass, CSV, Bitwarden JSON, or Proton Pass PGP/ZIP/JSON (auto-detected)\n");
+    printf("  %s emergency setup [--threshold M] [--shares N] [--label TEXT]\n", prog);
+    printf("                                     Create revocable M-of-N Shamir (or 1-of-1) recovery shares (default: 2-of-3)\n");
+    printf("  %s emergency status              List active emergency recovery keyslots\n", prog);
+    printf("  %s emergency revoke <id> [--rotate-dek]\n", prog);
+    printf("                                     Revoke keyslot (and optionally rotate vault DEK / re-encrypt all entries)\n");
+    printf("  %s emergency recover             Recover vault access from emergency shares and reset master password\n", prog);
     printf("  %s agent [status|lock|stop]        Query, lock, or stop cpass-agent\n\n", prog);
     printf("Options:\n");
     printf("  --vault <path>       Path to vault database (default: $XDG_DATA_HOME/cpass/vault.db)\n");
     printf("  --timeout <seconds>  Idle auto-lock timeout in seconds (0 disables, default: %d)\n",
            DEFAULT_IDLE_TIMEOUT_SEC);
     printf("  --reveal             Print generated/fetched secret to stdout instead of clipboard\n");
-    printf("  --format <type>      Transfer format: cpass, csv (import), bitwarden-json, bitwarden-enc-json, proton-pgp-zip, proton-pgp, proton-zip, or proton-json\n");
+    printf("  --format <type>      Transfer format: cpass, csv (import), bitwarden-json, bitwarden-enc-json, bitwarden-org-json, bitwarden-org-enc-json, proton-pgp-zip, proton-pgp, proton-zip, or proton-json\n");
+    printf("  --threshold <M>      Threshold shares required for 'emergency setup' (1 or 2..%u, default: 2)\n", SSS_MAX_SHARES);
+    printf("  --shares <N>         Total shares generated by 'emergency setup' (1 or 2..%u, default: 3)\n", SSS_MAX_SHARES);
+    printf("  --label <text>       Label for the new emergency keyslot (max %u chars)\n", DB_KEYSLOT_LABEL_MAX - 1U);
+    printf("  --rotate-dek         Rotate vault DEK and purge all keyslots during 'emergency revoke'\n");
     printf("  --no-agent           Disable cpass-agent key caching (or set CPASS_NO_AGENT=1)\n");
     printf("  --no-sandbox         Disable Linux Landlock sandbox (or set CPASS_NO_SANDBOX=1)\n");
     printf("  -h, --help           Show this help message and exit\n");
@@ -1853,6 +1937,8 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
     out_opts->cmd = CMD_INTERACTIVE;
     out_opts->gen_len = GEN_PASS_DEFAULT;
     out_opts->xfer_fmt = XFER_FMT_AUTO;
+    out_opts->em_threshold = 2;
+    out_opts->em_shares = 3;
 
     const char *env_timeout = getenv("CPASS_TIMEOUT");
     if (env_timeout && env_timeout[0] != '\0') {
@@ -1871,6 +1957,8 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
     const char *pos[4];
     size_t pos_count = 0;
     bool has_format_flag = false;
+    bool has_thresh_flag = false;
+    bool has_shares_flag = false;
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -1907,6 +1995,64 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
                 return false;
             }
             g_idle_timeout_sec = val;
+        } else if (strcmp(arg, "--threshold") == 0 || strncmp(arg, "--threshold=", 12) == 0) {
+            const char *tval = NULL;
+            if (strncmp(arg, "--threshold=", 12) == 0) {
+                tval = arg + 12;
+            } else {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Option --threshold requires an integer between 1 and %u.\n",
+                            SSS_MAX_SHARES);
+                    return false;
+                }
+                tval = argv[++i];
+            }
+            int val = 0;
+            if (!vault_parse_nonneg_int(tval, (int)SSS_MAX_SHARES, &val) || val < 1) {
+                fprintf(stderr, "Option --threshold requires an integer between 1 and %u.\n",
+                        SSS_MAX_SHARES);
+                return false;
+            }
+            out_opts->em_threshold = val;
+            has_thresh_flag = true;
+        } else if (strcmp(arg, "--shares") == 0 || strncmp(arg, "--shares=", 9) == 0) {
+            const char *sval = NULL;
+            if (strncmp(arg, "--shares=", 9) == 0) {
+                sval = arg + 9;
+            } else {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Option --shares requires an integer between 1 and %u.\n",
+                            SSS_MAX_SHARES);
+                    return false;
+                }
+                sval = argv[++i];
+            }
+            int val = 0;
+            if (!vault_parse_nonneg_int(sval, (int)SSS_MAX_SHARES, &val) || val < 1) {
+                fprintf(stderr, "Option --shares requires an integer between 1 and %u.\n",
+                        SSS_MAX_SHARES);
+                return false;
+            }
+            out_opts->em_shares = val;
+            has_shares_flag = true;
+        } else if (strcmp(arg, "--label") == 0 || strncmp(arg, "--label=", 8) == 0) {
+            const char *lval = NULL;
+            if (strncmp(arg, "--label=", 8) == 0) {
+                lval = arg + 8;
+            } else {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Option --label requires non-empty text.\n");
+                    return false;
+                }
+                lval = argv[++i];
+            }
+            if (lval[0] == '\0' || strlen(lval) >= DB_KEYSLOT_LABEL_MAX) {
+                fprintf(stderr, "Option --label must be 1..%u bytes.\n", DB_KEYSLOT_LABEL_MAX - 1U);
+                return false;
+            }
+            out_opts->em_label = lval;
+        } else if (strcmp(arg, "--rotate-dek") == 0) {
+            out_opts->em_rotate_dek = true;
         } else if (strcmp(arg, "--reveal") == 0) {
             out_opts->reveal = true;
         } else if (strcmp(arg, "--no-agent") == 0) {
@@ -1919,7 +2065,7 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
                 fval = arg + 9;
             } else {
                 if (i + 1 >= argc) {
-                    fprintf(stderr, "Option --format requires 'cpass', 'csv', 'bitwarden-json', 'bitwarden-enc-json', 'proton-pgp-zip', 'proton-pgp', 'proton-zip', or 'proton-json'.\n");
+                    fprintf(stderr, "Option --format requires 'cpass', 'csv', 'bitwarden-json', 'bitwarden-enc-json', 'bitwarden-org-json', 'bitwarden-org-enc-json', 'proton-pgp-zip', 'proton-pgp', 'proton-zip', or 'proton-json'.\n");
                     return false;
                 }
                 fval = argv[++i];
@@ -1932,6 +2078,10 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
                 out_opts->xfer_fmt = XFER_FMT_BW_JSON;
             } else if (ascii_streq_ci(fval, "bitwarden-enc-json") || ascii_streq_ci(fval, "bw-enc-json")) {
                 out_opts->xfer_fmt = XFER_FMT_BW_ENC_JSON;
+            } else if (ascii_streq_ci(fval, "bitwarden-org-json") || ascii_streq_ci(fval, "bw-org-json")) {
+                out_opts->xfer_fmt = XFER_FMT_BW_ORG_JSON;
+            } else if (ascii_streq_ci(fval, "bitwarden-org-enc-json") || ascii_streq_ci(fval, "bw-org-enc-json")) {
+                out_opts->xfer_fmt = XFER_FMT_BW_ORG_ENC_JSON;
             } else if (ascii_streq_ci(fval, "proton-pgp-zip") || ascii_streq_ci(fval, "proton-enc-zip")) {
                 out_opts->xfer_fmt = XFER_FMT_PROTON_PGP_ZIP;
             } else if (ascii_streq_ci(fval, "proton-pgp")) {
@@ -1942,7 +2092,7 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
                 out_opts->xfer_fmt = XFER_FMT_PROTON_JSON;
             } else {
                 fprintf(stderr,
-                        "Invalid format '%s' (expected 'cpass', 'csv', 'bitwarden-json', 'bitwarden-enc-json', 'proton-pgp-zip', 'proton-pgp', 'proton-zip', or 'proton-json').\n",
+                        "Invalid format '%s' (expected 'cpass', 'csv', 'bitwarden-json', 'bitwarden-enc-json', 'bitwarden-org-json', 'bitwarden-org-enc-json', 'proton-pgp-zip', 'proton-pgp', 'proton-zip', or 'proton-json').\n",
                         fval);
                 return false;
             }
@@ -1959,15 +2109,77 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
         }
     }
 
+    bool has_em_flags = has_thresh_flag || has_shares_flag ||
+                        (out_opts->em_label != NULL) || out_opts->em_rotate_dek;
+
     if (pos_count == 0) {
-        if (out_opts->reveal || has_format_flag) {
-            fprintf(stderr, "Flag --reveal/--format requires a subcommand.\n");
+        if (out_opts->reveal || has_format_flag || has_em_flags) {
+            fprintf(stderr, "Subcommand flags require a subcommand.\n");
             return false;
         }
         return true;
     }
 
     const char *sub = pos[0];
+    if (strcmp(sub, "emergency") == 0) {
+        out_opts->cmd = CMD_EMERGENCY;
+        if (out_opts->reveal || has_format_flag || pos_count < 2U) {
+            fprintf(stderr, "Usage: cpass emergency <setup|status|revoke|recover> ...\n");
+            return false;
+        }
+        const char *emsub = pos[1];
+        if (strcmp(emsub, "setup") == 0) {
+            out_opts->em_sub = EM_SUB_SETUP;
+            if (pos_count != 2U || out_opts->em_rotate_dek) {
+                fprintf(stderr, "Usage: cpass emergency setup [--threshold M] [--shares N] [--label TEXT]\n");
+                return false;
+            }
+            if (has_thresh_flag && !has_shares_flag && out_opts->em_threshold == 1) {
+                out_opts->em_shares = 1;
+            }
+            bool valid_pair =
+                (out_opts->em_threshold == 1 && out_opts->em_shares == 1) ||
+                (out_opts->em_threshold >= (int)SSS_MIN_THRESHOLD &&
+                 out_opts->em_threshold <= out_opts->em_shares &&
+                 out_opts->em_shares <= (int)SSS_MAX_SHARES);
+            if (!valid_pair) {
+                fprintf(stderr,
+                        "Emergency scheme must be 1-of-1 or M-of-N with %u <= M <= N <= %u.\n",
+                        SSS_MIN_THRESHOLD,
+                        SSS_MAX_SHARES);
+                return false;
+            }
+        } else if (strcmp(emsub, "status") == 0) {
+            out_opts->em_sub = EM_SUB_STATUS;
+            if (pos_count != 2U || has_em_flags) {
+                fprintf(stderr, "Usage: cpass emergency status\n");
+                return false;
+            }
+        } else if (strcmp(emsub, "revoke") == 0) {
+            out_opts->em_sub = EM_SUB_REVOKE;
+            if (pos_count != 3U || has_thresh_flag || has_shares_flag || out_opts->em_label != NULL ||
+                !vault_parse_entry_id(pos[2], &out_opts->em_slot_id)) {
+                fprintf(stderr, "Usage: cpass emergency revoke <slot_id> [--rotate-dek]\n");
+                return false;
+            }
+        } else if (strcmp(emsub, "recover") == 0) {
+            out_opts->em_sub = EM_SUB_RECOVER;
+            if (pos_count != 2U || has_em_flags) {
+                fprintf(stderr, "Usage: cpass emergency recover\n");
+                return false;
+            }
+        } else {
+            fprintf(stderr, "Unknown emergency subcommand: %s\n", emsub);
+            return false;
+        }
+        return true;
+    }
+
+    if (has_em_flags) {
+        fprintf(stderr, "Flags --threshold/--shares/--label/--rotate-dek require 'emergency'.\n");
+        return false;
+    }
+
     if (strcmp(sub, "gen") == 0) {
         out_opts->cmd = CMD_GEN;
         if (has_format_flag || pos_count > 2U) {
@@ -1994,7 +2206,7 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
         out_opts->cmd = CMD_EXPORT;
         if (out_opts->reveal || out_opts->xfer_fmt == XFER_FMT_CSV ||
             pos_count != 2U || pos[1][0] == '\0') {
-            fprintf(stderr, "Usage: cpass export <file> [--format cpass|bitwarden-json|bitwarden-enc-json|proton-pgp-zip|proton-pgp|proton-zip|proton-json]\n");
+            fprintf(stderr, "Usage: cpass export <file> [--format cpass|bitwarden-json|bitwarden-enc-json|bitwarden-org-json|bitwarden-org-enc-json|proton-pgp-zip|proton-pgp|proton-zip|proton-json]\n");
             return false;
         }
         out_opts->target = pos[1];
@@ -2046,7 +2258,7 @@ static bool resolve_single_entry(CpassSession *session,
 
     if (count == 0) {
         fprintf(stderr, "No entries match '");
-        print_sanitized(query);
+        fprint_sanitized(stderr, query);
         fprintf(stderr, "'.\n");
         free(list);
         return false;
@@ -2054,7 +2266,7 @@ static bool resolve_single_entry(CpassSession *session,
 
     if (count > 1U) {
         fprintf(stderr, "Multiple entries match '");
-        print_sanitized(query);
+        fprint_sanitized(stderr, query);
         fprintf(stderr, "':\n");
         print_summary_table(list, count);
         crypto_wipe(list, count * sizeof(VaultSummary));
@@ -2135,6 +2347,391 @@ static int run_cmd_gen(const CliOptions *opts) {
     return rc;
 }
 
+static void format_keyslot_time(int64_t ts, char *out, size_t cap) {
+    if (ts <= 0) {
+        snprintf(out, cap, "-");
+        return;
+    }
+    time_t t = (time_t)ts;
+    struct tm tm_utc;
+#ifdef _WIN32
+    if (gmtime_s(&tm_utc, &t) != 0 ||
+        strftime(out, cap, "%Y-%m-%d %H:%M UTC", &tm_utc) == 0) {
+        snprintf(out, cap, "-");
+    }
+#else
+    if (gmtime_r(&t, &tm_utc) == NULL ||
+        strftime(out, cap, "%Y-%m-%d %H:%M UTC", &tm_utc) == 0) {
+        snprintf(out, cap, "-");
+    }
+#endif
+}
+
+static int run_cmd_emergency_setup(CpassSession *session, const CliOptions *opts) {
+    char label[DB_KEYSLOT_LABEL_MAX];
+    if (opts->em_label != NULL) {
+        if (strlen(opts->em_label) >= sizeof(label) || vault_str_has_ctrl(opts->em_label)) {
+            fprintf(stderr, "Error: invalid emergency keyslot label.\n");
+            return 1;
+        }
+        snprintf(label, sizeof(label), "%s", opts->em_label);
+    } else {
+        snprintf(label, sizeof(label), "Emergency %d-of-%d", opts->em_threshold, opts->em_shares);
+    }
+
+    uint8_t *rec_key = sodium_malloc(SSS_SECRET_LEN);
+    char *str_buf = sodium_malloc(SSS_SHARE_STR_MAX);
+    SssShare *shares = sodium_malloc(SSS_MAX_SHARES * sizeof(SssShare));
+    if (!rec_key || !str_buf || !shares) {
+        fprintf(stderr, "Fatal: out of locked memory.\n");
+        free_secret(rec_key);
+        free_secret(str_buf);
+        free_secret(shares);
+        return 1;
+    }
+    memset(rec_key, 0, SSS_SECRET_LEN);
+    memset(str_buf, 0, SSS_SHARE_STR_MAX);
+    memset(shares, 0, SSS_MAX_SHARES * sizeof(SssShare));
+    randombytes_buf(rec_key, SSS_SECRET_LEN);
+
+    int rc = 1;
+    int64_t slot_id = 0;
+
+    if (opts->em_threshold == 1 && opts->em_shares == 1) {
+        if (!sss_recovery_key_encode(rec_key, str_buf, SSS_SHARE_STR_MAX) ||
+            !session_add_keyslot(session,
+                                 rec_key,
+                                 KEYSLOT_TYPE_RECOVERY,
+                                 1U,
+                                 1U,
+                                 label,
+                                 &slot_id)) {
+            fprintf(stderr, "Error: failed to register recovery keyslot (max %u slots).\n",
+                    DB_MAX_KEYSLOTS);
+            goto cleanup;
+        }
+        printf("Created emergency recovery keyslot #%" PRId64 " ('", slot_id);
+        print_sanitized(label);
+        printf("', 1-of-1).\n");
+        printf("Recovery key: %s\n", str_buf);
+        printf("Store this key offline in a secure physical location.\n");
+        rc = 0;
+        goto cleanup;
+    }
+
+    if (!sss_split(rec_key, (uint8_t)opts->em_threshold, (uint8_t)opts->em_shares, shares) ||
+        !session_add_keyslot(session,
+                             rec_key,
+                             KEYSLOT_TYPE_SHAMIR,
+                             (uint32_t)opts->em_threshold,
+                             (uint32_t)opts->em_shares,
+                             label,
+                             &slot_id)) {
+        fprintf(stderr, "Error: failed to register Shamir recovery keyslot (max %u slots).\n",
+                DB_MAX_KEYSLOTS);
+        goto cleanup;
+    }
+
+    printf("Created Shamir emergency keyslot #%" PRId64 " ('", slot_id);
+    print_sanitized(label);
+    printf("', %d-of-%d):\n", opts->em_threshold, opts->em_shares);
+    for (int i = 0; i < opts->em_shares; i++) {
+        memset(str_buf, 0, SSS_SHARE_STR_MAX);
+        if (!sss_share_encode(&shares[i], str_buf, SSS_SHARE_STR_MAX)) {
+            fprintf(stderr, "Error: failed encoding recovery share %d.\n", i + 1);
+            goto cleanup;
+        }
+        printf("  Share %d/%d: %s\n", i + 1, opts->em_shares, str_buf);
+        crypto_wipe(str_buf, SSS_SHARE_STR_MAX);
+    }
+    printf("Store each share in a separate physical location; any %d share%s recover%s vault access without the master password.\n",
+           opts->em_threshold,
+           opts->em_threshold == 1 ? "" : "s",
+           opts->em_threshold == 1 ? "s" : "");
+    rc = 0;
+
+cleanup:
+    free_secret(str_buf);
+    free_secret(shares);
+    free_secret(rec_key);
+    return rc;
+}
+
+static int run_cmd_emergency_status(CpassSession *session) {
+    KeyslotInfo *slots = NULL;
+    size_t count = 0U;
+    if (!session_list_keyslots(session, &slots, &count)) {
+        fprintf(stderr, "Error: failed to query emergency keyslots.\n");
+        return 1;
+    }
+    if (count == 0U) {
+        printf("No active emergency recovery keyslots.\n");
+        free(slots);
+        return 0;
+    }
+
+    printf("%-4s | %-10s | %-8s | %-20s | %s\n", "ID", "Type", "Scheme", "Created", "Label");
+    printf("-----+------------+----------+----------------------+---------------------\n");
+    for (size_t i = 0U; i < count; i++) {
+        const char *type_s = (slots[i].slot_type == KEYSLOT_TYPE_SHAMIR) ? "Shamir" : "Recovery";
+        char scheme[16];
+        snprintf(scheme, sizeof(scheme), "%u-of-%u", slots[i].threshold, slots[i].total_shares);
+        char cbuf[32];
+        format_keyslot_time(slots[i].created_at, cbuf, sizeof(cbuf));
+        printf("%-4" PRId64 " | %-10s | %-8s | %-20s | ",
+               slots[i].slot_id,
+               type_s,
+               scheme,
+               cbuf);
+        print_sanitized(slots[i].label);
+        printf("\n");
+    }
+    free(slots);
+    return 0;
+}
+
+static int run_cmd_emergency_revoke(CpassSession *session,
+                                    const CliOptions *opts,
+                                    const char *vault_path,
+                                    bool use_agent,
+                                    const char *sock_path) {
+    if (!session_revoke_keyslot(session, opts->em_slot_id)) {
+        fprintf(stderr, "Error: emergency keyslot #%" PRId64 " not found.\n", opts->em_slot_id);
+        return 1;
+    }
+    printf("Revoked emergency keyslot #%" PRId64 ".\n", opts->em_slot_id);
+
+    if (!opts->em_rotate_dek) {
+        return 0;
+    }
+
+    char *master_pw = sodium_malloc(MAX_PASS_LEN);
+    if (!master_pw) {
+        fprintf(stderr, "Fatal: out of locked memory.\n");
+        return 1;
+    }
+    memset(master_pw, 0, MAX_PASS_LEN);
+
+    InputStatus st = read_password("Current master password: ", master_pw, MAX_PASS_LEN);
+    if (st != INPUT_OK) {
+        (void)report_bad_input(st, "Master password", MAX_PASS_LEN - 1U);
+        free_secret(master_pw);
+        if (g_term_signal != 0) {
+            return 128 + (int)g_term_signal;
+        }
+        return g_timed_out ? 0 : 1;
+    }
+
+    printf("Rotating vault DEK and re-encrypting all entries...\n");
+    bool rot_ok = session_rotate_dek(session,
+                                     master_pw,
+                                     vault_path,
+                                     use_agent ? sock_path : NULL);
+    free_secret(master_pw);
+
+    if (!rot_ok) {
+        fprintf(stderr, "Error: DEK rotation failed (incorrect current master password).\n");
+        return 1;
+    }
+    printf("Rotated vault DEK, re-encrypted all entries, removed all old keyslots, and cleared agent cache.\n");
+    return 0;
+}
+
+static int run_cmd_emergency_recover(CpassSession *session,
+                                     const char *vault_path,
+                                     bool use_agent,
+                                     const char *sock_path) {
+    KeyslotInfo *existing = NULL;
+    size_t existing_cnt = 0U;
+    if (!db_list_keyslots(session->db, &existing, &existing_cnt)) {
+        fprintf(stderr, "Error: failed to inspect vault recovery keyslots.\n");
+        return 1;
+    }
+    free(existing);
+    if (existing_cnt == 0U) {
+        fprintf(stderr, "Error: no emergency recovery keyslots configured on this vault.\n");
+        return 1;
+    }
+
+    char *in_buf = sodium_malloc(256U);
+    SssShare *shares = sodium_malloc(SSS_MAX_SHARES * sizeof(SssShare));
+    uint8_t *rec_key = sodium_malloc(SSS_SECRET_LEN);
+    uint8_t *dek = sodium_malloc(VAULT_KEY_LEN);
+    char *new_pass1 = sodium_malloc(MAX_PASS_LEN);
+    char *new_pass2 = sodium_malloc(MAX_PASS_LEN);
+    if (!in_buf || !shares || !rec_key || !dek || !new_pass1 || !new_pass2) {
+        fprintf(stderr, "Fatal: out of locked memory.\n");
+        free_secret(in_buf);
+        free_secret(shares);
+        free_secret(rec_key);
+        free_secret(dek);
+        free_secret(new_pass1);
+        free_secret(new_pass2);
+        return 1;
+    }
+    memset(in_buf, 0, 256U);
+    memset(shares, 0, SSS_MAX_SHARES * sizeof(SssShare));
+    memset(rec_key, 0, SSS_SECRET_LEN);
+    memset(dek, 0, VAULT_KEY_LEN);
+    memset(new_pass1, 0, MAX_PASS_LEN);
+    memset(new_pass2, 0, MAX_PASS_LEN);
+
+    int rc = 1;
+    bool got_rec_key = false;
+    uint8_t need_m = 0U;
+    uint8_t total_n = 0U;
+    uint32_t seen_mask = 0U;
+
+    for (int attempt = 0; attempt < MAX_UNLOCK_ATTEMPTS; attempt++) {
+        InputStatus st = read_password("Enter recovery share 1 (or CPASS-R1 key): ", in_buf, 256U);
+        if (st != INPUT_OK) {
+            bool cont = report_bad_input(st, "Recovery share", 255U);
+            crypto_wipe(in_buf, 256U);
+            if (!cont) {
+                goto cleanup;
+            }
+            continue;
+        }
+        if (sss_recovery_key_decode(in_buf, rec_key)) {
+            crypto_wipe(in_buf, 256U);
+            got_rec_key = true;
+            need_m = 1U;
+            break;
+        }
+        if (sss_share_decode(in_buf, &shares[0])) {
+            crypto_wipe(in_buf, 256U);
+            need_m = shares[0].threshold;
+            total_n = shares[0].total;
+            seen_mask = UINT32_C(1) << (unsigned int)(shares[0].index - 1U);
+            printf("Detected %u-of-%u recovery scheme (accepted share #%u).\n",
+                   (unsigned int)need_m,
+                   (unsigned int)total_n,
+                   (unsigned int)shares[0].index);
+            break;
+        }
+        crypto_wipe(in_buf, 256U);
+        fprintf(stderr, "Invalid recovery share checksum or format.\n");
+    }
+
+    if (!got_rec_key && need_m == 0U) {
+        fprintf(stderr, "Emergency recovery aborted.\n");
+        goto cleanup;
+    }
+
+    if (!got_rec_key) {
+        for (size_t k = 1U; k < (size_t)need_m; k++) {
+            bool accepted = false;
+            char prompt[64];
+            snprintf(prompt, sizeof(prompt), "Enter recovery share %zu of %u: ",
+                     k + 1U, (unsigned int)need_m);
+
+            for (int attempt = 0; attempt < MAX_UNLOCK_ATTEMPTS; attempt++) {
+                InputStatus st = read_password(prompt, in_buf, 256U);
+                if (st != INPUT_OK) {
+                    bool cont = report_bad_input(st, "Recovery share", 255U);
+                    crypto_wipe(in_buf, 256U);
+                    if (!cont) {
+                        goto cleanup;
+                    }
+                    continue;
+                }
+                if (!sss_share_decode(in_buf, &shares[k])) {
+                    crypto_wipe(in_buf, 256U);
+                    fprintf(stderr, "Invalid recovery share checksum or format.\n");
+                    continue;
+                }
+                crypto_wipe(in_buf, 256U);
+
+                if (shares[k].threshold != need_m || shares[k].total != total_n) {
+                    crypto_wipe(&shares[k], sizeof(shares[k]));
+                    fprintf(stderr,
+                            "Share scheme mismatch (expected %u-of-%u).\n",
+                            (unsigned int)need_m,
+                            (unsigned int)total_n);
+                    continue;
+                }
+                uint32_t bit = UINT32_C(1) << (unsigned int)(shares[k].index - 1U);
+                if ((seen_mask & bit) != 0U) {
+                    fprintf(stderr, "Duplicate share index #%u.\n",
+                            (unsigned int)shares[k].index);
+                    crypto_wipe(&shares[k], sizeof(shares[k]));
+                    continue;
+                }
+                seen_mask |= bit;
+                printf("Accepted share #%u.\n", (unsigned int)shares[k].index);
+                accepted = true;
+                break;
+            }
+            if (!accepted) {
+                fprintf(stderr, "Emergency recovery aborted.\n");
+                goto cleanup;
+            }
+        }
+
+        if (!sss_combine(shares, (size_t)need_m, rec_key)) {
+            fprintf(stderr, "Failed to combine recovery shares.\n");
+            goto cleanup;
+        }
+    }
+
+    crypto_wipe(shares, SSS_MAX_SHARES * sizeof(SssShare));
+
+    KeyslotInfo matched;
+    if (!db_unlock_with_keyslot(session->db, rec_key, dek, &matched)) {
+        fprintf(stderr, "Error: recovery shares do not match any active keyslot on this vault.\n");
+        goto cleanup;
+    }
+    crypto_wipe(rec_key, SSS_SECRET_LEN);
+
+    printf("Authenticated via recovery keyslot #%" PRId64 " ('", matched.slot_id);
+    print_sanitized(matched.label);
+    printf("').\n");
+
+    uint8_t old_salt[VAULT_SALT_LEN];
+    uint8_t old_vid[AGENT_VAULT_ID_LEN];
+    bool have_old_vid = (use_agent &&
+                         db_get_vault_salt(session->db, old_salt) &&
+                         agent_compute_vault_id(vault_path, old_salt, old_vid));
+    crypto_wipe(old_salt, sizeof(old_salt));
+
+    bool fatal = false;
+    if (!prompt_new_master_password(new_pass1, new_pass2, MAX_PASS_LEN, &fatal)) {
+        crypto_wipe(old_vid, sizeof(old_vid));
+        goto cleanup;
+    }
+
+    printf("Resetting master password with Argon2id...\n");
+    if (!db_reset_master_password_with_dek(session->db, dek, new_pass1)) {
+        crypto_wipe(old_vid, sizeof(old_vid));
+        fprintf(stderr, "Error: failed to update master password.\n");
+        goto cleanup;
+    }
+
+    if (use_agent && sock_path != NULL) {
+        if (have_old_vid) {
+            (void)agent_lock_vault(sock_path, old_vid);
+        } else {
+            (void)agent_lock_all(sock_path);
+        }
+    }
+    crypto_wipe(old_vid, sizeof(old_vid));
+
+    printf("Master password updated. Vault access restored.\n");
+    rc = 0;
+
+cleanup:
+    free_secret(new_pass2);
+    free_secret(new_pass1);
+    free_secret(dek);
+    free_secret(rec_key);
+    free_secret(shares);
+    free_secret(in_buf);
+    if (g_term_signal != 0) {
+        return 128 + (int)g_term_signal;
+    }
+    return g_timed_out ? 0 : rc;
+}
+
 static int run_cmd_get_or_totp(CpassSession *session, const CliOptions *opts) {
     VaultEntry *entry = sodium_malloc(sizeof(*entry));
     if (!entry) {
@@ -2165,7 +2762,7 @@ static int run_cmd_get_or_totp(CpassSession *session, const CliOptions *opts) {
     } else {
         if (entry->totp[0] == '\0') {
             fprintf(stderr, "Entry #%" PRId64 " ('", entry->id);
-            print_sanitized(entry->title);
+            fprint_sanitized(stderr, entry->title);
             fprintf(stderr, "') has no TOTP secret configured.\n");
             goto cleanup;
         }
@@ -2361,6 +2958,18 @@ int main(int argc, char **argv) {
 
     int exit_code = 0;
 
+    if (opts.cmd == CMD_EMERGENCY && opts.em_sub == EM_SUB_RECOVER) {
+        free_secret(pass2);
+        free_secret(pass1);
+        pass2 = NULL;
+        pass1 = NULL;
+        exit_code = run_cmd_emergency_recover(&session,
+                                              vault_path,
+                                              use_agent,
+                                              use_agent ? sock_path : NULL);
+        goto shutdown;
+    }
+
     if (!initialized) {
         printf("Creating new encrypted vault (%s)\n", vault_path);
         bool fatal = false;
@@ -2423,10 +3032,33 @@ int main(int argc, char **argv) {
         exit_code = run_cmd_get_or_totp(&session, &opts);
         goto shutdown;
     }
+    if (opts.cmd == CMD_EMERGENCY) {
+        switch (opts.em_sub) {
+        case EM_SUB_SETUP:
+            exit_code = run_cmd_emergency_setup(&session, &opts);
+            break;
+        case EM_SUB_STATUS:
+            exit_code = run_cmd_emergency_status(&session);
+            break;
+        case EM_SUB_REVOKE:
+            exit_code = run_cmd_emergency_revoke(&session,
+                                                 &opts,
+                                                 vault_path,
+                                                 use_agent,
+                                                 use_agent ? sock_path : NULL);
+            break;
+        case EM_SUB_RECOVER:
+            exit_code = 1;
+            break;
+        }
+        goto shutdown;
+    }
     if (opts.cmd == CMD_EXPORT) {
         CliTransferFmt fmt = XFER_FMT_CPASS;
         if (opts.xfer_fmt == XFER_FMT_BW_JSON ||
             opts.xfer_fmt == XFER_FMT_BW_ENC_JSON ||
+            opts.xfer_fmt == XFER_FMT_BW_ORG_JSON ||
+            opts.xfer_fmt == XFER_FMT_BW_ORG_ENC_JSON ||
             opts.xfer_fmt == XFER_FMT_PROTON_ZIP ||
             opts.xfer_fmt == XFER_FMT_PROTON_JSON ||
             opts.xfer_fmt == XFER_FMT_PROTON_PGP_ZIP ||

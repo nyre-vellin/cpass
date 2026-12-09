@@ -24,13 +24,15 @@
 
 #define BACKUP_MAGIC_V1       "CPASSBK1"
 #define BACKUP_MAGIC_V2       "CPASSBK2"
+#define BACKUP_MAGIC_V3       "CPASSBK3"
 #define BACKUP_MAGIC_LEN      8U
 #define BACKUP_VERSION        1U
 #define BACKUP_HEADER_LEN     52U
 #define BACKUP_PASSKEY_MAX    (13U * 4U + MAX_PK_ID_LEN + (3U * MAX_PK_SHORT_LEN) + \
                                MAX_PK_KEYVAL_LEN + (5U * MAX_PK_FIELD_LEN) + \
                                MAX_PK_COUNTER_LEN + MAX_PK_BOOL_LEN + MAX_PK_DATE_LEN)
-#define BACKUP_ENTRY_MAX      (6U * 4U + MAX_TITLE_LEN + MAX_USER_LEN + MAX_URL_LEN + \
+#define BACKUP_ENTRY_MAX      (8U * 4U + MAX_TITLE_LEN + MAX_USER_LEN + MAX_URL_LEN + \
+                               MAX_FOLDER_LEN + MAX_COLLECTION_LEN + \
                                MAX_PASS_LEN + MAX_NOTES_LEN + MAX_TOTP_LEN + 1U + BACKUP_PASSKEY_MAX)
 #define TRANSFER_MAX_FILE_LEN (64U * 1024U * 1024U)
 #define CSV_MAX_COLS          64U
@@ -368,6 +370,8 @@ typedef struct {
     char    title[MAX_TITLE_LEN];
     char    username[MAX_USER_LEN];
     char    url[MAX_URL_LEN];
+    char    folder[MAX_FOLDER_LEN];
+    char    collection[MAX_COLLECTION_LEN];
     uint8_t sec_hash[32];
 } DedupKey;
 
@@ -436,6 +440,8 @@ static bool dedup_has_key(const DedupKey *keys, size_t count, const VaultEntry *
         if (strcmp(keys[i].title, e->title) == 0 &&
             strcmp(keys[i].username, e->username) == 0 &&
             strcmp(keys[i].url, e->url) == 0 &&
+            strcmp(keys[i].folder, e->folder) == 0 &&
+            strcmp(keys[i].collection, e->collection) == 0 &&
             memcmp(keys[i].sec_hash, sec_hash, sizeof(sec_hash)) == 0) {
             *out_dup = true;
             break;
@@ -473,6 +479,8 @@ static bool dedup_push_key(DedupKey **keys, size_t *count, size_t *cap, const Va
     memcpy(dst->title, e->title, sizeof(dst->title));
     memcpy(dst->username, e->username, sizeof(dst->username));
     memcpy(dst->url, e->url, sizeof(dst->url));
+    memcpy(dst->folder, e->folder, sizeof(dst->folder));
+    memcpy(dst->collection, e->collection, sizeof(dst->collection));
     memcpy(dst->sec_hash, sec_hash, sizeof(dst->sec_hash));
     crypto_wipe(sec_hash, sizeof(sec_hash));
     return true;
@@ -526,7 +534,9 @@ bool transfer_int_insert_entries_atomic(sqlite3 *db,
             }
             if (strcmp(existing[i].title, entries[j].title) == 0 &&
                 strcmp(existing[i].username, entries[j].username) == 0 &&
-                strcmp(existing[i].url, entries[j].url) == 0) {
+                strcmp(existing[i].url, entries[j].url) == 0 &&
+                strcmp(existing[i].folder, entries[j].folder) == 0 &&
+                strcmp(existing[i].collection, entries[j].collection) == 0) {
                 may_match = true;
                 break;
             }
@@ -712,6 +722,12 @@ bool transfer_export_cpass(sqlite3 *db,
             }
             pt[pt_len++] = 0U;
         }
+        if (!pack_str_field(pt, pt_cap, &pt_len, entry->folder, sizeof(entry->folder)) ||
+            !pack_str_field(pt, pt_cap, &pt_len, entry->collection, sizeof(entry->collection))) {
+            set_err(err_buf, err_cap, "Failed to pack entry folder/collection for export.");
+            ok = false;
+            break;
+        }
     }
 
     sodium_free(entry);
@@ -736,7 +752,7 @@ bool transfer_export_cpass(sqlite3 *db,
             ok = false;
         } else {
             size_t off = 0;
-            memcpy(header + off, BACKUP_MAGIC_V2, BACKUP_MAGIC_LEN);
+            memcpy(header + off, BACKUP_MAGIC_V3, BACKUP_MAGIC_LEN);
             off += BACKUP_MAGIC_LEN;
             write_le32(header + off, BACKUP_VERSION);
             off += 4U;
@@ -809,6 +825,8 @@ bool transfer_parse_backup_header(const uint8_t *buf,
         format_ver = 1U;
     } else if (memcmp(buf, BACKUP_MAGIC_V2, BACKUP_MAGIC_LEN) == 0) {
         format_ver = 2U;
+    } else if (memcmp(buf, BACKUP_MAGIC_V3, BACKUP_MAGIC_LEN) == 0) {
+        format_ver = 3U;
     } else {
         set_err(err_buf, err_cap, "Invalid backup file magic.");
         return false;
@@ -859,7 +877,9 @@ bool transfer_import_backup_payload(sqlite3 *db,
                                     TransferStats *out_stats,
                                     char *err_buf,
                                     size_t err_cap) {
-    if (!db || !dek || !out_stats || (format_ver != 1U && format_ver != 2U) || (pt_len > 0U && !pt)) {
+    if (!db || !dek || !out_stats ||
+        (format_ver != 1U && format_ver != 2U && format_ver != 3U) ||
+        (pt_len > 0U && !pt)) {
         set_err(err_buf, err_cap, "Invalid backup payload arguments.");
         return false;
     }
@@ -871,9 +891,10 @@ bool transfer_import_backup_payload(sqlite3 *db,
         return false;
     }
 
-    /* Minimum 6 * 4 = 24 bytes per CPASSBK1 entry (+1 has_passkey byte for CPASSBK2); cap at 1M */
-    bool is_v2 = (format_ver == 2U);
-    size_t min_entry_bytes = is_v2 ? 25U : 24U;
+    /* Minimum 6*4 = 24 bytes (V1), +1 has_passkey (V2), +2*4 folder/collection (V3) */
+    bool has_passkey_section = (format_ver >= 2U);
+    bool has_org_section = (format_ver >= 3U);
+    size_t min_entry_bytes = has_org_section ? 33U : (has_passkey_section ? 25U : 24U);
     if ((uint64_t)entry_count > (uint64_t)(pt_len / min_entry_bytes) ||
         entry_count > 1000000U) {
         set_err(err_buf, err_cap, "Corrupted entry count in backup.");
@@ -913,7 +934,7 @@ bool transfer_import_backup_payload(sqlite3 *db,
             parse_ok = false;
             break;
         }
-        if (is_v2) {
+        if (has_passkey_section) {
             if (off >= pt_len) {
                 parse_ok = false;
                 break;
@@ -925,6 +946,13 @@ bool transfer_import_backup_payload(sqlite3 *db,
                     break;
                 }
             } else if (has_passkey != 0U) {
+                parse_ok = false;
+                break;
+            }
+        }
+        if (has_org_section) {
+            if (!unpack_str_field(pt, pt_len, &off, e->folder, sizeof(e->folder)) ||
+                !unpack_str_field(pt, pt_len, &off, e->collection, sizeof(e->collection))) {
                 parse_ok = false;
                 break;
             }

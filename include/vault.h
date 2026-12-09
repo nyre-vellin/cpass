@@ -40,11 +40,16 @@ typedef struct {
 } VaultPasskey;
 
 /* Full decrypted record: created only when inspecting, adding, or updating a single entry */
+#define MAX_FOLDER_LEN     128
+#define MAX_COLLECTION_LEN 256
+
 typedef struct {
     int64_t      id;
     char         title[MAX_TITLE_LEN];
     char         username[MAX_USER_LEN];
     char         url[MAX_URL_LEN];
+    char         folder[MAX_FOLDER_LEN];
+    char         collection[MAX_COLLECTION_LEN];
     char         password[MAX_PASS_LEN];
     char         notes[MAX_NOTES_LEN];
     char         totp[MAX_TOTP_LEN];
@@ -57,11 +62,15 @@ typedef struct {
     char    title[MAX_TITLE_LEN];
     char    username[MAX_USER_LEN];
     char    url[MAX_URL_LEN];
+    char    folder[MAX_FOLDER_LEN];
+    char    collection[MAX_COLLECTION_LEN];
 } VaultSummary;
 
 bool vault_passkey_is_valid(const VaultPasskey *pk);
 bool vault_passkey_field_meta(size_t index, size_t *out_offset, size_t *out_cap);
 void vault_passkey_format_summary(const VaultPasskey *pk, char *out, size_t cap);
+bool vault_summary_is_valid(const VaultSummary *summary);
+bool vault_entry_is_valid(const VaultEntry *entry);
 
 bool vault_is_ascii_ctrl(char c);
 bool vault_buf_has_ctrl(const char *buf, size_t len);

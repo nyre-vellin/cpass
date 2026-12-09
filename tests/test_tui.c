@@ -220,6 +220,7 @@ static void test_tui_summary_filter_and_helpers(void) {
     snprintf(rows[0].title, sizeof(rows[0].title), "AWS Console");
     snprintf(rows[0].username, sizeof(rows[0].username), "ops@corp.io");
     snprintf(rows[0].url, sizeof(rows[0].url), "https://console.aws.amazon.com");
+    snprintf(rows[0].folder, sizeof(rows[0].folder), "CloudInfra");
 
     rows[1].id = 20;
     snprintf(rows[1].title, sizeof(rows[1].title), "GitHub");
@@ -230,6 +231,7 @@ static void test_tui_summary_filter_and_helpers(void) {
     snprintf(rows[2].title, sizeof(rows[2].title), "Mail");
     snprintf(rows[2].username, sizeof(rows[2].username), "bob@GitLab.ORG");
     snprintf(rows[2].url, sizeof(rows[2].url), "https://mail.example.net");
+    snprintf(rows[2].collection, sizeof(rows[2].collection), "OrgCore, InternalOps");
 
     rows[3].id = 40;
     snprintf(rows[3].title, sizeof(rows[3].title), "Bank");
@@ -242,7 +244,7 @@ static void test_tui_summary_filter_and_helpers(void) {
     ASSERT_TRUE(tui_filter_summaries(rows, 4U, "", idx) == 4U);
     ASSERT_TRUE(idx[0] == 0U && idx[1] == 1U && idx[2] == 2U && idx[3] == 3U);
 
-    /* Filter across title, username, and url */
+    /* Filter across title, username, url, folder, and collection */
     ASSERT_TRUE(tui_filter_summaries(rows, 4U, "GIT", idx) == 3U);
     ASSERT_TRUE(idx[0] == 1U && idx[1] == 2U && idx[2] == 3U);
 
@@ -251,6 +253,12 @@ static void test_tui_summary_filter_and_helpers(void) {
 
     ASSERT_TRUE(tui_filter_summaries(rows, 4U, "amazon", idx) == 1U);
     ASSERT_TRUE(idx[0] == 0U);
+
+    ASSERT_TRUE(tui_filter_summaries(rows, 4U, "cloudinfra", idx) == 1U);
+    ASSERT_TRUE(idx[0] == 0U);
+
+    ASSERT_TRUE(tui_filter_summaries(rows, 4U, "internalops", idx) == 1U);
+    ASSERT_TRUE(idx[0] == 2U);
 
     ASSERT_TRUE(tui_filter_summaries(rows, 4U, "nonexistent", idx) == 0U);
     ASSERT_TRUE(tui_filter_summaries(NULL, 0U, "git", idx) == 0U);

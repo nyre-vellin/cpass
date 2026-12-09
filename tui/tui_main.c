@@ -70,6 +70,8 @@ typedef enum {
     FORM_TITLE = 0,
     FORM_USER,
     FORM_URL,
+    FORM_FOLDER,
+    FORM_COLLECTION,
     FORM_PASS,
     FORM_NOTES,
     FORM_TOTP,
@@ -85,12 +87,14 @@ typedef struct {
 } FormFieldDesc;
 
 static const FormFieldDesc FORM_FIELDS[FORM_FIELD_COUNT] = {
-    {"Title",    offsetof(VaultEntry, title),    MAX_TITLE_LEN, true,  false},
-    {"Username", offsetof(VaultEntry, username), MAX_USER_LEN,  false, false},
-    {"URL",      offsetof(VaultEntry, url),      MAX_URL_LEN,   false, false},
-    {"Password", offsetof(VaultEntry, password), MAX_PASS_LEN,  false, true},
-    {"Notes",    offsetof(VaultEntry, notes),    MAX_NOTES_LEN, false, false},
-    {"TOTP",     offsetof(VaultEntry, totp),     MAX_TOTP_LEN,  false, true}
+    {"Title",      offsetof(VaultEntry, title),      MAX_TITLE_LEN,      true,  false},
+    {"Username",   offsetof(VaultEntry, username),   MAX_USER_LEN,       false, false},
+    {"URL",        offsetof(VaultEntry, url),        MAX_URL_LEN,        false, false},
+    {"Folder",     offsetof(VaultEntry, folder),     MAX_FOLDER_LEN,     false, false},
+    {"Collection", offsetof(VaultEntry, collection), MAX_COLLECTION_LEN, false, false},
+    {"Password",   offsetof(VaultEntry, password),   MAX_PASS_LEN,       false, true},
+    {"Notes",      offsetof(VaultEntry, notes),      MAX_NOTES_LEN,      false, false},
+    {"TOTP",       offsetof(VaultEntry, totp),       MAX_TOTP_LEN,       false, true}
 };
 
 typedef struct {
@@ -845,6 +849,14 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
                               " Username: ", sum->username, "");
         fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
                               " URL:      ", sum->url, "\x1b[34m");
+        if (sum->folder[0] != '\0') {
+            fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                                  " Folder:   ", sum->folder, "\x1b[36m");
+        }
+        if (sum->collection[0] != '\0') {
+            fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                                  " Collection: ", sum->collection, "\x1b[35m");
+        }
 
         if (row < max_row) {
             row++;
@@ -898,6 +910,14 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
                           " Username: ", e->username, "");
     fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
                           " URL:      ", e->url, "\x1b[34m");
+    if (e->folder[0] != '\0') {
+        fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                              " Folder:   ", e->folder, "\x1b[36m");
+    }
+    if (e->collection[0] != '\0') {
+        fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                              " Collection: ", e->collection, "\x1b[35m");
+    }
 
     if (!app->reveal_secret) {
         fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
@@ -1105,7 +1125,7 @@ static bool draw_browser_screen(TuiApp *app) {
             }
             if (avail > 1) {
                 fb_append_str(fb, "\x1b[2m");
-                (void)fb_append_sanitized_trunc(fb, "type to filter title/username/url",
+                (void)fb_append_sanitized_trunc(fb, "type to filter title/user/url/folder/collection",
                                                 (size_t)(avail - 1));
                 fb_append_str(fb, "\x1b[0m");
             }
@@ -1278,7 +1298,7 @@ static void draw_entry_modal(TuiApp *app) {
     if (box_w > 76) {
         box_w = 76;
     }
-    int box_h = 13;
+    int box_h = 7 + (int)FORM_FIELD_COUNT;
     int start_row = (rows - 2 > box_h) ? (2 + (rows - 2 - box_h) / 2) : 2;
     int start_col = (cols > box_w) ? (1 + (cols - box_w) / 2) : 1;
     int inner_w = (box_w > 2) ? (box_w - 2) : 0;
@@ -1323,16 +1343,16 @@ static void draw_entry_modal(TuiApp *app) {
         fb_append_str(fb, vbar);
         fb_append_str(fb, "\x1b[0m");
 
-        if (inner_w <= 12) {
+        if (inner_w <= 14) {
             fb_append_col(fb, fd->label, (size_t)inner_w);
         } else {
             char lbl[16];
             snprintf(lbl, sizeof(lbl), "%s:", fd->label);
             fb_append_str(fb, is_active ? "\x1b[1;36m> " : "  ");
-            fb_append_col(fb, lbl, 10U);
+            fb_append_col(fb, lbl, 12U);
             fb_append_str(fb, "\x1b[0m");
 
-            size_t val_w = (size_t)(inner_w - 12);
+            size_t val_w = (size_t)(inner_w - 14);
             size_t text_budget = (is_active && val_w > 1U) ? (val_w - 1U) : val_w;
             bool masked = (i == FORM_PASS && !form->reveal_pass) ||
                           (i == FORM_TOTP && !form->reveal_totp);

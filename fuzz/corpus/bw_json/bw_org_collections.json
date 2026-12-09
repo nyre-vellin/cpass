@@ -1,0 +1,59 @@
+{
+  "encrypted": false,
+  "collections": [
+    {
+      "id": "c1111111-1111-4111-8111-111111111111",
+      "organizationId": "o1111111-1111-4111-8111-111111111111",
+      "name": "Engineering",
+      "externalId": null
+    },
+    {
+      "id": "c2222222-2222-4222-8222-222222222222",
+      "organizationId": "o1111111-1111-4111-8111-111111111111",
+      "name": "Security",
+      "externalId": null
+    }
+  ],
+  "items": [
+    {
+      "id": "i1111111-1111-4111-8111-111111111111",
+      "organizationId": "o1111111-1111-4111-8111-111111111111",
+      "folderId": null,
+      "collectionIds": [
+        "c1111111-1111-4111-8111-111111111111",
+        "c2222222-2222-4222-8222-222222222222"
+      ],
+      "type": 1,
+      "name": "Org Gateway",
+      "notes": "Org seed",
+      "login": {
+        "username": "ops@org.example",
+        "password": "org-seed-password",
+        "totp": "JBSWY3DPEHPK3PXP",
+        "uris": [
+          {
+            "match": null,
+            "uri": "https://gateway.org.example"
+          }
+        ],
+        "fido2Credentials": [
+          {
+            "credentialId": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+            "keyType": "public-key",
+            "keyAlgorithm": "ECDSA",
+            "keyCurve": "P-256",
+            "keyValue": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgya+p2EW6dRZrXCFXZ7HWk05Qw9s26JsSe4piKxIPZyGhRANCAARg/tS6JVqdMclh63TGNW1owEm4kjth+mzmaWIuYPKftnkD/hAIuLyZpBrp6VYovGTy8bIMLX6fUXejwpTURiKZ",
+            "rpId": "gateway.org.example",
+            "userHandle": "b3JnX3VzZXI",
+            "userName": "ops",
+            "counter": "5",
+            "rpName": "Org Gateway",
+            "userDisplayName": "Ops Lead",
+            "discoverable": "true",
+            "creationDate": "2026-06-01T12:00:00Z"
+          }
+        ]
+      }
+    }
+  ]
+}

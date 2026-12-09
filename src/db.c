@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <direct.h>
@@ -22,7 +23,8 @@
 #define VAULT_FORMAT_VERSION 3
 #define AAD_MAX_LEN          64U
 #define ENTRY_UUID_LEN       16U
-#define META_PACKED_MAX      (3U * 4U + MAX_TITLE_LEN + MAX_USER_LEN + MAX_URL_LEN)
+#define META_PACKED_MAX      (5U * 4U + MAX_TITLE_LEN + MAX_USER_LEN + MAX_URL_LEN + \
+                              MAX_FOLDER_LEN + MAX_COLLECTION_LEN)
 #define PASSKEY_PACKED_MAX   (13U * 4U + MAX_PK_ID_LEN + (3U * MAX_PK_SHORT_LEN) + \
                               MAX_PK_KEYVAL_LEN + (5U * MAX_PK_FIELD_LEN) + \
                               MAX_PK_COUNTER_LEN + MAX_PK_BOOL_LEN + MAX_PK_DATE_LEN)
@@ -280,16 +282,32 @@ static sqlite3_stmt *db_stmt_acquire(sqlite3 *db,
                                                                                                         uint8_t *out_buf,
                                                                                                         size_t cap,
                                                                                                         size_t *out_len) {
-                                                                                      size_t offset = 0;
-                                                                                      if (!pack_field(out_buf, cap, &offset, entry->title, sizeof(entry->title)) ||
-                                                                                          !pack_field(out_buf, cap, &offset, entry->username, sizeof(entry->username)) ||
-                                                                                          !pack_field(out_buf, cap, &offset, entry->url, sizeof(entry->url))) {
-                                                                                          crypto_wipe(out_buf, cap);
-                                                                                      return false;
-                                                                                          }
-                                                                                          *out_len = offset;
-                                                                                          return true;
-                                                                                                        }
+    if (vault_str_has_ctrl(entry->folder) || vault_str_has_ctrl(entry->collection)) {
+        crypto_wipe(out_buf, cap);
+        return false;
+    }
+    size_t offset = 0;
+    if (!pack_field(out_buf, cap, &offset, entry->title, sizeof(entry->title)) ||
+        !pack_field(out_buf, cap, &offset, entry->username, sizeof(entry->username)) ||
+        !pack_field(out_buf, cap, &offset, entry->url, sizeof(entry->url))) {
+        crypto_wipe(out_buf, cap);
+        return false;
+    }
+    if (entry->collection[0] != '\0') {
+        if (!pack_field(out_buf, cap, &offset, entry->folder, sizeof(entry->folder)) ||
+            !pack_field(out_buf, cap, &offset, entry->collection, sizeof(entry->collection))) {
+            crypto_wipe(out_buf, cap);
+            return false;
+        }
+    } else if (entry->folder[0] != '\0') {
+        if (!pack_field(out_buf, cap, &offset, entry->folder, sizeof(entry->folder))) {
+            crypto_wipe(out_buf, cap);
+            return false;
+        }
+    }
+    *out_len = offset;
+    return true;
+}
 
 static bool pack_passkey_subblob(uint8_t *buf,
                                  size_t cap,
@@ -373,46 +391,86 @@ static bool pack_secret(const VaultEntry *entry,
                                                                                                                                     return true;
                                                                                                                                                          }
 
-                                                                                                                                                         static bool unpack_meta_fields(const uint8_t *pt,
-                                                                                                                                                                                        size_t pt_len,
-                                                                                                                                                                                        char *out_title,
-                                                                                                                                                                                        size_t title_cap,
-                                                                                                                                                                                        char *out_username,
-                                                                                                                                                                                        size_t user_cap,
-                                                                                                                                                                                        char *out_url,
-                                                                                                                                                                                        size_t url_cap) {
-                                                                                                                                                             size_t offset = 0;
-                                                                                                                                                             if (!unpack_field(pt, pt_len, &offset, out_title, title_cap) ||
-                                                                                                                                                                 !unpack_field(pt, pt_len, &offset, out_username, user_cap) ||
-                                                                                                                                                                 !unpack_field(pt, pt_len, &offset, out_url, url_cap) ||
-                                                                                                                                                                 offset != pt_len) {
-                                                                                                                                                                 crypto_wipe(out_title, title_cap);
-                                                                                                                                                             crypto_wipe(out_username, user_cap);
-                                                                                                                                                             crypto_wipe(out_url, url_cap);
-                                                                                                                                                             return false;
-                                                                                                                                                                 }
-                                                                                                                                                                 return true;
-                                                                                                                                                                                        }
+static bool unpack_meta_fields(const uint8_t *pt,
+                               size_t pt_len,
+                               char *out_title,
+                               size_t title_cap,
+                               char *out_username,
+                               size_t user_cap,
+                               char *out_url,
+                               size_t url_cap,
+                               char *out_folder,
+                               size_t folder_cap,
+                               char *out_collection,
+                               size_t collection_cap) {
+    if (out_folder && folder_cap > 0U) {
+        memset(out_folder, 0, folder_cap);
+    }
+    if (out_collection && collection_cap > 0U) {
+        memset(out_collection, 0, collection_cap);
+    }
 
-                                                                                                                                                                                        static bool unpack_meta(const uint8_t *pt,
-                                                                                                                                                                                                                size_t pt_len,
-                                                                                                                                                                                                                int64_t id,
-                                                                                                                                                                                                                VaultSummary *out_summary) {
-                                                                                                                                                                                            memset(out_summary, 0, sizeof(*out_summary));
-                                                                                                                                                                                            out_summary->id = id;
-                                                                                                                                                                                            if (!unpack_meta_fields(pt,
-                                                                                                                                                                                                pt_len,
-                                                                                                                                                                                                out_summary->title,
-                                                                                                                                                                                                sizeof(out_summary->title),
-                                                                                                                                                                                                                    out_summary->username,
-                                                                                                                                                                                                                    sizeof(out_summary->username),
-                                                                                                                                                                                                                    out_summary->url,
-                                                                                                                                                                                                                    sizeof(out_summary->url))) {
-                                                                                                                                                                                                crypto_wipe(out_summary, sizeof(*out_summary));
-                                                                                                                                                                                            return false;
-                                                                                                                                                                                                                    }
-                                                                                                                                                                                                                    return true;
-                                                                                                                                                                                                                }
+    size_t offset = 0;
+    if (!unpack_field(pt, pt_len, &offset, out_title, title_cap) ||
+        !unpack_field(pt, pt_len, &offset, out_username, user_cap) ||
+        !unpack_field(pt, pt_len, &offset, out_url, url_cap)) {
+        goto fail;
+    }
+    if (offset < pt_len) {
+        if (!out_folder || folder_cap == 0U ||
+            !unpack_field(pt, pt_len, &offset, out_folder, folder_cap) ||
+            vault_str_has_ctrl(out_folder)) {
+            goto fail;
+        }
+    }
+    if (offset < pt_len) {
+        if (!out_collection || collection_cap == 0U ||
+            !unpack_field(pt, pt_len, &offset, out_collection, collection_cap) ||
+            vault_str_has_ctrl(out_collection)) {
+            goto fail;
+        }
+    }
+    if (offset != pt_len) {
+        goto fail;
+    }
+    return true;
+
+fail:
+    crypto_wipe(out_title, title_cap);
+    crypto_wipe(out_username, user_cap);
+    crypto_wipe(out_url, url_cap);
+    if (out_folder && folder_cap > 0U) {
+        crypto_wipe(out_folder, folder_cap);
+    }
+    if (out_collection && collection_cap > 0U) {
+        crypto_wipe(out_collection, collection_cap);
+    }
+    return false;
+}
+
+static bool unpack_meta(const uint8_t *pt,
+                        size_t pt_len,
+                        int64_t id,
+                        VaultSummary *out_summary) {
+    memset(out_summary, 0, sizeof(*out_summary));
+    out_summary->id = id;
+    if (!unpack_meta_fields(pt,
+                            pt_len,
+                            out_summary->title,
+                            sizeof(out_summary->title),
+                            out_summary->username,
+                            sizeof(out_summary->username),
+                            out_summary->url,
+                            sizeof(out_summary->url),
+                            out_summary->folder,
+                            sizeof(out_summary->folder),
+                            out_summary->collection,
+                            sizeof(out_summary->collection))) {
+        crypto_wipe(out_summary, sizeof(*out_summary));
+        return false;
+    }
+    return true;
+}
 
 static void wipe_secret_outputs(char *out_password,
                                 size_t pass_cap,
@@ -1009,6 +1067,16 @@ static bool unpack_secret(const uint8_t *pt,
                                                                                                                                                                                                                                                                 "    meta_blob BLOB NOT NULL,"
                                                                                                                                                                                                                                                                 "    secret_blob BLOB NOT NULL,"
                                                                                                                                                                                                                                                                 "    created_at DATETIME DEFAULT CURRENT_TIMESTAMP"
+                                                                                                                                                                                                                                                                ");"
+                                                                                                                                                                                                                                                                "CREATE TABLE IF NOT EXISTS keyslots ("
+                                                                                                                                                                                                                                                                "    slot_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                                                                                                                                                                                                                                                                "    label TEXT NOT NULL,"
+                                                                                                                                                                                                                                                                "    slot_type INTEGER NOT NULL,"
+                                                                                                                                                                                                                                                                "    threshold INTEGER NOT NULL,"
+                                                                                                                                                                                                                                                                "    total_shares INTEGER NOT NULL,"
+                                                                                                                                                                                                                                                                "    created_at INTEGER NOT NULL,"
+                                                                                                                                                                                                                                                                "    nonce BLOB NOT NULL,"
+                                                                                                                                                                                                                                                                "    wrapped_dek BLOB NOT NULL"
                                                                                                                                                                                                                                                                 ");";
 
                char *err_msg = NULL;
@@ -1327,86 +1395,116 @@ static bool unpack_secret(const uint8_t *pt,
                                                                                                                                                                                                                                                                 return ok;
                                                                                                                                                                                                                                                                 }
 
-                                                                                                                                                                                                                                                                bool db_change_master_password(sqlite3 *db,
-                                                                                                                                                                                                                                                                const char *old_password,
-                                                                                                                                                                                                                                                                const char *new_password,
-                                                                                                                                                                                                                                                                const uint8_t current_dek[VAULT_KEY_LEN]) {
-                                                                                                                                                                                                                                                                if (!db || !old_password || !new_password || !current_dek) {
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
+static bool update_meta_wrapped_dek_stmt(sqlite3 *db,
+                                         const uint8_t salt[VAULT_SALT_LEN],
+                                         int alg,
+                                         uint64_t opslimit,
+                                         size_t memlimit,
+                                         const uint8_t *verifier,
+                                         size_t verifier_len,
+                                         const uint8_t *wrapped_dek,
+                                         size_t wrapped_len) {
+    const char *sql =
+        "UPDATE meta SET version = ?, salt = ?, kdf_alg = ?, opslimit = ?, "
+        "memlimit = ?, verifier = ?, wrapped_dek = ? WHERE id = 1;";
+    sqlite3_stmt *stmt = NULL;
+    bool ok = false;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        ok = (sqlite3_bind_int(stmt, 1, VAULT_FORMAT_VERSION) == SQLITE_OK &&
+              sqlite3_bind_blob(stmt, 2, salt, (int)VAULT_SALT_LEN, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_bind_int(stmt, 3, alg) == SQLITE_OK &&
+              sqlite3_bind_int64(stmt, 4, (sqlite3_int64)opslimit) == SQLITE_OK &&
+              sqlite3_bind_int64(stmt, 5, (sqlite3_int64)memlimit) == SQLITE_OK &&
+              sqlite3_bind_blob(stmt, 6, verifier, (int)verifier_len, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_bind_blob(stmt, 7, wrapped_dek, (int)wrapped_len, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_step(stmt) == SQLITE_DONE &&
+              sqlite3_changes(db) == 1);
+        sqlite3_finalize(stmt);
+    }
+    return ok;
+}
 
-                                                                                                                                                                                                                                                                uint8_t *verified_dek = sodium_malloc(VAULT_KEY_LEN);
-                                                                                                                                                                                                                                                                if (!verified_dek) {
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
+bool db_reset_master_password_with_dek(sqlite3 *db,
+                                       const uint8_t dek[VAULT_KEY_LEN],
+                                       const char *new_password) {
+    if (!db || !dek || !new_password || new_password[0] == '\0') {
+        return false;
+    }
 
-                                                                                                                                                                                                                                                                bool verified = db_unlock_vault(db, old_password, verified_dek) &&
-                                                                                                                                                                                                                                                                (sodium_memcmp(verified_dek, current_dek, VAULT_KEY_LEN) == 0);
-                                                                                                                                                                                                                                                                sodium_free(verified_dek);
-                                                                                                                                                                                                                                                                if (!verified) {
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
+    uint8_t salt[VAULT_SALT_LEN];
+    int alg = 0;
+    uint64_t opslimit = 0;
+    size_t memlimit = 0;
+    uint8_t *verifier = NULL;
+    size_t verifier_len = 0;
+    uint8_t *wrapped_dek = NULL;
+    size_t wrapped_len = 0;
 
-                                                                                                                                                                                                                                                                uint8_t salt[VAULT_SALT_LEN];
-                                                                                                                                                                                                                                                                int alg = 0;
-                                                                                                                                                                                                                                                                uint64_t opslimit = 0;
-                                                                                                                                                                                                                                                                size_t memlimit = 0;
-                                                                                                                                                                                                                                                                uint8_t *verifier = NULL;
-                                                                                                                                                                                                                                                                size_t verifier_len = 0;
-                                                                                                                                                                                                                                                                uint8_t *wrapped_dek = NULL;
-                                                                                                                                                                                                                                                                size_t wrapped_len = 0;
+    if (!wrap_dek_for_password(new_password,
+                               dek,
+                               salt,
+                               &alg,
+                               &opslimit,
+                               &memlimit,
+                               &verifier,
+                               &verifier_len,
+                               &wrapped_dek,
+                               &wrapped_len)) {
+        return false;
+    }
 
-                                                                                                                                                                                                                                                                if (!wrap_dek_for_password(new_password,
-                                                                                                                                                                                                                                                                current_dek,
-                                                                                                                                                                                                                                                                salt,
-                                                                                                                                                                                                                                                                &alg,
-                                                                                                                                                                                                                                                                &opslimit,
-                                                                                                                                                                                                                                                                &memlimit,
-                                                                                                                                                                                                                                                                &verifier,
-                                                                                                                                                                                                                                                                &verifier_len,
-                                                                                                                                                                                                                                                                &wrapped_dek,
-                                                                                                                                                                                                                                                                &wrapped_len)) {
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
+    bool nested_tx = false;
+    if (!tx_begin_immediate(db, "cpass_rekey", &nested_tx)) {
+        free(verifier);
+        free(wrapped_dek);
+        return false;
+    }
 
-                                                                                                                                                                                                                                                                bool nested_tx = false;
-                                                                                                                                                                                                                                                                if (!tx_begin_immediate(db, "cpass_rekey", &nested_tx)) {
-                                                                                                                                                                                                                                                                free(verifier);
-                                                                                                                                                                                                                                                                free(wrapped_dek);
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
+    bool ok = update_meta_wrapped_dek_stmt(db,
+                                           salt,
+                                           alg,
+                                           opslimit,
+                                           memlimit,
+                                           verifier,
+                                           verifier_len,
+                                           wrapped_dek,
+                                           wrapped_len);
+    free(verifier);
+    free(wrapped_dek);
 
-                                                                                                                                                                                                                                                                const char *sql =
-                                                                                                                                                                                                                                                                "UPDATE meta SET version = ?, salt = ?, kdf_alg = ?, opslimit = ?, "
-                                                                                                                                                                                                                                                                "memlimit = ?, verifier = ?, wrapped_dek = ? WHERE id = 1;";
-                                                                                                                                                                                                                                                                sqlite3_stmt *stmt = NULL;
-                                                                                                                                                                                                                                                                bool ok = false;
-                                                                                                                                                                                                                                                                if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
-                                                                                                                                                                                                                                                                ok = (sqlite3_bind_int(stmt, 1, VAULT_FORMAT_VERSION) == SQLITE_OK &&
-                                                                                                                                                                                                                                                                sqlite3_bind_blob(stmt, 2, salt, (int)VAULT_SALT_LEN, SQLITE_STATIC) == SQLITE_OK &&
-                                                                                                                                                                                                                                                                sqlite3_bind_int(stmt, 3, alg) == SQLITE_OK &&
-                                                                                                                                                                                                                                                                sqlite3_bind_int64(stmt, 4, (sqlite3_int64)opslimit) == SQLITE_OK &&
-                                                                                                                                                                                                                                                                sqlite3_bind_int64(stmt, 5, (sqlite3_int64)memlimit) == SQLITE_OK &&
-                                                                                                                                                                                                                                                                sqlite3_bind_blob(stmt, 6, verifier, (int)verifier_len, SQLITE_STATIC) == SQLITE_OK &&
-                                                                                                                                                                                                                                                                sqlite3_bind_blob(stmt, 7, wrapped_dek, (int)wrapped_len, SQLITE_STATIC) == SQLITE_OK &&
-                                                                                                                                                                                                                                                                sqlite3_step(stmt) == SQLITE_DONE &&
-                                                                                                                                                                                                                                                                sqlite3_changes(db) == 1);
-                                                                                                                                                                                                                                                                sqlite3_finalize(stmt);
-                                                                                                                                                                                                                                                                }
+    if (ok) {
+        if (!tx_commit(db, "cpass_rekey", nested_tx)) {
+            tx_rollback(db, "cpass_rekey", nested_tx);
+            ok = false;
+        }
+    } else {
+        tx_rollback(db, "cpass_rekey", nested_tx);
+    }
+    return ok;
+}
 
-                                                                                                                                                                                                                                                                free(verifier);
-                                                                                                                                                                                                                                                                free(wrapped_dek);
+bool db_change_master_password(sqlite3 *db,
+                               const char *old_password,
+                               const char *new_password,
+                               const uint8_t current_dek[VAULT_KEY_LEN]) {
+    if (!db || !old_password || !new_password || !current_dek) {
+        return false;
+    }
 
-                                                                                                                                                                                                                                                                if (ok) {
-                                                                                                                                                                                                                                                                if (!tx_commit(db, "cpass_rekey", nested_tx)) {
-                                                                                                                                                                                                                                                                tx_rollback(db, "cpass_rekey", nested_tx);
-                                                                                                                                                                                                                                                                ok = false;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                } else {
-                                                                                                                                                                                                                                                                tx_rollback(db, "cpass_rekey", nested_tx);
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                return ok;
-                                                                                                                                                                                                                                                                }
+    uint8_t *verified_dek = sodium_malloc(VAULT_KEY_LEN);
+    if (!verified_dek) {
+        return false;
+    }
+
+    bool verified = db_unlock_vault(db, old_password, verified_dek) &&
+                    (sodium_memcmp(verified_dek, current_dek, VAULT_KEY_LEN) == 0);
+    sodium_free(verified_dek);
+    if (!verified) {
+        return false;
+    }
+
+    return db_reset_master_password_with_dek(db, current_dek, new_password);
+}
 
                                                                                                                                                                                                                                                                 static bool encrypt_entry_blobs(const uint8_t key[VAULT_KEY_LEN],
                                                                                                                                                                                                                                                                 const VaultEntry *entry,
@@ -1625,7 +1723,9 @@ static bool unpack_secret(const uint8_t *pt,
                                                                                                                                                                                                                                                                 bool match = !has_filter ||
                                                                                                                                                                                                                                                                 str_contains_ci(scratch->summary.title, search_query) ||
                                                                                                                                                                                                                                                                 str_contains_ci(scratch->summary.username, search_query) ||
-                                                                                                                                                                                                                                                                str_contains_ci(scratch->summary.url, search_query);
+                                                                                                                                                                                                                                                                str_contains_ci(scratch->summary.url, search_query) ||
+                                                                                                                                                                                                                                                                str_contains_ci(scratch->summary.folder, search_query) ||
+                                                                                                                                                                                                                                                                str_contains_ci(scratch->summary.collection, search_query);
 
                                                                                                                                                                                                                                                                 if (match) {
                                                                                                                                                                                                                                                                 if (count == capacity && !grow_summary_list(&list, &capacity, count)) {
@@ -1704,99 +1804,130 @@ static bool unpack_secret(const uint8_t *pt,
                                                                                                                                                                                                                                                                 return ok;
                                                                                                                                                                                                                                                                 }
 
-                                                                                                                                                                                                                                                                bool db_get_entry(sqlite3 *db,
-                                                                                                                                                                                                                                                                const uint8_t key[VAULT_KEY_LEN],
-                                                                                                                                                                                                                                                                int64_t id,
-                                                                                                                                                                                                                                                                VaultEntry *out_entry) {
-                                                                                                                                                                                                                                                                if (!db || !key || !out_entry || id <= 0) {
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                memset(out_entry, 0, sizeof(*out_entry));
+static bool decrypt_full_entry_row(const uint8_t key[VAULT_KEY_LEN],
+                                   int64_t row_id,
+                                   const uint8_t *entry_uuid,
+                                   int uuid_len,
+                                   const uint8_t *meta_blob,
+                                   int meta_len,
+                                   const uint8_t *sec_blob,
+                                   int sec_len,
+                                   uint8_t *scratch_pt,
+                                   VaultEntry *out_entry) {
+    if (row_id <= 0 || !entry_uuid || uuid_len != (int)ENTRY_UUID_LEN ||
+        !meta_blob || meta_len <= 0 || !sec_blob || sec_len <= 0 || !scratch_pt) {
+        return false;
+    }
 
-                                                                                                                                                                                                                                                                const char *sql =
-                                                                                                                                                                                                                                                                "SELECT id, entry_uuid, meta_blob, secret_blob FROM entries WHERE id = ?;";
-                                                                                                                                                                                                                                                                bool cached = false;
-                                                                                                                                                                                                                                                                sqlite3_stmt *stmt = db_stmt_acquire(db, STMT_GET_ENTRY, sql, &cached);
-                                                                                                                                                                                                                                                                if (!stmt) {
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
+    uint8_t meta_aad[AAD_MAX_LEN];
+    uint8_t sec_aad[AAD_MAX_LEN];
+    size_t meta_aad_len = 0;
+    size_t sec_aad_len = 0;
+    size_t meta_pt_len = 0;
+    size_t sec_pt_len = 0;
+    bool ok = false;
 
-                                                                                                                                                                                                                                                                bool ok = false;
-                                                                                                                                                                                                                                                                if (sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id) == SQLITE_OK &&
-                                                                                                                                                                                                                                                                sqlite3_step(stmt) == SQLITE_ROW) {
-                                                                                                                                                                                                                                                                sqlite3_int64 row_id = sqlite3_column_int64(stmt, 0);
-                                                                                                                                                                                                                                                                const uint8_t *entry_uuid = sqlite3_column_blob(stmt, 1);
-                                                                                                                                                                                                                                                                int uuid_len = sqlite3_column_bytes(stmt, 1);
-                                                                                                                                                                                                                                                                const uint8_t *meta_blob = sqlite3_column_blob(stmt, 2);
-                                                                                                                                                                                                                                                                int meta_len = sqlite3_column_bytes(stmt, 2);
-                                                                                                                                                                                                                                                                const uint8_t *sec_blob = sqlite3_column_blob(stmt, 3);
-                                                                                                                                                                                                                                                                int sec_len = sqlite3_column_bytes(stmt, 3);
+    if (build_entry_aad(AAD_DOMAIN_ENTRY_META, entry_uuid, meta_aad, &meta_aad_len) &&
+        build_entry_aad(AAD_DOMAIN_ENTRY_SEC, entry_uuid, sec_aad, &sec_aad_len) &&
+        decrypt_aead_into(key,
+                          meta_blob,
+                          meta_len,
+                          meta_aad,
+                          meta_aad_len,
+                          scratch_pt,
+                          META_PACKED_MAX,
+                          &meta_pt_len) &&
+        unpack_meta_fields(scratch_pt,
+                           meta_pt_len,
+                           out_entry->title,
+                           sizeof(out_entry->title),
+                           out_entry->username,
+                           sizeof(out_entry->username),
+                           out_entry->url,
+                           sizeof(out_entry->url),
+                           out_entry->folder,
+                           sizeof(out_entry->folder),
+                           out_entry->collection,
+                           sizeof(out_entry->collection))) {
+        crypto_wipe(scratch_pt, meta_pt_len);
+        if (decrypt_aead_into(key,
+                              sec_blob,
+                              sec_len,
+                              sec_aad,
+                              sec_aad_len,
+                              scratch_pt,
+                              SECRET_PACKED_MAX,
+                              &sec_pt_len) &&
+            unpack_secret(scratch_pt,
+                          sec_pt_len,
+                          out_entry->password,
+                          sizeof(out_entry->password),
+                          out_entry->notes,
+                          sizeof(out_entry->notes),
+                          out_entry->totp,
+                          sizeof(out_entry->totp),
+                          &out_entry->passkey)) {
+            out_entry->id = row_id;
+            ok = true;
+        }
+        crypto_wipe(scratch_pt, sec_pt_len);
+    }
 
-                                                                                                                                                                                                                                                                if (row_id == (sqlite3_int64)id &&
-                                                                                                                                                                                                                                                                entry_uuid != NULL && uuid_len == (int)ENTRY_UUID_LEN &&
-                                                                                                                                                                                                                                                                meta_blob != NULL && meta_len > 0 &&
-                                                                                                                                                                                                                                                                sec_blob != NULL && sec_len > 0) {
-                                                                                                                                                                                                                                                                uint8_t *scratch_pt = sodium_malloc(SECRET_PACKED_MAX);
-                                                                                                                                                                                                                                                                if (scratch_pt) {
-                                                                                                                                                                                                                                                                uint8_t meta_aad[AAD_MAX_LEN];
-                                                                                                                                                                                                                                                                uint8_t sec_aad[AAD_MAX_LEN];
-                                                                                                                                                                                                                                                                size_t meta_aad_len = 0;
-                                                                                                                                                                                                                                                                size_t sec_aad_len = 0;
-                                                                                                                                                                                                                                                                size_t meta_pt_len = 0;
-                                                                                                                                                                                                                                                                size_t sec_pt_len = 0;
+    return ok;
+}
 
-                                                                                                                                                                                                                                                                if (build_entry_aad(AAD_DOMAIN_ENTRY_META, entry_uuid, meta_aad, &meta_aad_len) &&
-                                                                                                                                                                                                                                                                build_entry_aad(AAD_DOMAIN_ENTRY_SEC, entry_uuid, sec_aad, &sec_aad_len) &&
-                                                                                                                                                                                                                                                                decrypt_aead_into(key,
-                                                                                                                                                                                                                                                                meta_blob,
-                                                                                                                                                                                                                                                                meta_len,
-                                                                                                                                                                                                                                                                meta_aad,
-                                                                                                                                                                                                                                                                meta_aad_len,
-                                                                                                                                                                                                                                                                scratch_pt,
-                                                                                                                                                                                                                                                                META_PACKED_MAX,
-                                                                                                                                                                                                                                                                &meta_pt_len) &&
-                                                                                                                                                                                                                                                                unpack_meta_fields(scratch_pt,
-                                                                                                                                                                                                                                                                meta_pt_len,
-                                                                                                                                                                                                                                                                out_entry->title,
-                                                                                                                                                                                                                                                                sizeof(out_entry->title),
-                                                                                                                                                                                                                                                                out_entry->username,
-                                                                                                                                                                                                                                                                sizeof(out_entry->username),
-                                                                                                                                                                                                                                                                out_entry->url,
-                                                                                                                                                                                                                                                                sizeof(out_entry->url))) {
-                                                                                                                                                                                                                                                                crypto_wipe(scratch_pt, meta_pt_len);
-                                                                                                                                                                                                                                                                if (decrypt_aead_into(key,
-                                                                                                                                                                                                                                                                sec_blob,
-                                                                                                                                                                                                                                                                sec_len,
-                                                                                                                                                                                                                                                                sec_aad,
-                                                                                                                                                                                                                                                                sec_aad_len,
-                                                                                                                                                                                                                                                                scratch_pt,
-                                                                                                                                                                                                                                                                SECRET_PACKED_MAX,
-                                                                                                                                                                                                                                                                &sec_pt_len) &&
-                                                                                                                                                                                                                                                                unpack_secret(scratch_pt,
-                                                                                                                                                                                                                                                                sec_pt_len,
-                                                                                                                                                                                                                                                                out_entry->password,
-                                                                                                                                                                                                                                                                sizeof(out_entry->password),
-                                                                                                                                                                                                                                                                out_entry->notes,
-                                                                                                                                                                                                                                                                sizeof(out_entry->notes),
-                                                                                                                                                                                                                                                                out_entry->totp,
-                                                                                                                                                                                                                                                                sizeof(out_entry->totp),
-                                                                                                                                                                                                                                                                &out_entry->passkey)) {
-                                                                                                                                                                                                                                                                out_entry->id = id;
-                                                                                                                                                                                                                                                                ok = true;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                crypto_wipe(scratch_pt, sec_pt_len);
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                sodium_free(scratch_pt);
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                }
+bool db_get_entry(sqlite3 *db,
+                  const uint8_t key[VAULT_KEY_LEN],
+                  int64_t id,
+                  VaultEntry *out_entry) {
+    if (!db || !key || !out_entry || id <= 0) {
+        return false;
+    }
+    memset(out_entry, 0, sizeof(*out_entry));
 
-                                                                                                                                                                                                                                                                db_stmt_release(stmt, cached);
-                                                                                                                                                                                                                                                                if (!ok) {
-                                                                                                                                                                                                                                                                crypto_wipe(out_entry, sizeof(*out_entry));
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                return ok;
-                                                                                                                                                                                                                                                                }
+    const char *sql =
+        "SELECT id, entry_uuid, meta_blob, secret_blob FROM entries WHERE id = ?;";
+    bool cached = false;
+    sqlite3_stmt *stmt = db_stmt_acquire(db, STMT_GET_ENTRY, sql, &cached);
+    if (!stmt) {
+        return false;
+    }
+
+    bool ok = false;
+    if (sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW) {
+        sqlite3_int64 row_id = sqlite3_column_int64(stmt, 0);
+        const uint8_t *entry_uuid = sqlite3_column_blob(stmt, 1);
+        int uuid_len = sqlite3_column_bytes(stmt, 1);
+        const uint8_t *meta_blob = sqlite3_column_blob(stmt, 2);
+        int meta_len = sqlite3_column_bytes(stmt, 2);
+        const uint8_t *sec_blob = sqlite3_column_blob(stmt, 3);
+        int sec_len = sqlite3_column_bytes(stmt, 3);
+
+        if (row_id == (sqlite3_int64)id) {
+            uint8_t *scratch_pt = sodium_malloc(SECRET_PACKED_MAX);
+            if (scratch_pt) {
+                ok = decrypt_full_entry_row(key,
+                                            id,
+                                            entry_uuid,
+                                            uuid_len,
+                                            meta_blob,
+                                            meta_len,
+                                            sec_blob,
+                                            sec_len,
+                                            scratch_pt,
+                                            out_entry);
+                sodium_free(scratch_pt);
+            }
+        }
+    }
+
+    db_stmt_release(stmt, cached);
+    if (!ok) {
+        crypto_wipe(out_entry, sizeof(*out_entry));
+    }
+    return ok;
+}
 
                                                                                                                                                                                                                                                                 bool db_update_entry(sqlite3 *db,
                                                                                                                                                                                                                                                                 const uint8_t key[VAULT_KEY_LEN],
@@ -1896,9 +2027,580 @@ static bool unpack_secret(const uint8_t *pt,
 
                                                                                                                                                                                                                                                                 bool ok = (sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id) == SQLITE_OK &&
                                                                                                                                                                                                                                                                 sqlite3_step(stmt) == SQLITE_DONE);
-                                                                                                                                                                                                                                                                if (ok) {
+                                                                                                                                                                                                                                 if (ok) {
                                                                                                                                                                                                                                                                 *out_deleted = (sqlite3_changes(db) > 0);
                                                                                                                                                                                                                                                                 }
                                                                                                                                                                                                                                                                 db_stmt_release(stmt, cached);
                                                                                                                                                                                                                                                                 return ok;
                                                                                                                                                                                                                                                                 }
+
+/* ---------------- Revocable Keyslots & DEK Rotation ---------------- */
+
+#define KEYSLOT_AAD_DOMAIN  "cpass-keyslot-v1"
+#define KEYSLOT_AAD_LEN     (16U + 4U + 4U + 4U + 8U)
+#define KEYSLOT_WRAPPED_LEN (VAULT_KEY_LEN + VAULT_MAC_LEN)
+
+static bool ensure_keyslots_table(sqlite3 *db) {
+    static const char sql[] =
+        "CREATE TABLE IF NOT EXISTS keyslots ("
+        "    slot_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "    label TEXT NOT NULL,"
+        "    slot_type INTEGER NOT NULL,"
+        "    threshold INTEGER NOT NULL,"
+        "    total_shares INTEGER NOT NULL,"
+        "    created_at INTEGER NOT NULL,"
+        "    nonce BLOB NOT NULL,"
+        "    wrapped_dek BLOB NOT NULL"
+        ");";
+    return exec_sql(db, sql);
+}
+
+static bool keyslot_params_valid(uint32_t slot_type, uint32_t threshold, uint32_t total_shares) {
+    if (slot_type == KEYSLOT_TYPE_RECOVERY) {
+        return threshold == 1U && total_shares == 1U;
+    }
+    if (slot_type == KEYSLOT_TYPE_SHAMIR) {
+        return threshold >= 2U && threshold <= total_shares && total_shares <= DB_MAX_KEYSLOTS;
+    }
+    return false;
+}
+
+static bool keyslot_label_valid(const char *label) {
+    if (!label || label[0] == '\0') {
+        return false;
+    }
+    size_t len = strlen(label);
+    if (len >= DB_KEYSLOT_LABEL_MAX || vault_str_has_ctrl(label)) {
+        return false;
+    }
+    size_t off = 0U;
+    uint32_t cp = 0U;
+    bool valid = false;
+    while (vault_utf8_next_cp(label, &off, &cp, &valid)) {
+        if (!valid || vault_is_disallowed_cp(cp)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void build_keyslot_aad(uint32_t slot_type,
+                              uint32_t threshold,
+                              uint32_t total_shares,
+                              int64_t created_at,
+                              uint8_t out_aad[KEYSLOT_AAD_LEN]) {
+    memcpy(out_aad, KEYSLOT_AAD_DOMAIN, 16U);
+    write_le32(out_aad + 16U, slot_type);
+    write_le32(out_aad + 20U, threshold);
+    write_le32(out_aad + 24U, total_shares);
+    write_le64(out_aad + 28U, (uint64_t)created_at);
+}
+
+bool db_add_keyslot(sqlite3 *db,
+                    const uint8_t dek[VAULT_KEY_LEN],
+                    const uint8_t recovery_key[VAULT_KEY_LEN],
+                    uint32_t slot_type,
+                    uint32_t threshold,
+                    uint32_t total_shares,
+                    const char *label,
+                    int64_t *out_slot_id) {
+    if (out_slot_id) {
+        *out_slot_id = 0;
+    }
+    if (!db || !dek || !recovery_key ||
+        !keyslot_params_valid(slot_type, threshold, total_shares) ||
+        !keyslot_label_valid(label) ||
+        !ensure_keyslots_table(db)) {
+        return false;
+    }
+
+    bool nested_tx = false;
+    if (!tx_begin_immediate(db, "cpass_add_ks", &nested_tx)) {
+        return false;
+    }
+
+    bool under_cap = false;
+    sqlite3_stmt *cnt_stmt = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM keyslots;", -1, &cnt_stmt, NULL) == SQLITE_OK) {
+        if (sqlite3_step(cnt_stmt) == SQLITE_ROW) {
+            under_cap = (sqlite3_column_int64(cnt_stmt, 0) < (sqlite3_int64)DB_MAX_KEYSLOTS);
+        }
+        sqlite3_finalize(cnt_stmt);
+    }
+
+    bool ok = false;
+    if (under_cap) {
+        time_t now = time(NULL);
+        int64_t created_at = (now != (time_t)-1 && now > 0) ? (int64_t)now : INT64_C(0);
+        uint8_t nonce[VAULT_NONCE_LEN];
+        uint8_t wrapped[KEYSLOT_WRAPPED_LEN];
+        uint8_t aad[KEYSLOT_AAD_LEN];
+        unsigned long long clen = 0ULL;
+
+        randombytes_buf(nonce, sizeof(nonce));
+        build_keyslot_aad(slot_type, threshold, total_shares, created_at, aad);
+
+        if (crypto_aead_xchacha20poly1305_ietf_encrypt(wrapped,
+                                                        &clen,
+                                                        dek,
+                                                        VAULT_KEY_LEN,
+                                                        aad,
+                                                        sizeof(aad),
+                                                        NULL,
+                                                        nonce,
+                                                        recovery_key) == 0 &&
+            clen == (unsigned long long)KEYSLOT_WRAPPED_LEN) {
+            const char *ins_sql =
+                "INSERT INTO keyslots (label, slot_type, threshold, total_shares, created_at, nonce, wrapped_dek) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?);";
+            sqlite3_stmt *ins_stmt = NULL;
+            if (sqlite3_prepare_v2(db, ins_sql, -1, &ins_stmt, NULL) == SQLITE_OK) {
+                if (sqlite3_bind_text(ins_stmt, 1, label, -1, SQLITE_STATIC) == SQLITE_OK &&
+                    sqlite3_bind_int(ins_stmt, 2, (int)slot_type) == SQLITE_OK &&
+                    sqlite3_bind_int(ins_stmt, 3, (int)threshold) == SQLITE_OK &&
+                    sqlite3_bind_int(ins_stmt, 4, (int)total_shares) == SQLITE_OK &&
+                    sqlite3_bind_int64(ins_stmt, 5, (sqlite3_int64)created_at) == SQLITE_OK &&
+                    sqlite3_bind_blob(ins_stmt, 6, nonce, (int)sizeof(nonce), SQLITE_STATIC) == SQLITE_OK &&
+                    sqlite3_bind_blob(ins_stmt, 7, wrapped, (int)sizeof(wrapped), SQLITE_STATIC) == SQLITE_OK &&
+                    sqlite3_step(ins_stmt) == SQLITE_DONE) {
+                    sqlite3_int64 rid = sqlite3_last_insert_rowid(db);
+                    if (rid > 0) {
+                        if (out_slot_id) {
+                            *out_slot_id = (int64_t)rid;
+                        }
+                        ok = true;
+                    }
+                }
+                sqlite3_finalize(ins_stmt);
+            }
+        }
+        crypto_wipe(nonce, sizeof(nonce));
+        crypto_wipe(wrapped, sizeof(wrapped));
+        crypto_wipe(aad, sizeof(aad));
+    }
+
+    if (ok) {
+        if (!tx_commit(db, "cpass_add_ks", nested_tx)) {
+            tx_rollback(db, "cpass_add_ks", nested_tx);
+            if (out_slot_id) {
+                *out_slot_id = 0;
+            }
+            ok = false;
+        }
+    } else {
+        tx_rollback(db, "cpass_add_ks", nested_tx);
+    }
+
+    return ok;
+}
+
+bool db_list_keyslots(sqlite3 *db, KeyslotInfo **out_slots, size_t *out_count) {
+    if (!db || !out_slots || !out_count) {
+        return false;
+    }
+    *out_slots = NULL;
+    *out_count = 0U;
+
+    if (!ensure_keyslots_table(db)) {
+        return false;
+    }
+
+    const char *sql =
+        "SELECT slot_id, label, slot_type, threshold, total_shares, created_at "
+        "FROM keyslots ORDER BY slot_id ASC;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+
+    KeyslotInfo *list = NULL;
+    size_t count = 0U;
+    size_t cap = 0U;
+    int rc;
+    bool err = false;
+
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        sqlite3_int64 rid = sqlite3_column_int64(stmt, 0);
+        const unsigned char *lbl = sqlite3_column_text(stmt, 1);
+        int lbl_len = sqlite3_column_bytes(stmt, 1);
+        int stype = sqlite3_column_int(stmt, 2);
+        int thresh = sqlite3_column_int(stmt, 3);
+        int total = sqlite3_column_int(stmt, 4);
+        sqlite3_int64 c_at = sqlite3_column_int64(stmt, 5);
+
+        if (rid <= 0 || !lbl || lbl_len < 0 || (size_t)lbl_len >= DB_KEYSLOT_LABEL_MAX ||
+            stype < 0 || thresh < 0 || total < 0) {
+            err = true;
+            break;
+        }
+
+        if (count == cap) {
+            size_t new_cap = (cap == 0U) ? 4U : (cap * 2U);
+            KeyslotInfo *next = calloc(new_cap, sizeof(KeyslotInfo));
+            if (!next) {
+                err = true;
+                break;
+            }
+            if (list && count > 0U) {
+                memcpy(next, list, count * sizeof(KeyslotInfo));
+            }
+            free(list);
+            list = next;
+            cap = new_cap;
+        }
+
+        KeyslotInfo *item = &list[count++];
+        memset(item, 0, sizeof(*item));
+        item->slot_id = (int64_t)rid;
+        memcpy(item->label, lbl, (size_t)lbl_len);
+        item->label[lbl_len] = '\0';
+        item->slot_type = (uint32_t)stype;
+        item->threshold = (uint32_t)thresh;
+        item->total_shares = (uint32_t)total;
+        item->created_at = (int64_t)c_at;
+    }
+
+    sqlite3_finalize(stmt);
+    if (err || rc != SQLITE_DONE) {
+        free(list);
+        return false;
+    }
+
+    *out_slots = list;
+    *out_count = count;
+    return true;
+}
+
+bool db_revoke_keyslot(sqlite3 *db, int64_t slot_id) {
+    if (!db || slot_id <= 0 || !ensure_keyslots_table(db)) {
+        return false;
+    }
+
+    const char *sql = "DELETE FROM keyslots WHERE slot_id = ?;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+
+    bool ok = (sqlite3_bind_int64(stmt, 1, (sqlite3_int64)slot_id) == SQLITE_OK &&
+               sqlite3_step(stmt) == SQLITE_DONE &&
+               sqlite3_changes(db) == 1);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+bool db_unlock_with_keyslot(sqlite3 *db,
+                            const uint8_t recovery_key[VAULT_KEY_LEN],
+                            uint8_t out_dek[VAULT_KEY_LEN],
+                            KeyslotInfo *out_matched_slot) {
+    if (out_dek) {
+        crypto_wipe(out_dek, VAULT_KEY_LEN);
+    }
+    if (out_matched_slot) {
+        memset(out_matched_slot, 0, sizeof(*out_matched_slot));
+    }
+    if (!db || !recovery_key || !out_dek || !ensure_keyslots_table(db)) {
+        return false;
+    }
+
+    uint8_t *tmp_dek = sodium_malloc(VAULT_KEY_LEN);
+    if (!tmp_dek) {
+        return false;
+    }
+    memset(tmp_dek, 0, VAULT_KEY_LEN);
+
+    const char *sql =
+        "SELECT slot_id, label, slot_type, threshold, total_shares, created_at, nonce, wrapped_dek "
+        "FROM keyslots ORDER BY slot_id ASC;";
+    sqlite3_stmt *stmt = NULL;
+    bool ok = false;
+
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            sqlite3_int64 rid = sqlite3_column_int64(stmt, 0);
+            const unsigned char *lbl = sqlite3_column_text(stmt, 1);
+            int lbl_len = sqlite3_column_bytes(stmt, 1);
+            int stype = sqlite3_column_int(stmt, 2);
+            int thresh = sqlite3_column_int(stmt, 3);
+            int total = sqlite3_column_int(stmt, 4);
+            sqlite3_int64 c_at = sqlite3_column_int64(stmt, 5);
+            const uint8_t *nonce = sqlite3_column_blob(stmt, 6);
+            int nonce_len = sqlite3_column_bytes(stmt, 6);
+            const uint8_t *wrapped = sqlite3_column_blob(stmt, 7);
+            int wrapped_len = sqlite3_column_bytes(stmt, 7);
+
+            if (rid <= 0 || !lbl || lbl_len < 0 || (size_t)lbl_len >= DB_KEYSLOT_LABEL_MAX ||
+                stype < 0 || thresh < 0 || total < 0 ||
+                !keyslot_params_valid((uint32_t)stype, (uint32_t)thresh, (uint32_t)total) ||
+                !nonce || nonce_len != (int)VAULT_NONCE_LEN ||
+                !wrapped || wrapped_len != (int)KEYSLOT_WRAPPED_LEN) {
+                continue;
+            }
+
+            uint8_t aad[KEYSLOT_AAD_LEN];
+            build_keyslot_aad((uint32_t)stype, (uint32_t)thresh, (uint32_t)total, (int64_t)c_at, aad);
+            unsigned long long dec_len = 0ULL;
+            int dec_rc = crypto_aead_xchacha20poly1305_ietf_decrypt(tmp_dek,
+                                                                    &dec_len,
+                                                                    NULL,
+                                                                    wrapped,
+                                                                    (unsigned long long)wrapped_len,
+                                                                    aad,
+                                                                    sizeof(aad),
+                                                                    nonce,
+                                                                    recovery_key);
+            crypto_wipe(aad, sizeof(aad));
+            if (dec_rc == 0 && dec_len == (unsigned long long)VAULT_KEY_LEN) {
+                memcpy(out_dek, tmp_dek, VAULT_KEY_LEN);
+                if (out_matched_slot) {
+                    out_matched_slot->slot_id = (int64_t)rid;
+                    memcpy(out_matched_slot->label, lbl, (size_t)lbl_len);
+                    out_matched_slot->label[lbl_len] = '\0';
+                    out_matched_slot->slot_type = (uint32_t)stype;
+                    out_matched_slot->threshold = (uint32_t)thresh;
+                    out_matched_slot->total_shares = (uint32_t)total;
+                    out_matched_slot->created_at = (int64_t)c_at;
+                }
+                ok = true;
+                break;
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    crypto_wipe(tmp_dek, VAULT_KEY_LEN);
+    sodium_free(tmp_dek);
+    if (!ok) {
+        crypto_wipe(out_dek, VAULT_KEY_LEN);
+    }
+    return ok;
+}
+
+typedef struct {
+    int64_t  id;
+    uint8_t *meta_blob;
+    size_t   meta_len;
+    uint8_t *sec_blob;
+    size_t   sec_len;
+} RotatedEntryBlobs;
+
+static void free_rotated_rows(RotatedEntryBlobs *rows, size_t count) {
+    if (!rows) {
+        return;
+    }
+    for (size_t i = 0U; i < count; i++) {
+        free(rows[i].meta_blob);
+        free(rows[i].sec_blob);
+    }
+    free(rows);
+}
+
+bool db_rotate_dek(sqlite3 *db,
+                   const uint8_t old_dek[VAULT_KEY_LEN],
+                   const char *master_password,
+                   uint8_t out_new_dek[VAULT_KEY_LEN]) {
+    if (out_new_dek) {
+        crypto_wipe(out_new_dek, VAULT_KEY_LEN);
+    }
+    if (!db || !old_dek || !master_password || !out_new_dek || !ensure_keyslots_table(db)) {
+        return false;
+    }
+
+    uint8_t *verified_dek = sodium_malloc(VAULT_KEY_LEN);
+    uint8_t *new_dek = sodium_malloc(VAULT_KEY_LEN);
+    uint8_t *scratch_pt = sodium_malloc(SECRET_PACKED_MAX);
+    VaultEntry *entry = sodium_malloc(sizeof(*entry));
+    if (!verified_dek || !new_dek || !scratch_pt || !entry) {
+        if (verified_dek) { sodium_free(verified_dek); }
+        if (new_dek) { sodium_free(new_dek); }
+        if (scratch_pt) { sodium_free(scratch_pt); }
+        if (entry) { sodium_free(entry); }
+        return false;
+    }
+    memset(verified_dek, 0, VAULT_KEY_LEN);
+    memset(new_dek, 0, VAULT_KEY_LEN);
+    memset(scratch_pt, 0, SECRET_PACKED_MAX);
+    memset(entry, 0, sizeof(*entry));
+
+    bool verified = db_unlock_vault(db, master_password, verified_dek) &&
+                    (sodium_memcmp(verified_dek, old_dek, VAULT_KEY_LEN) == 0);
+    crypto_wipe(verified_dek, VAULT_KEY_LEN);
+    sodium_free(verified_dek);
+    if (!verified) {
+        sodium_free(new_dek);
+        sodium_free(scratch_pt);
+        sodium_free(entry);
+        return false;
+    }
+
+    randombytes_buf(new_dek, VAULT_KEY_LEN);
+
+    uint8_t salt[VAULT_SALT_LEN];
+    int alg = 0;
+    uint64_t opslimit = 0;
+    size_t memlimit = 0;
+    uint8_t *verifier = NULL;
+    size_t verifier_len = 0;
+    uint8_t *wrapped_dek = NULL;
+    size_t wrapped_len = 0;
+
+    if (!wrap_dek_for_password(master_password,
+                               new_dek,
+                               salt,
+                               &alg,
+                               &opslimit,
+                               &memlimit,
+                               &verifier,
+                               &verifier_len,
+                               &wrapped_dek,
+                               &wrapped_len)) {
+        crypto_wipe(new_dek, VAULT_KEY_LEN);
+        sodium_free(new_dek);
+        sodium_free(scratch_pt);
+        sodium_free(entry);
+        return false;
+    }
+
+    bool nested_tx = false;
+    bool ok = false;
+    RotatedEntryBlobs *rows = NULL;
+    size_t row_count = 0U;
+    size_t row_cap = 0U;
+
+    if (!tx_begin_immediate(db, "cpass_rot_dek", &nested_tx)) {
+        goto cleanup;
+    }
+
+    const char *sel_sql = "SELECT id, entry_uuid, meta_blob, secret_blob FROM entries ORDER BY id ASC;";
+    sqlite3_stmt *sel_stmt = NULL;
+    bool sel_ok = false;
+    if (sqlite3_prepare_v2(db, sel_sql, -1, &sel_stmt, NULL) == SQLITE_OK) {
+        sel_ok = true;
+        int rc;
+        while ((rc = sqlite3_step(sel_stmt)) == SQLITE_ROW) {
+            sqlite3_int64 rid = sqlite3_column_int64(sel_stmt, 0);
+            const uint8_t *entry_uuid = sqlite3_column_blob(sel_stmt, 1);
+            int uuid_len = sqlite3_column_bytes(sel_stmt, 1);
+            const uint8_t *meta_blob = sqlite3_column_blob(sel_stmt, 2);
+            int meta_len = sqlite3_column_bytes(sel_stmt, 2);
+            const uint8_t *sec_blob = sqlite3_column_blob(sel_stmt, 3);
+            int sec_len = sqlite3_column_bytes(sel_stmt, 3);
+
+            memset(entry, 0, sizeof(*entry));
+            if (!decrypt_full_entry_row(old_dek,
+                                        (int64_t)rid,
+                                        entry_uuid,
+                                        uuid_len,
+                                        meta_blob,
+                                        meta_len,
+                                        sec_blob,
+                                        sec_len,
+                                        scratch_pt,
+                                        entry)) {
+                sel_ok = false;
+                break;
+            }
+
+            if (row_count == row_cap) {
+                size_t new_cap = (row_cap == 0U) ? 8U : (row_cap * 2U);
+                if (new_cap > SIZE_MAX / sizeof(RotatedEntryBlobs)) {
+                    sel_ok = false;
+                    break;
+                }
+                RotatedEntryBlobs *next = calloc(new_cap, sizeof(RotatedEntryBlobs));
+                if (!next) {
+                    sel_ok = false;
+                    break;
+                }
+                if (rows && row_count > 0U) {
+                    memcpy(next, rows, row_count * sizeof(RotatedEntryBlobs));
+                }
+                free(rows);
+                rows = next;
+                row_cap = new_cap;
+            }
+
+            RotatedEntryBlobs *dst = &rows[row_count];
+            dst->id = (int64_t)rid;
+            if (!encrypt_entry_blobs(new_dek,
+                                     entry,
+                                     entry_uuid,
+                                     &dst->meta_blob,
+                                     &dst->meta_len,
+                                     &dst->sec_blob,
+                                     &dst->sec_len)) {
+                sel_ok = false;
+                break;
+            }
+            crypto_wipe(entry, sizeof(*entry));
+            row_count++;
+        }
+        crypto_wipe(entry, sizeof(*entry));
+        if (sel_ok && rc != SQLITE_DONE) {
+            sel_ok = false;
+        }
+        sqlite3_finalize(sel_stmt);
+    }
+
+    if (sel_ok) {
+        ok = true;
+        if (row_count > 0U) {
+            const char *upd_sql = "UPDATE entries SET meta_blob = ?, secret_blob = ? WHERE id = ?;";
+            sqlite3_stmt *upd_stmt = NULL;
+            if (sqlite3_prepare_v2(db, upd_sql, -1, &upd_stmt, NULL) != SQLITE_OK) {
+                ok = false;
+            } else {
+                for (size_t i = 0U; i < row_count; i++) {
+                    (void)sqlite3_reset(upd_stmt);
+                    (void)sqlite3_clear_bindings(upd_stmt);
+                    if (sqlite3_bind_blob(upd_stmt, 1, rows[i].meta_blob, (int)rows[i].meta_len, SQLITE_STATIC) != SQLITE_OK ||
+                        sqlite3_bind_blob(upd_stmt, 2, rows[i].sec_blob, (int)rows[i].sec_len, SQLITE_STATIC) != SQLITE_OK ||
+                        sqlite3_bind_int64(upd_stmt, 3, (sqlite3_int64)rows[i].id) != SQLITE_OK ||
+                        sqlite3_step(upd_stmt) != SQLITE_DONE ||
+                        sqlite3_changes(db) != 1) {
+                        ok = false;
+                        break;
+                    }
+                }
+                sqlite3_finalize(upd_stmt);
+            }
+        }
+    }
+
+    if (ok) {
+        ok = update_meta_wrapped_dek_stmt(db,
+                                          salt,
+                                          alg,
+                                          opslimit,
+                                          memlimit,
+                                          verifier,
+                                          verifier_len,
+                                          wrapped_dek,
+                                          wrapped_len) &&
+             exec_sql(db, "DELETE FROM keyslots;");
+    }
+
+    if (ok) {
+        if (!tx_commit(db, "cpass_rot_dek", nested_tx)) {
+            tx_rollback(db, "cpass_rot_dek", nested_tx);
+            ok = false;
+        }
+    } else {
+        tx_rollback(db, "cpass_rot_dek", nested_tx);
+    }
+
+cleanup:
+    free_rotated_rows(rows, row_count);
+    free(verifier);
+    free(wrapped_dek);
+    crypto_wipe(scratch_pt, SECRET_PACKED_MAX);
+    sodium_free(scratch_pt);
+    crypto_wipe(entry, sizeof(*entry));
+    sodium_free(entry);
+    if (ok) {
+        memcpy(out_new_dek, new_dek, VAULT_KEY_LEN);
+    }
+    crypto_wipe(new_dek, VAULT_KEY_LEN);
+    sodium_free(new_dek);
+    return ok;
+}

@@ -96,6 +96,13 @@ bool transfer_export_bitwarden_json(sqlite3 *db,
                                     char *err_buf,
                                     size_t err_cap);
 
+bool transfer_export_bitwarden_org_json(sqlite3 *db,
+                                        const uint8_t dek[VAULT_KEY_LEN],
+                                        const char *out_path,
+                                        size_t *out_exported_count,
+                                        char *err_buf,
+                                        size_t err_cap);
+
 bool transfer_import_bitwarden_json_encrypted_buf(sqlite3 *db,
                                                   const uint8_t dek[VAULT_KEY_LEN],
                                                   const uint8_t *buf,
@@ -120,6 +127,14 @@ bool transfer_export_bitwarden_json_encrypted(sqlite3 *db,
                                               size_t *out_exported_count,
                                               char *err_buf,
                                               size_t err_cap);
+
+bool transfer_export_bitwarden_org_json_encrypted(sqlite3 *db,
+                                                  const uint8_t dek[VAULT_KEY_LEN],
+                                                  const char *out_path,
+                                                  const char *backup_password,
+                                                  size_t *out_exported_count,
+                                                  char *err_buf,
+                                                  size_t err_cap);
 
 typedef enum {
     JSON_FMT_UNKNOWN = 0,

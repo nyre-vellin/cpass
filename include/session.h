@@ -79,6 +79,11 @@ bool session_export_bitwarden_json(CpassSession *s,
                                    size_t *out_exported_count,
                                    char *err_buf,
                                    size_t err_cap);
+bool session_export_bitwarden_org_json(CpassSession *s,
+                                       const char *out_path,
+                                       size_t *out_exported_count,
+                                       char *err_buf,
+                                       size_t err_cap);
 bool session_import_bitwarden_json_encrypted(CpassSession *s,
                                              const char *in_path,
                                              const char *backup_password,
@@ -91,6 +96,12 @@ bool session_export_bitwarden_json_encrypted(CpassSession *s,
                                              size_t *out_exported_count,
                                              char *err_buf,
                                              size_t err_cap);
+bool session_export_bitwarden_org_json_encrypted(CpassSession *s,
+                                                 const char *out_path,
+                                                 const char *backup_password,
+                                                 size_t *out_exported_count,
+                                                 char *err_buf,
+                                                 size_t err_cap);
 bool session_import_proton_json(CpassSession *s,
                                 const char *in_path,
                                 TransferStats *out_stats,
@@ -135,5 +146,19 @@ bool session_export_proton_pgp_zip(CpassSession *s,
                                    size_t *out_exported_count,
                                    char *err_buf,
                                    size_t err_cap);
+
+bool session_add_keyslot(CpassSession *s,
+                         const uint8_t recovery_key[VAULT_KEY_LEN],
+                         uint32_t slot_type,
+                         uint32_t threshold,
+                         uint32_t total_shares,
+                         const char *label,
+                         int64_t *out_slot_id);
+bool session_list_keyslots(CpassSession *s, KeyslotInfo **out_slots, size_t *out_count);
+bool session_revoke_keyslot(CpassSession *s, int64_t slot_id);
+bool session_rotate_dek(CpassSession *s,
+                        const char *master_password,
+                        const char *vault_path,
+                        const char *sock_path);
 
 #endif /* SESSION_H */

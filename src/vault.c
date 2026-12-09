@@ -232,3 +232,33 @@ void vault_passkey_format_summary(const VaultPasskey *pk, char *out, size_t cap)
         (void)snprintf(out, cap, "%s", pk->rp_id);
     }
 }
+
+static bool text_field_valid(const char *s, size_t cap) {
+    return s != NULL && memchr(s, '\0', cap) != NULL && !vault_str_has_ctrl(s);
+}
+
+bool vault_summary_is_valid(const VaultSummary *summary) {
+    if (!summary) {
+        return false;
+    }
+    return text_field_valid(summary->title, sizeof(summary->title)) &&
+           text_field_valid(summary->username, sizeof(summary->username)) &&
+           text_field_valid(summary->url, sizeof(summary->url)) &&
+           text_field_valid(summary->folder, sizeof(summary->folder)) &&
+           text_field_valid(summary->collection, sizeof(summary->collection));
+}
+
+bool vault_entry_is_valid(const VaultEntry *entry) {
+    if (!entry) {
+        return false;
+    }
+    return text_field_valid(entry->title, sizeof(entry->title)) &&
+           text_field_valid(entry->username, sizeof(entry->username)) &&
+           text_field_valid(entry->url, sizeof(entry->url)) &&
+           text_field_valid(entry->folder, sizeof(entry->folder)) &&
+           text_field_valid(entry->collection, sizeof(entry->collection)) &&
+           text_field_valid(entry->password, sizeof(entry->password)) &&
+           text_field_valid(entry->notes, sizeof(entry->notes)) &&
+           text_field_valid(entry->totp, sizeof(entry->totp)) &&
+           vault_passkey_is_valid(&entry->passkey);
+}

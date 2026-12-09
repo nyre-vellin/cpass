@@ -1412,13 +1412,13 @@ static void test_passkey_storage_and_backup(void) {
     ASSERT_TRUE(transfer_export_cpass(db, dek, bk2_path, "pk-backup-pw", &exported, err, sizeof(err)));
     ASSERT_TRUE(exported == 2U);
 
-    /* Verify CPASSBK2 magic header */
+    /* Verify CPASSBK3 magic header */
     uint8_t magic_hdr[8];
     FILE *fp = fopen(bk2_path, "rb");
     ASSERT_TRUE(fp != NULL);
     ASSERT_TRUE(fread(magic_hdr, 1U, sizeof(magic_hdr), fp) == sizeof(magic_hdr));
     fclose(fp);
-    ASSERT_TRUE(memcmp(magic_hdr, "CPASSBK2", 8U) == 0);
+    ASSERT_TRUE(memcmp(magic_hdr, "CPASSBK3", 8U) == 0);
 
     sqlite3 *dst_db = NULL;
     ASSERT_TRUE(db_open(":memory:", &dst_db));
@@ -2815,6 +2815,441 @@ static void test_proton_pgp_and_zero_plaintext_cross_bridge(void) {
     printf("PASS: test_proton_pgp_and_zero_plaintext_cross_bridge\n");
 }
 
+static void test_folders_and_bw_org_collections_roundtrip(void) {
+    char dir_tmpl[] = "/tmp/cpass_org_folders_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    ASSERT_TRUE(dir != NULL);
+
+    char bk3_path[512];
+    char bw_pers_plain[512];
+    char bw_pers_enc[512];
+    char bw_org_plain[512];
+    char bw_org_enc[512];
+    char sess_org_plain[512];
+    char sess_org_enc[512];
+    snprintf(bk3_path, sizeof(bk3_path), "%s/vault_v3.cpass", dir);
+    snprintf(bw_pers_plain, sizeof(bw_pers_plain), "%s/bw_pers_plain.json", dir);
+    snprintf(bw_pers_enc, sizeof(bw_pers_enc), "%s/bw_pers_enc.json", dir);
+    snprintf(bw_org_plain, sizeof(bw_org_plain), "%s/bw_org_plain.json", dir);
+    snprintf(bw_org_enc, sizeof(bw_org_enc), "%s/bw_org_enc.json", dir);
+    snprintf(sess_org_plain, sizeof(sess_org_plain), "%s/sess_org_plain.json", dir);
+    snprintf(sess_org_enc, sizeof(sess_org_enc), "%s/sess_org_enc.json", dir);
+
+    sqlite3 *db1 = NULL;
+    uint8_t dek1[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_open(":memory:", &db1) && db_init_vault(db1, "master-org-1", dek1));
+
+    /* 1. Validation & backward-compatible 3-field meta_blob packing */
+    VaultEntry e_empty;
+    memset(&e_empty, 0, sizeof(e_empty));
+    snprintf(e_empty.title, sizeof(e_empty.title), "LegacyEmpty");
+    snprintf(e_empty.username, sizeof(e_empty.username), "user@legacy");
+    snprintf(e_empty.url, sizeof(e_empty.url), "https://legacy.example");
+    snprintf(e_empty.password, sizeof(e_empty.password), "leg-pw");
+    ASSERT_TRUE(vault_entry_is_valid(&e_empty));
+
+    int64_t empty_id = 0;
+    ASSERT_TRUE(db_add_entry(db1, dek1, &e_empty, &empty_id) && empty_id > 0);
+
+    sqlite3_stmt *st_blob = NULL;
+    ASSERT_TRUE(sqlite3_prepare_v2(db1,
+                                   "SELECT LENGTH(meta_blob) FROM entries WHERE id = ?;",
+                                   -1,
+                                   &st_blob,
+                                   NULL) == SQLITE_OK);
+    ASSERT_TRUE(sqlite3_bind_int64(st_blob, 1, (sqlite3_int64)empty_id) == SQLITE_OK);
+    ASSERT_TRUE(sqlite3_step(st_blob) == SQLITE_ROW);
+    int raw_meta_len = sqlite3_column_int(st_blob, 0);
+    sqlite3_finalize(st_blob);
+    int expected_3field_blob_len = (int)(crypto_aead_xchacha20poly1305_ietf_NPUBBYTES +
+                                         crypto_aead_xchacha20poly1305_ietf_ABYTES +
+                                         12U +
+                                         strlen(e_empty.title) +
+                                         strlen(e_empty.username) +
+                                         strlen(e_empty.url));
+    ASSERT_TRUE(raw_meta_len == expected_3field_blob_len);
+
+    /* Reject ASCII control chars in folder / collection */
+    VaultEntry bad_e = e_empty;
+    snprintf(bad_e.folder, sizeof(bad_e.folder), "Bad\nFolder");
+    ASSERT_TRUE(!vault_entry_is_valid(&bad_e));
+    ASSERT_TRUE(!db_add_entry(db1, dek1, &bad_e, NULL));
+
+    bad_e = e_empty;
+    snprintf(bad_e.collection, sizeof(bad_e.collection), "Bad\x1b" "Coll");
+    ASSERT_TRUE(!vault_entry_is_valid(&bad_e));
+    ASSERT_TRUE(!db_add_entry(db1, dek1, &bad_e, NULL));
+
+    VaultSummary bad_sum;
+    memset(&bad_sum, 0, sizeof(bad_sum));
+    snprintf(bad_sum.title, sizeof(bad_sum.title), "Ok");
+    snprintf(bad_sum.folder, sizeof(bad_sum.folder), "Bad\x7f");
+    ASSERT_TRUE(!vault_summary_is_valid(&bad_sum));
+
+    /* 2. Add entries with folder, collection, both + passkey; verify search matches folder/collection */
+    static const char P256_PKCS8[] =
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgya+p2EW6dRZrXCFXZ7HWk05Qw9s26JsSe4piKxIPZyGhRANCAARg/tS6JVqdMclh63TGNW1owEm4kjth+mzmaWIuYPKftnkD/hAIuLyZpBrp6VYovGTy8bIMLX6fUXejwpTURiKZ";
+
+    VaultEntry e_folder;
+    memset(&e_folder, 0, sizeof(e_folder));
+    snprintf(e_folder.title, sizeof(e_folder.title), "GitHub Enterprise");
+    snprintf(e_folder.username, sizeof(e_folder.username), "octocat");
+    snprintf(e_folder.url, sizeof(e_folder.url), "https://github.com");
+    snprintf(e_folder.folder, sizeof(e_folder.folder), "Engineering");
+    snprintf(e_folder.password, sizeof(e_folder.password), "eng-gh-pw");
+    snprintf(e_folder.totp, sizeof(e_folder.totp), "JBSWY3DPEHPK3PXP");
+    e_folder.passkey.present = true;
+    snprintf(e_folder.passkey.credential_id, sizeof(e_folder.passkey.credential_id),
+             "f47ac10b-58cc-4372-a567-0e02b2c3d479");
+    snprintf(e_folder.passkey.key_type, sizeof(e_folder.passkey.key_type), "public-key");
+    snprintf(e_folder.passkey.key_algorithm, sizeof(e_folder.passkey.key_algorithm), "ECDSA");
+    snprintf(e_folder.passkey.key_curve, sizeof(e_folder.passkey.key_curve), "P-256");
+    snprintf(e_folder.passkey.key_value, sizeof(e_folder.passkey.key_value), "%s", P256_PKCS8);
+    snprintf(e_folder.passkey.rp_id, sizeof(e_folder.passkey.rp_id), "github.com");
+    snprintf(e_folder.passkey.user_handle, sizeof(e_folder.passkey.user_handle), "dXNlcl8xMjM");
+    snprintf(e_folder.passkey.user_name, sizeof(e_folder.passkey.user_name), "octocat");
+    snprintf(e_folder.passkey.counter, sizeof(e_folder.passkey.counter), "7");
+    snprintf(e_folder.passkey.rp_name, sizeof(e_folder.passkey.rp_name), "GitHub");
+    snprintf(e_folder.passkey.user_display_name, sizeof(e_folder.passkey.user_display_name), "Octo Cat");
+    snprintf(e_folder.passkey.discoverable, sizeof(e_folder.passkey.discoverable), "true");
+    snprintf(e_folder.passkey.creation_date, sizeof(e_folder.passkey.creation_date), "2026-06-01T12:00:00Z");
+
+    VaultEntry e_coll;
+    memset(&e_coll, 0, sizeof(e_coll));
+    snprintf(e_coll.title, sizeof(e_coll.title), "AWS Root");
+    snprintf(e_coll.username, sizeof(e_coll.username), "infra@corp.io");
+    snprintf(e_coll.url, sizeof(e_coll.url), "https://aws.amazon.com");
+    snprintf(e_coll.folder, sizeof(e_coll.folder), "CloudOps");
+    snprintf(e_coll.collection, sizeof(e_coll.collection), "ProdCore, SecOps");
+    snprintf(e_coll.password, sizeof(e_coll.password), "aws-root-pw");
+
+    ASSERT_TRUE(vault_entry_is_valid(&e_folder));
+    ASSERT_TRUE(vault_entry_is_valid(&e_coll));
+    ASSERT_TRUE(db_add_entry(db1, dek1, &e_folder, NULL));
+    ASSERT_TRUE(db_add_entry(db1, dek1, &e_coll, NULL));
+
+    VaultSummary *slist = NULL;
+    size_t scount = 0U;
+    ASSERT_TRUE(db_list_entries(db1, dek1, "engineering", &slist, &scount) && scount == 1U);
+    ASSERT_TRUE(strcmp(slist[0].title, "GitHub Enterprise") == 0);
+    ASSERT_TRUE(strcmp(slist[0].folder, "Engineering") == 0);
+    ASSERT_TRUE(slist[0].collection[0] == '\0');
+    free(slist);
+
+    ASSERT_TRUE(db_list_entries(db1, dek1, "secops", &slist, &scount) && scount == 1U);
+    ASSERT_TRUE(strcmp(slist[0].title, "AWS Root") == 0);
+    ASSERT_TRUE(strcmp(slist[0].folder, "CloudOps") == 0);
+    ASSERT_TRUE(strcmp(slist[0].collection, "ProdCore, SecOps") == 0);
+    free(slist);
+
+    /* 3. CPASSBK3 export/import + legacy CPASSBK1/CPASSBK2 payload compatibility */
+    char err[256];
+    size_t exported = 0U;
+    ASSERT_TRUE(transfer_export_cpass(db1, dek1, bk3_path, "Bk3-Secret!99", &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 3U);
+
+    FILE *bf = fopen(bk3_path, "rb");
+    ASSERT_TRUE(bf != NULL);
+    char magic[9] = "";
+    ASSERT_TRUE(fread(magic, 1U, 8U, bf) == 8U);
+    fclose(bf);
+    ASSERT_TRUE(memcmp(magic, "CPASSBK3", 8U) == 0);
+
+    sqlite3 *db_bk = NULL;
+    uint8_t dek_bk[VAULT_KEY_LEN];
+    TransferStats stats = {0U, 0U};
+    ASSERT_TRUE(db_open(":memory:", &db_bk) && db_init_vault(db_bk, "master-bk", dek_bk));
+    ASSERT_TRUE(transfer_import_cpass(db_bk, dek_bk, bk3_path, "Bk3-Secret!99", &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 3U && stats.skipped == 0U);
+
+    ASSERT_TRUE(db_list_entries(db_bk, dek_bk, "ProdCore", &slist, &scount) && scount == 1U);
+    VaultEntry got_bk;
+    ASSERT_TRUE(db_get_entry(db_bk, dek_bk, slist[0].id, &got_bk));
+    ASSERT_TRUE(strcmp(got_bk.folder, "CloudOps") == 0);
+    ASSERT_TRUE(strcmp(got_bk.collection, "ProdCore, SecOps") == 0);
+    free(slist);
+    ASSERT_TRUE(db_list_entries(db_bk, dek_bk, "Engineering", &slist, &scount) && scount == 1U);
+    ASSERT_TRUE(db_get_entry(db_bk, dek_bk, slist[0].id, &got_bk));
+    ASSERT_TRUE(got_bk.passkey.present && strcmp(got_bk.passkey.credential_id, e_folder.passkey.credential_id) == 0);
+    crypto_wipe(&got_bk, sizeof(got_bk));
+    free(slist);
+
+    /* Legacy V2 & V1 payload decode directly */
+    uint8_t v2_buf[256];
+    size_t v2_off = 0U;
+    v2_off = append_lp_str_test(v2_buf, sizeof(v2_buf), v2_off, "V2Legacy");
+    v2_off = append_lp_str_test(v2_buf, sizeof(v2_buf), v2_off, "u2");
+    v2_off = append_lp_str_test(v2_buf, sizeof(v2_buf), v2_off, "https://v2.test");
+    v2_off = append_lp_str_test(v2_buf, sizeof(v2_buf), v2_off, "pw2");
+    v2_off = append_lp_str_test(v2_buf, sizeof(v2_buf), v2_off, "");
+    v2_off = append_lp_str_test(v2_buf, sizeof(v2_buf), v2_off, "");
+    size_t v1_off = v2_off;
+    v2_buf[v2_off++] = 0U;
+    ASSERT_TRUE(transfer_import_backup_payload(db_bk, dek_bk, 2U, 1U, v2_buf, v2_off, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U);
+    /* Re-import as V1 matches duplicate since title/user/url/folder/collection/secrets match */
+    ASSERT_TRUE(transfer_import_backup_payload(db_bk, dek_bk, 1U, 1U, v2_buf, v1_off, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 0U && stats.skipped == 1U);
+    db_close(db_bk);
+    crypto_wipe(dek_bk, sizeof(dek_bk));
+
+    /* 4. Bitwarden Personal folders[]/folderId round-trip (plaintext & encrypted, items before folders) */
+    static const char BW_PERS_AFTER_JSON[] =
+        "{\n"
+        "  \"encrypted\": false,\n"
+        "  \"items\": [\n"
+        "    {\"type\": 1, \"folderId\": \"fld-w\", \"name\": \"WorkApp\", \"login\": {\"username\": \"w@co\", \"password\": \"w-pw\"}}\n"
+        "  ],\n"
+        "  \"folders\": [{\"id\": \"fld-w\", \"name\": \"Work\"}]\n"
+        "}\n";
+    sqlite3 *db_pers = NULL;
+    uint8_t dek_pers[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_open(":memory:", &db_pers) && db_init_vault(db_pers, "pers-pw", dek_pers));
+    ASSERT_TRUE(transfer_import_bitwarden_json_buf(db_pers,
+                                                   dek_pers,
+                                                   (const uint8_t *)BW_PERS_AFTER_JSON,
+                                                   sizeof(BW_PERS_AFTER_JSON) - 1U,
+                                                   &stats,
+                                                   err,
+                                                   sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U);
+    ASSERT_TRUE(db_list_entries(db_pers, dek_pers, NULL, &slist, &scount) && scount == 1U);
+    ASSERT_TRUE(strcmp(slist[0].folder, "Work") == 0);
+    free(slist);
+    db_close(db_pers);
+    crypto_wipe(dek_pers, sizeof(dek_pers));
+
+    ASSERT_TRUE(transfer_export_bitwarden_json(db1, dek1, bw_pers_plain, &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 3U);
+    ASSERT_TRUE(transfer_export_bitwarden_json_encrypted(db1, dek1, bw_pers_enc, "BwPers!2026", &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 3U);
+
+    sqlite3 *db_pers_rt = NULL;
+    uint8_t dek_pers_rt[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_open(":memory:", &db_pers_rt) && db_init_vault(db_pers_rt, "pers-rt", dek_pers_rt));
+    ASSERT_TRUE(transfer_import_bitwarden_json_encrypted(db_pers_rt, dek_pers_rt, bw_pers_enc, "BwPers!2026", &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 3U && stats.skipped == 0U);
+    ASSERT_TRUE(db_list_entries(db_pers_rt, dek_pers_rt, "Engineering", &slist, &scount) && scount == 1U);
+    ASSERT_TRUE(strcmp(slist[0].folder, "Engineering") == 0);
+    free(slist);
+    ASSERT_TRUE(db_list_entries(db_pers_rt, dek_pers_rt, "CloudOps", &slist, &scount) && scount == 1U);
+    ASSERT_TRUE(strcmp(slist[0].folder, "CloudOps") == 0);
+    free(slist);
+    db_close(db_pers_rt);
+    crypto_wipe(dek_pers_rt, sizeof(dek_pers_rt));
+
+    /* 5. Bitwarden Organization collections[]/collectionIds round-trip (plaintext & encrypted) */
+    static const char BW_ORG_FIXTURE[] =
+        "{\n"
+        "  \"encrypted\": false,\n"
+        "  \"collections\": [\n"
+        "    {\"id\": \"col-1\", \"organizationId\": \"org-1\", \"name\": \"Backend\", \"externalId\": null},\n"
+        "    {\"id\": \"col-2\", \"organizationId\": \"org-1\", \"name\": \"Security\", \"externalId\": null}\n"
+        "  ],\n"
+        "  \"items\": [\n"
+        "    {\n"
+        "      \"id\": \"itm-1\",\n"
+        "      \"organizationId\": \"org-1\",\n"
+        "      \"folderId\": null,\n"
+        "      \"collectionIds\": [\"col-1\", \"col-2\"],\n"
+        "      \"type\": 1,\n"
+        "      \"name\": \"Prod Vault Auth\",\n"
+        "      \"notes\": \"Org passkey item\",\n"
+        "      \"login\": {\n"
+        "        \"username\": \"admin@org.io\",\n"
+        "        \"password\": \"org-pass-999\",\n"
+        "        \"totp\": \"JBSWY3DPEHPK3PXP\",\n"
+        "        \"uris\": [{\"match\": null, \"uri\": \"https://auth.org.io\"}],\n"
+        "        \"fido2Credentials\": [\n"
+        "          {\n"
+        "            \"credentialId\": \"f47ac10b-58cc-4372-a567-0e02b2c3d479\",\n"
+        "            \"keyType\": \"public-key\",\n"
+        "            \"keyAlgorithm\": \"ECDSA\",\n"
+        "            \"keyCurve\": \"P-256\",\n"
+        "            \"keyValue\": \"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgya+p2EW6dRZrXCFXZ7HWk05Qw9s26JsSe4piKxIPZyGhRANCAARg/tS6JVqdMclh63TGNW1owEm4kjth+mzmaWIuYPKftnkD/hAIuLyZpBrp6VYovGTy8bIMLX6fUXejwpTURiKZ\",\n"
+        "            \"rpId\": \"auth.org.io\",\n"
+        "            \"userHandle\": \"b3JnX2FkbWlu\",\n"
+        "            \"userName\": \"admin\",\n"
+        "            \"counter\": \"12\",\n"
+        "            \"rpName\": \"OrgAuth\",\n"
+        "            \"userDisplayName\": \"Org Admin\",\n"
+        "            \"discoverable\": \"true\",\n"
+        "            \"creationDate\": \"2026-06-01T12:00:00Z\"\n"
+        "          }\n"
+        "        ]\n"
+        "      }\n"
+        "    }\n"
+        "  ]\n"
+        "}\n";
+
+    sqlite3 *db_org1 = NULL, *db_org2 = NULL;
+    uint8_t dek_org1[VAULT_KEY_LEN], dek_org2[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_open(":memory:", &db_org1) && db_init_vault(db_org1, "org1-master", dek_org1));
+    ASSERT_TRUE(db_open(":memory:", &db_org2) && db_init_vault(db_org2, "org2-master", dek_org2));
+
+    ASSERT_TRUE(transfer_import_bitwarden_json_buf(db_org1,
+                                                   dek_org1,
+                                                   (const uint8_t *)BW_ORG_FIXTURE,
+                                                   sizeof(BW_ORG_FIXTURE) - 1U,
+                                                   &stats,
+                                                   err,
+                                                   sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
+    ASSERT_TRUE(transfer_export_bitwarden_org_json(db_org1, dek_org1, bw_org_plain, &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 1U);
+    ASSERT_TRUE(transfer_export_bitwarden_org_json_encrypted(db_org1, dek_org1, bw_org_enc, "OrgEnc!2026", &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 1U);
+
+    /* Session wrapper checks for org exports */
+    CpassSession sorg;
+    session_init(&sorg, 60);
+    bool sinit = false;
+    ASSERT_TRUE(session_open(&sorg, ":memory:", &sinit) && !sinit);
+    ASSERT_TRUE(session_create(&sorg, "sess-org-pw"));
+    ASSERT_TRUE(session_add_entry(&sorg, &e_coll, NULL));
+    ASSERT_TRUE(session_export_bitwarden_org_json(&sorg, sess_org_plain, &exported, err, sizeof(err)) && exported == 1U);
+    ASSERT_TRUE(session_export_bitwarden_org_json_encrypted(&sorg, sess_org_enc, "SessOrg!99", &exported, err, sizeof(err)) && exported == 1U);
+    session_lock(&sorg);
+
+    /* Re-import encrypted org export into db_org2 and assert exact fidelity */
+    ASSERT_TRUE(transfer_import_bitwarden_json_encrypted(db_org2, dek_org2, bw_org_enc, "OrgEnc!2026", &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
+
+    ASSERT_TRUE(db_list_entries(db_org2, dek_org2, NULL, &slist, &scount) && scount == 1U);
+    VaultEntry got_org1, got_org2;
+    VaultSummary *sorg1 = NULL;
+    size_t corg1 = 0U;
+    ASSERT_TRUE(db_list_entries(db_org1, dek_org1, NULL, &sorg1, &corg1) && corg1 == 1U);
+    ASSERT_TRUE(db_get_entry(db_org1, dek_org1, sorg1[0].id, &got_org1));
+    ASSERT_TRUE(db_get_entry(db_org2, dek_org2, slist[0].id, &got_org2));
+    ASSERT_TRUE(strcmp(got_org2.collection, "Backend, Security") == 0);
+    ASSERT_TRUE(strcmp(got_org2.password, "org-pass-999") == 0);
+    ASSERT_TRUE(strcmp(got_org2.totp, "JBSWY3DPEHPK3PXP") == 0);
+    ASSERT_TRUE(got_org2.passkey.present);
+    ASSERT_TRUE(strcmp(got_org2.passkey.credential_id, got_org1.passkey.credential_id) == 0);
+    ASSERT_TRUE(strcmp(got_org2.passkey.user_handle, got_org1.passkey.user_handle) == 0);
+    ProtonRawKey rko1, rko2;
+    ASSERT_TRUE(proton_pkcs8_decode(got_org1.passkey.key_value, &rko1));
+    ASSERT_TRUE(proton_pkcs8_decode(got_org2.passkey.key_value, &rko2));
+    ASSERT_TRUE(rko1.alg == PROTON_KEY_P256 && rko2.alg == PROTON_KEY_P256);
+    ASSERT_TRUE(memcmp(rko1.d, rko2.d, 32U) == 0);
+    ASSERT_TRUE(memcmp(rko1.x, rko2.x, 32U) == 0);
+    ASSERT_TRUE(memcmp(rko1.y, rko2.y, 32U) == 0);
+    crypto_wipe(&rko1, sizeof(rko1));
+    crypto_wipe(&rko2, sizeof(rko2));
+    crypto_wipe(&got_org1, sizeof(got_org1));
+    crypto_wipe(&got_org2, sizeof(got_org2));
+    free(sorg1);
+    free(slist);
+    db_close(db_org1);
+    db_close(db_org2);
+    crypto_wipe(dek_org1, sizeof(dek_org1));
+    crypto_wipe(dek_org2, sizeof(dek_org2));
+
+    /* 6. Proton Pass multi-vault folder mapping + contentFormatVersion > 8 best-effort warning */
+    static const char PROTON_V9_JSON[] =
+        "{\n"
+        "  \"encrypted\": false,\n"
+        "  \"vaults\": {\n"
+        "    \"v1\": {\n"
+        "      \"name\": \"Work Vault\",\n"
+        "      \"items\": [\n"
+        "        {\n"
+        "          \"state\": 1,\n"
+        "          \"data\": {\n"
+        "            \"type\": \"login\",\n"
+        "            \"metadata\": {\"name\": \"FutureApp\", \"note\": \"v9 note\"},\n"
+        "            \"content\": {\n"
+        "              \"itemEmail\": \"future@co\",\n"
+        "              \"password\": \"future-pw\",\n"
+        "              \"urls\": [\"https://future.co\"],\n"
+        "              \"totpUri\": \"JBSWY3DPEHPK3PXP\",\n"
+        "              \"passkeys\": [{\"content\": \"AAAA\"}]\n"
+        "            }\n"
+        "          },\n"
+        "          \"contentFormatVersion\": 9\n"
+        "        }\n"
+        "      ]\n"
+        "    },\n"
+        "    \"v2\": {\n"
+        "      \"name\": \"Family\",\n"
+        "      \"items\": [\n"
+        "        {\n"
+        "          \"state\": 1,\n"
+        "          \"contentFormatVersion\": 8,\n"
+        "          \"data\": {\n"
+        "            \"type\": \"login\",\n"
+        "            \"metadata\": {\"name\": \"StreamBox\", \"note\": \"\"},\n"
+        "            \"content\": {\"itemEmail\": \"fam@co\", \"password\": \"fam-pw\", \"urls\": [], \"passkeys\": []}\n"
+        "          }\n"
+        "        }\n"
+        "      ]\n"
+        "    }\n"
+        "  }\n"
+        "}\n";
+
+    static const char PROTON_V8_BAD_PK[] =
+        "{\"vaults\":{\"v1\":{\"items\":[{\"state\":1,\"contentFormatVersion\":8,"
+        "\"data\":{\"type\":\"login\",\"metadata\":{\"name\":\"BadPK\"},"
+        "\"content\":{\"itemUsername\":\"u\",\"passkeys\":[{\"content\":\"AAAA\"}]}}}]}}}";
+
+    sqlite3 *db_pv = NULL;
+    uint8_t dek_pv[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_open(":memory:", &db_pv) && db_init_vault(db_pv, "pv-master", dek_pv));
+    err[0] = '\0';
+    ASSERT_TRUE(transfer_import_proton_json_buf(db_pv,
+                                                dek_pv,
+                                                (const uint8_t *)PROTON_V9_JSON,
+                                                sizeof(PROTON_V9_JSON) - 1U,
+                                                &stats,
+                                                err,
+                                                sizeof(err)));
+    ASSERT_TRUE(stats.imported == 2U && stats.skipped == 0U);
+    ASSERT_TRUE(strstr(err, "contentFormatVersion") != NULL);
+
+    ASSERT_TRUE(db_list_entries(db_pv, dek_pv, "Work Vault", &slist, &scount) && scount == 1U);
+    VaultEntry got_pv;
+    ASSERT_TRUE(db_get_entry(db_pv, dek_pv, slist[0].id, &got_pv));
+    ASSERT_TRUE(strcmp(got_pv.folder, "Work Vault") == 0);
+    ASSERT_TRUE(strcmp(got_pv.password, "future-pw") == 0);
+    ASSERT_TRUE(strcmp(got_pv.totp, "JBSWY3DPEHPK3PXP") == 0);
+    ASSERT_TRUE(!got_pv.passkey.present);
+    crypto_wipe(&got_pv, sizeof(got_pv));
+    free(slist);
+
+    ASSERT_TRUE(db_list_entries(db_pv, dek_pv, "Family", &slist, &scount) && scount == 1U);
+    ASSERT_TRUE(strcmp(slist[0].folder, "Family") == 0);
+    free(slist);
+
+    ASSERT_TRUE(!transfer_import_proton_json_buf(db_pv,
+                                                 dek_pv,
+                                                 (const uint8_t *)PROTON_V8_BAD_PK,
+                                                 sizeof(PROTON_V8_BAD_PK) - 1U,
+                                                 &stats,
+                                                 err,
+                                                 sizeof(err)));
+    db_close(db_pv);
+    crypto_wipe(dek_pv, sizeof(dek_pv));
+
+    crypto_wipe(&e_empty, sizeof(e_empty));
+    crypto_wipe(&e_folder, sizeof(e_folder));
+    crypto_wipe(&e_coll, sizeof(e_coll));
+    crypto_wipe(&bad_e, sizeof(bad_e));
+    crypto_wipe(dek1, sizeof(dek1));
+    db_close(db1);
+
+    (void)unlink(sess_org_enc);
+    (void)unlink(sess_org_plain);
+    (void)unlink(bw_org_enc);
+    (void)unlink(bw_org_plain);
+    (void)unlink(bw_pers_enc);
+    (void)unlink(bw_pers_plain);
+    (void)unlink(bk3_path);
+    (void)rmdir(dir);
+
+    printf("PASS: test_folders_and_bw_org_collections_roundtrip\n");
+}
+
 int main(void) {
     ASSERT_TRUE(crypto_init());
     test_kdf_bounds();
@@ -2834,6 +3269,7 @@ int main(void) {
     test_landlock_sandbox();
     test_proton_pass_and_cross_platform_bridge();
     test_proton_pgp_and_zero_plaintext_cross_bridge();
+    test_folders_and_bw_org_collections_roundtrip();
     printf("ALL TESTS PASSED\n");
     return 0;
 }
