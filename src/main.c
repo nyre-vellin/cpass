@@ -1291,6 +1291,7 @@ typedef struct {
     CliCommand      cmd;
     const char     *vault_override;
     bool            show_help;
+    bool            show_version;
     bool            reveal;
     bool            no_agent;
     bool            no_sandbox;
@@ -1929,6 +1930,7 @@ static void print_usage(const char *prog) {
     printf("  --rotate-dek         Rotate vault DEK and purge all keyslots during 'emergency revoke'\n");
     printf("  --no-agent           Disable cpass-agent key caching (or set CPASS_NO_AGENT=1)\n");
     printf("  --no-sandbox         Disable Linux Landlock sandbox (or set CPASS_NO_SANDBOX=1)\n");
+    printf("  -V, --version        Show version information and exit\n");
     printf("  -h, --help           Show this help message and exit\n");
 }
 
@@ -1964,6 +1966,10 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
         const char *arg = argv[i];
         if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
             out_opts->show_help = true;
+            return true;
+        }
+        if (strcmp(arg, "-V") == 0 || strcmp(arg, "--version") == 0) {
+            out_opts->show_version = true;
             return true;
         }
         if (strcmp(arg, "--vault") == 0) {
@@ -2849,6 +2855,10 @@ int main(int argc, char **argv) {
     }
     if (opts.show_help) {
         print_usage(argc > 0 ? argv[0] : "cpass");
+        return 0;
+    }
+    if (opts.show_version) {
+        printf("cpass %s\n", CPASS_VERSION);
         return 0;
     }
 

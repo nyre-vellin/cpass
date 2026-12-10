@@ -2,6 +2,9 @@ CC          ?= gcc
 AR          ?= ar
 LTO         ?= 1
 NATIVE      ?= 0
+STATIC      ?= 0
+VERSION     ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
+RESOLVED_VERSION := $(if $(strip $(VERSION)),$(VERSION),dev)
 
 WARN_FLAGS  := -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion
 DEP_FLAGS   := -MMD -MP
@@ -13,16 +16,29 @@ ifeq ($(LTO),1)
 OPT_CFLAGS  += -flto=auto -ffat-lto-objects
 LTO_LDFLAGS += -flto=auto
 endif
-ifeq ($(NATIVE),1)
-OPT_CFLAGS  += -march=native
-endif
-
-BASE_CFLAGS := $(WARN_FLAGS) $(DEP_FLAGS) $(INC_FLAGS)
-REL_CFLAGS  := $(BASE_CFLAGS) $(OPT_CFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE
-DBG_CFLAGS  := $(BASE_CFLAGS) -g -O0 -fsanitize=address,undefined -fno-omit-frame-pointer
 
 LDLIBS      := -lsqlite3 -lsodium
-REL_LDFLAGS := -pie -Wl,-z,relro,-z,now $(LTO_LDFLAGS) $(LDLIBS)
+
+ifeq ($(STATIC),1)
+ifneq ($(NATIVE),0)
+$(warning STATIC=1 forces portable architecture flags; ignoring NATIVE=$(NATIVE))
+override NATIVE := 0
+endif
+REL_PIE_CFLAGS :=
+STATIC_LIBS    := $(shell pkg-config --static --libs sqlite3 libsodium 2>/dev/null || echo "-lsqlite3 -lsodium -lm -lpthread")
+REL_LDFLAGS    := -static -Wl,-z,relro,-z,now $(LTO_LDFLAGS) $(STATIC_LIBS)
+else
+ifeq ($(NATIVE),1)
+OPT_CFLAGS     += -march=native
+endif
+REL_PIE_CFLAGS := -fPIE
+REL_LDFLAGS    := -pie -Wl,-z,relro,-z,now $(LTO_LDFLAGS) $(LDLIBS)
+endif
+
+BASE_CFLAGS := $(WARN_FLAGS) $(DEP_FLAGS) $(INC_FLAGS) -DCPASS_VERSION=\"$(RESOLVED_VERSION)\"
+REL_CFLAGS  := $(BASE_CFLAGS) $(OPT_CFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fstack-protector-strong $(REL_PIE_CFLAGS)
+DBG_CFLAGS  := $(BASE_CFLAGS) -g -O0 -fsanitize=address,undefined -fno-omit-frame-pointer
+
 DBG_LDFLAGS := -fsanitize=address,undefined $(LDLIBS)
 
 LIB_SRCS    := src/crypto.c src/bw_crypto.c src/pgp_sym.c src/proton_crypto.c src/zip_mini.c src/sss.c src/db.c src/clipboard.c src/vault.c src/totp.c src/transfer.c src/transfer_json.c src/transfer_proton.c src/runtime.c src/sandbox.c src/session.c src/agent_client.c

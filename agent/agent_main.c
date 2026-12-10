@@ -42,6 +42,7 @@ typedef struct {
     bool        daemonize;
     bool        no_sandbox;
     bool        show_help;
+    bool        show_version;
 } AgentOptions;
 
 typedef struct {
@@ -89,6 +90,7 @@ static void print_usage(const char *prog) {
     printf("  -f, --foreground       Run in foreground (default)\n");
     printf("  -d, --daemon           Fork into background after socket is listening\n");
     printf("  --no-sandbox           Disable Linux Landlock sandbox (or set CPASS_NO_SANDBOX=1)\n");
+    printf("  -V, --version          Show version information and exit\n");
     printf("  -h, --help             Show this help message and exit\n");
 }
 
@@ -116,6 +118,10 @@ static bool parse_args(int argc, char **argv, AgentOptions *out) {
         const char *arg = argv[i];
         if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
             out->show_help = true;
+            return true;
+        }
+        if (strcmp(arg, "-V") == 0 || strcmp(arg, "--version") == 0) {
+            out->show_version = true;
             return true;
         }
         if (strcmp(arg, "--socket") == 0) {
@@ -648,6 +654,10 @@ int main(int argc, char **argv) {
     }
     if (opts.show_help) {
         print_usage(argc > 0 ? argv[0] : "cpass-agent");
+        return 0;
+    }
+    if (opts.show_version) {
+        printf("cpass-agent %s\n", CPASS_VERSION);
         return 0;
     }
 

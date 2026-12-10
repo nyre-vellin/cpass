@@ -1,6 +1,10 @@
 #ifndef VAULT_H
 #define VAULT_H
 
+#ifndef CPASS_VERSION
+#define CPASS_VERSION "dev"
+#endif
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

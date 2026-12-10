@@ -2,6 +2,33 @@
 
 A hardened, offline CLI password manager written in C11, backed by SQLite and libsodium.
 
+## Download Prebuilt Binaries (Linux)
+
+Zero-dependency static musl builds for Linux (`x86_64` and `aarch64`) are published on the [GitHub Releases](https://github.com/nyre-vellin/cpass/releases) page:
+
+1. **Download** `cpass-<version>-linux-x86_64-static.tar.gz` (or `cpass-<version>-linux-aarch64-static.tar.gz`) and `SHA256SUMS.txt` from the release assets.
+2. **Verify** the archive checksum (and optionally the GitHub build provenance attestation):
+
+   ```sh
+   sha256sum -c SHA256SUMS.txt
+   # If you downloaded only one architecture tarball:
+   # sha256sum --ignore-missing -c SHA256SUMS.txt
+
+   # Optional: verify GitHub build provenance attestation (requires GitHub CLI)
+   gh attestation verify cpass-<version>-linux-x86_64-static.tar.gz --repo nyre-vellin/cpass
+   ```
+
+3. **Extract and install** (installs `cpass`, `cpass-tui`, and `cpass-agent` into `~/.local/bin` and the optional user systemd unit, or accepts `--prefix <dir>` / `--uninstall`):
+
+   ```sh
+   tar -xzf cpass-<version>-linux-x86_64-static.tar.gz
+   cd cpass-<version>-linux-x86_64
+   ./install.sh
+   cpass --version
+   ```
+
+   You can also skip installation and execute `./bin/cpass`, `./bin/cpass-tui`, or `./bin/cpass-agent` directly from the extracted directory with zero shared-library dependencies.
+
 ## Architecture & Module Layout
 
 `cpass` separates its UI-free core library from its CLI, TUI, and key-caching agent frontends:
@@ -110,6 +137,12 @@ make NATIVE=1 install install-tui install-agent
 make uninstall
 ```
 
+Build portable static binaries (for example on Alpine/musl toolchains with `sqlite-static` and `libsodium-static`; disables `-march=native` and `-pie`):
+
+```sh
+make STATIC=1 all tui agent
+```
+
 Remove all build artifacts:
 
 ```sh
@@ -188,6 +221,7 @@ cpass emergency recover
 | `--reveal` | Print generated/fetched secret to stdout (`gen`, `get`, `totp`) | Copy to clipboard |
 | `--format <type>`, `--format=<type>` | Transfer format: `cpass`, `csv` (import), `bitwarden-json` (`bw-json`), `bitwarden-enc-json` (`bw-enc-json`), `bitwarden-org-json` (`bw-org-json`), `bitwarden-org-enc-json` (`bw-org-enc-json`), `proton-pgp-zip` (`proton-enc-zip`), `proton-pgp`, `proton-zip`, or `proton-json` | Export: `cpass`; Import: auto-detect (`.csv` / `.zip` / `.pgp` / `.asc` / `.json` / `.cpass`) |
 | `--threshold <M>`, `--shares <N>`, `--label <text>`, `--rotate-dek` | `cpass emergency` options for M-of-N Shamir / 1-of-1 keyslot creation and revocation with DEK rotation | `2-of-3` |
+| `-V`, `--version` | Print binary version and exit | — |
 | `-h`, `--help` | Show CLI usage and exit | — |
 | `CPASS_TIMEOUT` | Environment fallback for `--timeout` (`0`..`86400`; overridden by `--timeout`) | `300` |
 | `CPASS_NO_AGENT` | Set to `1` to disable `cpass-agent` communication | Unset |
@@ -212,7 +246,7 @@ New vaults require a master password of at least 8 characters. Existing vaults a
 
 ## Terminal UI (`cpass-tui`)
 
-`cpass-tui` is an optional full-screen raw ANSI/VT100 frontend linked directly against `build/libcpass.a`. It accepts `--vault <path>`, `--timeout <seconds>` (fallback `CPASS_TIMEOUT`, default `300`), `--no-agent` (fallback `CPASS_NO_AGENT=1`), `--no-sandbox` (fallback `CPASS_NO_SANDBOX=1`), and `-h`/`--help`. When `cpass-agent` is running with a cached DEK, `cpass-tui` unlocks cleanly without prompting for the master password; pressing `L` evicts the vault from `cpass-agent` and requires manual unlock.
+`cpass-tui` is an optional full-screen raw ANSI/VT100 frontend linked directly against `build/libcpass.a`. It accepts `--vault <path>`, `--timeout <seconds>` (fallback `CPASS_TIMEOUT`, default `300`), `--no-agent` (fallback `CPASS_NO_AGENT=1`), `--no-sandbox` (fallback `CPASS_NO_SANDBOX=1`), `-V`/`--version`, and `-h`/`--help`. When `cpass-agent` is running with a cached DEK, `cpass-tui` unlocks cleanly without prompting for the master password; pressing `L` evicts the vault from `cpass-agent` and requires manual unlock.
 
 ### Build & Install
 

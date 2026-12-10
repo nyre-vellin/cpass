@@ -1,0 +1,149 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (defaults to current ref)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
+
+      - name: Build static musl release binaries and package tarball in Alpine
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+          docker run --rm \
+            -e RELEASE_TAG="$RELEASE_TAG" \
+            -e ARCH="$ARCH" \
+            -e HOST_UID="$HOST_UID" \
+            -e HOST_GID="$HOST_GID" \
+            -v "${{ github.workspace }}:/workspace" \
+            -w /workspace \
+            alpine:latest \
+            sh -eu -c '
+              apk add --no-cache \
+                build-base \
+                git \
+                pkgconf \
+                linux-headers \
+                sqlite-dev \
+                sqlite-static \
+                libsodium-dev \
+                libsodium-static \
+                tar \
+                gzip \
+                file
+
+              git config --global --add safe.directory /workspace || true
+
+              make clean
+              make STATIC=1 VERSION="$RELEASE_TAG" all tui agent
+
+              for bin in cpass cpass-tui cpass-agent; do
+                file_info=$(file "$bin")
+                printf "%s\n" "$file_info"
+                case "$file_info" in
+                  *"statically linked"*) ;;
+                  *)
+                    printf "Error: %s is not statically linked\n" "$bin" >&2
+                    exit 1
+                    ;;
+                esac
+              done
+
+              ./cpass --version
+              ./cpass-tui --version
+              ./cpass-agent --version
+              ./cpass --no-agent --no-sandbox gen 24 --reveal
+
+              PKG_DIR="cpass-${RELEASE_TAG}-linux-${ARCH}"
+              TARBALL="cpass-${RELEASE_TAG}-linux-${ARCH}-static.tar.gz"
+              STAGE="/tmp/$PKG_DIR"
+              rm -rf "$STAGE" "$TARBALL"
+              mkdir -p "$STAGE/bin" "$STAGE/contrib"
+
+              install -m 0755 cpass cpass-tui cpass-agent "$STAGE/bin/"
+              install -m 0644 contrib/cpass-agent.service "$STAGE/contrib/cpass-agent.service"
+              install -m 0755 contrib/install.sh "$STAGE/install.sh"
+              install -m 0644 README.md "$STAGE/README.md"
+              if [ -f LICENSE ]; then
+                install -m 0644 LICENSE "$STAGE/LICENSE"
+              fi
+
+              tar -C /tmp -czf "$TARBALL" "$PKG_DIR"
+              rm -rf "$STAGE"
+              make clean
+              chown "${HOST_UID}:${HOST_GID}" "$TARBALL"
+            '
+
+      - name: Upload release tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpass-${{ matrix.arch }}
+          path: cpass-*-linux-${{ matrix.arch }}-static.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: cpass-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -eu
+          cd dist
+          sha256sum cpass-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist/cpass-*.tar.gz'
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: dist/*
+          generate_release_notes: true
