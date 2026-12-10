@@ -1,13 +1,13 @@
 [Unit]
-Description=cpass vault key-caching agent
+Description=lockfast vault key-caching agent
 
 [Service]
 Type=notify
-ExecStart=%h/.local/bin/cpass-agent --foreground --idle-timeout 900 --max-ttl 3600
+ExecStart=%h/.local/bin/lockfast-agent --foreground --idle-timeout 900 --max-ttl 3600
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=5s
-RuntimeDirectory=cpass
+RuntimeDirectory=lockfast
 RuntimeDirectoryMode=0700
 UMask=0077
 

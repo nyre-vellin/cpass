@@ -44,7 +44,7 @@ bool pgp_sym_encrypt_armored(const uint8_t *pt,
 /*
  * Decrypts ASCII-armored or raw binary symmetric OpenPGP message (Tag 3 SKESK v4
  * + Tag 18 SEIPD v1 + optional Tag 8 compression + Tag 11 Literal Data).
- * Allocates NUL-terminated *out_pt via sodium_malloc(); caller frees via cpass_secret_free().
+ * Allocates NUL-terminated *out_pt via sodium_malloc(); caller frees via lockfast_secret_free().
  */
 bool pgp_sym_decrypt_locked_ex(const uint8_t *msg,
                                size_t msg_len,

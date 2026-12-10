@@ -1,8 +1,8 @@
 #ifndef VAULT_H
 #define VAULT_H
 
-#ifndef CPASS_VERSION
-#define CPASS_VERSION "dev"
+#ifndef LOCKFAST_VERSION
+#define LOCKFAST_VERSION "dev"
 #endif
 
 #include <stdbool.h>

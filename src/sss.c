@@ -4,8 +4,8 @@
 #include <sodium.h>
 #include <string.h>
 
-#define SSS_SHARE_MAGIC   "CPS1"
-#define SSS_RECOV_MAGIC   "CPR1"
+#define SSS_SHARE_MAGIC   "LFS1"
+#define SSS_RECOV_MAGIC   "LFR1"
 #define SSS_SHARE_RAW_LEN 44U
 #define SSS_RECOV_RAW_LEN 40U
 #define SSS_CSUM_LEN      4U
@@ -89,7 +89,7 @@ bool sss_split(const uint8_t secret[SSS_SECRET_LEN],
         crypto_wipe(coeffs, SSS_MAX_SHARES);
     }
 
-    cpass_secret_free(coeffs);
+    lockfast_secret_free(coeffs);
     return true;
 }
 
@@ -322,7 +322,7 @@ bool sss_share_encode(const SssShare *share, char *out_str, size_t out_cap) {
                                           0U) == 0);
     if (ok) {
         memcpy(raw + SSS_SHARE_RAW_LEN - SSS_CSUM_LEN, hash, SSS_CSUM_LEN);
-        ok = b32_encode_grouped("CPASS-S1-", raw, sizeof(raw), out_str, out_cap);
+        ok = b32_encode_grouped("LOCKFAST-S1-", raw, sizeof(raw), out_str, out_cap);
     }
 
     crypto_wipe(hash, sizeof(hash));
@@ -341,7 +341,7 @@ bool sss_share_decode(const char *str, SssShare *out_share) {
 
     uint8_t raw[SSS_SHARE_RAW_LEN];
     uint8_t hash[crypto_generichash_BYTES];
-    bool ok = b32_decode_prefixed(str, "CPASSS1", sizeof(raw), raw) &&
+    bool ok = b32_decode_prefixed(str, "LOCKFASTS1", sizeof(raw), raw) &&
               memcmp(raw, SSS_SHARE_MAGIC, 4U) == 0 &&
               raw[7] == 0U &&
               raw[4] >= SSS_MIN_THRESHOLD &&
@@ -389,7 +389,7 @@ bool sss_recovery_key_encode(const uint8_t key[SSS_SECRET_LEN],
                                           0U) == 0);
     if (ok) {
         memcpy(raw + SSS_RECOV_RAW_LEN - SSS_CSUM_LEN, hash, SSS_CSUM_LEN);
-        ok = b32_encode_grouped("CPASS-R1-", raw, sizeof(raw), out_str, out_cap);
+        ok = b32_encode_grouped("LOCKFAST-R1-", raw, sizeof(raw), out_str, out_cap);
     }
 
     crypto_wipe(hash, sizeof(hash));
@@ -408,7 +408,7 @@ bool sss_recovery_key_decode(const char *str, uint8_t out_key[SSS_SECRET_LEN]) {
 
     uint8_t raw[SSS_RECOV_RAW_LEN];
     uint8_t hash[crypto_generichash_BYTES];
-    bool ok = b32_decode_prefixed(str, "CPASSR1", sizeof(raw), raw) &&
+    bool ok = b32_decode_prefixed(str, "LOCKFASTR1", sizeof(raw), raw) &&
               memcmp(raw, SSS_RECOV_MAGIC, 4U) == 0 &&
               crypto_generichash_blake2b(hash,
                                          crypto_generichash_BYTES,

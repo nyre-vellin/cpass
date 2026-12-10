@@ -22,12 +22,12 @@
 #include <unistd.h>
 #endif
 
-#define BACKUP_MAGIC_V1       "CPASSBK1"
-#define BACKUP_MAGIC_V2       "CPASSBK2"
-#define BACKUP_MAGIC_V3       "CPASSBK3"
-#define BACKUP_MAGIC_LEN      8U
+#define BACKUP_MAGIC_V1       "LOCKFASTBK1"
+#define BACKUP_MAGIC_V2       "LOCKFASTBK2"
+#define BACKUP_MAGIC_V3       "LOCKFASTBK3"
+#define BACKUP_MAGIC_LEN      11U
 #define BACKUP_VERSION        1U
-#define BACKUP_HEADER_LEN     52U
+#define BACKUP_HEADER_LEN     55U
 #define BACKUP_PASSKEY_MAX    (13U * 4U + MAX_PK_ID_LEN + (3U * MAX_PK_SHORT_LEN) + \
                                MAX_PK_KEYVAL_LEN + (5U * MAX_PK_FIELD_LEN) + \
                                MAX_PK_COUNTER_LEN + MAX_PK_BOOL_LEN + MAX_PK_DATE_LEN)
@@ -302,7 +302,7 @@ bool transfer_int_read_file_locked(const char *path,
                 continue;
             }
             set_err(err_buf, err_cap, "Failed to read '%s': %s", path, strerror(errno));
-            cpass_secret_free(buf);
+            lockfast_secret_free(buf);
 #ifdef _WIN32
             _close(fd);
 #else
@@ -324,7 +324,7 @@ bool transfer_int_read_file_locked(const char *path,
 
     if (total != fsize) {
         set_err(err_buf, err_cap, "Unexpected EOF while reading '%s'.", path);
-        cpass_secret_free(buf);
+        lockfast_secret_free(buf);
         return false;
     }
 
@@ -573,7 +573,7 @@ bool transfer_int_insert_entries_atomic(sqlite3 *db,
     }
 
     bool nested = (sqlite3_get_autocommit(db) == 0);
-    if (!exec_sql(db, nested ? "SAVEPOINT cpass_transfer_imp;" : "BEGIN IMMEDIATE;")) {
+    if (!exec_sql(db, nested ? "SAVEPOINT lockfast_transfer_imp;" : "BEGIN IMMEDIATE;")) {
         if (seen) {
             crypto_wipe(seen, seen_count * sizeof(DedupKey));
             free(seen);
@@ -620,8 +620,8 @@ bool transfer_int_insert_entries_atomic(sqlite3 *db,
     }
 
     if (ok) {
-        if (!exec_sql(db, nested ? "RELEASE SAVEPOINT cpass_transfer_imp;" : "COMMIT;")) {
-            (void)exec_sql(db, nested ? "ROLLBACK TO SAVEPOINT cpass_transfer_imp; RELEASE SAVEPOINT cpass_transfer_imp;" : "ROLLBACK;");
+        if (!exec_sql(db, nested ? "RELEASE SAVEPOINT lockfast_transfer_imp;" : "COMMIT;")) {
+            (void)exec_sql(db, nested ? "ROLLBACK TO SAVEPOINT lockfast_transfer_imp; RELEASE SAVEPOINT lockfast_transfer_imp;" : "ROLLBACK;");
             set_err(err_buf, err_cap, "Failed to commit SQLite transaction.");
             return false;
         }
@@ -630,11 +630,11 @@ bool transfer_int_insert_entries_atomic(sqlite3 *db,
         return true;
     }
 
-    (void)exec_sql(db, nested ? "ROLLBACK TO SAVEPOINT cpass_transfer_imp; RELEASE SAVEPOINT cpass_transfer_imp;" : "ROLLBACK;");
+    (void)exec_sql(db, nested ? "ROLLBACK TO SAVEPOINT lockfast_transfer_imp; RELEASE SAVEPOINT lockfast_transfer_imp;" : "ROLLBACK;");
     return false;
 }
 
-bool transfer_export_cpass(sqlite3 *db,
+bool transfer_export_lockfast(sqlite3 *db,
                            const uint8_t dek[VAULT_KEY_LEN],
                            const char *out_path,
                            const char *backup_password,
@@ -832,12 +832,12 @@ bool transfer_parse_backup_header(const uint8_t *buf,
         return false;
     }
 
-    uint32_t version = read_le32(buf + 8U);
-    uint32_t alg_raw = read_le32(buf + 12U);
-    uint64_t opslimit = read_le64(buf + 16U);
-    uint64_t memlimit_u64 = read_le64(buf + 24U);
-    const uint8_t *salt = buf + 32U;
-    uint32_t entry_count = read_le32(buf + 48U);
+    uint32_t version = read_le32(buf + BACKUP_MAGIC_LEN);
+    uint32_t alg_raw = read_le32(buf + BACKUP_MAGIC_LEN + 4U);
+    uint64_t opslimit = read_le64(buf + BACKUP_MAGIC_LEN + 8U);
+    uint64_t memlimit_u64 = read_le64(buf + BACKUP_MAGIC_LEN + 16U);
+    const uint8_t *salt = buf + BACKUP_MAGIC_LEN + 24U;
+    uint32_t entry_count = read_le32(buf + BACKUP_MAGIC_LEN + 24U + VAULT_SALT_LEN);
 
     if (version != BACKUP_VERSION ||
         alg_raw > (uint32_t)INT_MAX ||
@@ -973,7 +973,7 @@ bool transfer_import_backup_payload(sqlite3 *db,
     return ok;
 }
 
-bool transfer_import_cpass(sqlite3 *db,
+bool transfer_import_lockfast(sqlite3 *db,
                            const uint8_t dek[VAULT_KEY_LEN],
                            const char *in_path,
                            const char *backup_password,
@@ -1139,7 +1139,7 @@ void transfer_int_sanitize_text(const char *src, char *dst, size_t dst_cap) {
         memcpy(dst, tmp, safe_len);
     }
     dst[safe_len] = '\0';
-    cpass_secret_free(tmp);
+    lockfast_secret_free(tmp);
 }
 
 void transfer_int_extract_url_hostname(const char *url, char *out_host, size_t cap) {

@@ -436,7 +436,7 @@ static void test_entries_crud_and_tampering(void) {
 }
 
 static void test_v1_schema_no_wal_mutation_and_wal_truncate(void) {
-    char dir_tmpl[] = "/tmp/cpass_test_XXXXXX";
+    char dir_tmpl[] = "/tmp/lockfast_test_XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
     ASSERT_TRUE(dir != NULL);
 
@@ -499,14 +499,14 @@ static void test_v1_schema_no_wal_mutation_and_wal_truncate(void) {
 }
 
 static void test_db_open_security_rejections(void) {
-    char dir_tmpl[] = "/tmp/cpass_sec_XXXXXX";
+    char dir_tmpl[] = "/tmp/lockfast_sec_XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
     ASSERT_TRUE(dir != NULL);
 
     /* Reject direct file in world-writable /tmp */
     sqlite3 *db = NULL;
-    ASSERT_TRUE(!db_open("/tmp/cpass_should_not_open.db", &db) && db == NULL);
-    ASSERT_TRUE(access("/tmp/cpass_should_not_open.db", F_OK) != 0);
+    ASSERT_TRUE(!db_open("/tmp/lockfast_should_not_open.db", &db) && db == NULL);
+    ASSERT_TRUE(access("/tmp/lockfast_should_not_open.db", F_OK) != 0);
 
     /* Reject non-SQLite garbage file */
     char garbage_path[512];
@@ -571,7 +571,7 @@ static void test_core_helpers(void) {
     ASSERT_TRUE(!vault_parse_nonneg_int("86401", 86400, &t));
 
     /* XDG vault path resolution */
-    char dir_tmpl[] = "/tmp/cpass_xdg_XXXXXX";
+    char dir_tmpl[] = "/tmp/lockfast_xdg_XXXXXX";
     char *xdg_dir = mkdtemp(dir_tmpl);
     ASSERT_TRUE(xdg_dir != NULL);
 
@@ -582,7 +582,7 @@ static void test_core_helpers(void) {
     char resolved[4096];
     ASSERT_TRUE(db_default_vault_path(resolved, sizeof(resolved)));
     char expected_dir[512];
-    snprintf(expected_dir, sizeof(expected_dir), "%s/cpass", xdg_dir);
+    snprintf(expected_dir, sizeof(expected_dir), "%s/lockfast", xdg_dir);
     char expected_file[1024];
     snprintf(expected_file, sizeof(expected_file), "%s/vault.db", expected_dir);
     ASSERT_TRUE(strcmp(resolved, expected_file) == 0);
@@ -731,12 +731,12 @@ static void test_totp_vault_backward_compat(void) {
 
     /* Corrupt/trailing garbage on 2-field secret_blob (append 1 extra byte inside plaintext) */
     BlobCopy uuid1 = read_blob_col(db, "SELECT entry_uuid FROM entries WHERE id = ?;", id1);
-    uint8_t aad1[32];
-    memcpy(aad1, "CPASS_V3_SECRET", 15U);
-    memcpy(aad1 + 15U, uuid1.data, 16U);
+    uint8_t aad1[34];
+    memcpy(aad1, "LOCKFAST_V3_SECRET", 18U);
+    memcpy(aad1 + 18U, uuid1.data, 16U);
     uint8_t *old_pt = NULL;
     size_t old_pt_len = 0;
-    ASSERT_TRUE(crypto_decrypt(dek, raw_sec1.data, raw_sec1.len, aad1, 31U, &old_pt, &old_pt_len));
+    ASSERT_TRUE(crypto_decrypt(dek, raw_sec1.data, raw_sec1.len, aad1, 34U, &old_pt, &old_pt_len));
     ASSERT_TRUE(old_pt_len == 13U);
 
     uint8_t bad_pt[14];
@@ -746,7 +746,7 @@ static void test_totp_vault_backward_compat(void) {
 
     uint8_t *bad_blob = NULL;
     size_t bad_blob_len = 0;
-    ASSERT_TRUE(crypto_encrypt(dek, bad_pt, sizeof(bad_pt), aad1, 31U, &bad_blob, &bad_blob_len));
+    ASSERT_TRUE(crypto_encrypt(dek, bad_pt, sizeof(bad_pt), aad1, 34U, &bad_blob, &bad_blob_len));
     write_blob_col(db, "UPDATE entries SET secret_blob = ? WHERE id = ?;", id1, bad_blob, bad_blob_len);
     ASSERT_TRUE(!db_get_entry(db, dek, id1, &got));
     free(bad_blob);
@@ -805,8 +805,8 @@ static void write_raw_file(const char *path, const void *data, size_t len) {
     fclose(fp);
 }
 
-static void test_transfer_cpass_and_csv(void) {
-    char dir_tmpl[] = "/tmp/cpass_xfer_XXXXXX";
+static void test_transfer_lockfast_and_csv(void) {
+    char dir_tmpl[] = "/tmp/lockfast_xfer_XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
     ASSERT_TRUE(dir != NULL);
 
@@ -837,22 +837,22 @@ static void test_transfer_cpass_and_csv(void) {
     char bk_path[512];
     char sym_path[512];
     char bad_path[512];
-    snprintf(bk_path, sizeof(bk_path), "%s/backup.cpass", dir);
-    snprintf(sym_path, sizeof(sym_path), "%s/sym.cpass", dir);
-    snprintf(bad_path, sizeof(bad_path), "%s/tampered.cpass", dir);
+    snprintf(bk_path, sizeof(bk_path), "%s/backup.lockfast", dir);
+    snprintf(sym_path, sizeof(sym_path), "%s/sym.lockfast", dir);
+    snprintf(bad_path, sizeof(bad_path), "%s/tampered.lockfast", dir);
 
     size_t exported = 0;
     char err[256];
-    ASSERT_TRUE(transfer_export_cpass(src_db, src_dek, bk_path, "backup-secret-pw", &exported, err, sizeof(err)));
+    ASSERT_TRUE(transfer_export_lockfast(src_db, src_dek, bk_path, "backup-secret-pw", &exported, err, sizeof(err)));
     ASSERT_TRUE(exported == 2U);
 
     struct stat st;
     ASSERT_TRUE(stat(bk_path, &st) == 0 && (st.st_mode & 0777) == 0600);
 
     /* O_EXCL must refuse overwriting existing file, and O_NOFOLLOW must refuse symlinks */
-    ASSERT_TRUE(!transfer_export_cpass(src_db, src_dek, bk_path, "backup-secret-pw", &exported, err, sizeof(err)));
+    ASSERT_TRUE(!transfer_export_lockfast(src_db, src_dek, bk_path, "backup-secret-pw", &exported, err, sizeof(err)));
     ASSERT_TRUE(symlink(bk_path, sym_path) == 0);
-    ASSERT_TRUE(!transfer_export_cpass(src_db, src_dek, sym_path, "backup-secret-pw", &exported, err, sizeof(err)));
+    ASSERT_TRUE(!transfer_export_lockfast(src_db, src_dek, sym_path, "backup-secret-pw", &exported, err, sizeof(err)));
 
     /* Destination vault for import */
     sqlite3 *dst_db = NULL;
@@ -862,17 +862,17 @@ static void test_transfer_cpass_and_csv(void) {
 
     /* Symlink import must be rejected via O_NOFOLLOW */
     TransferStats stats = {0, 0};
-    ASSERT_TRUE(!transfer_import_cpass(dst_db, dst_dek, sym_path, "backup-secret-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(!transfer_import_lockfast(dst_db, dst_dek, sym_path, "backup-secret-pw", &stats, err, sizeof(err)));
 
     /* Wrong backup password must be rejected */
-    ASSERT_TRUE(!transfer_import_cpass(dst_db, dst_dek, bk_path, "wrong-backup-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(!transfer_import_lockfast(dst_db, dst_dek, bk_path, "wrong-backup-pw", &stats, err, sizeof(err)));
 
     /* Tampering checks on copied backup bytes */
     FILE *fp = fopen(bk_path, "rb");
     ASSERT_TRUE(fp != NULL);
     ASSERT_TRUE(fseek(fp, 0, SEEK_END) == 0);
     long fsz = ftell(fp);
-    ASSERT_TRUE(fsz > 52L);
+    ASSERT_TRUE(fsz > 55L);
     rewind(fp);
     uint8_t *bk_bytes = malloc((size_t)fsz);
     ASSERT_TRUE(bk_bytes != NULL);
@@ -882,37 +882,37 @@ static void test_transfer_cpass_and_csv(void) {
     /* Magic tamper */
     bk_bytes[0] ^= 0x01U;
     write_raw_file(bad_path, bk_bytes, (size_t)fsz);
-    ASSERT_TRUE(!transfer_import_cpass(dst_db, dst_dek, bad_path, "backup-secret-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(!transfer_import_lockfast(dst_db, dst_dek, bad_path, "backup-secret-pw", &stats, err, sizeof(err)));
     bk_bytes[0] ^= 0x01U;
 
     /* Header AAD tamper (entry_count byte) */
-    bk_bytes[48] ^= 0x01U;
+    bk_bytes[51] ^= 0x01U;
     write_raw_file(bad_path, bk_bytes, (size_t)fsz);
-    ASSERT_TRUE(!transfer_import_cpass(dst_db, dst_dek, bad_path, "backup-secret-pw", &stats, err, sizeof(err)));
-    bk_bytes[48] ^= 0x01U;
+    ASSERT_TRUE(!transfer_import_lockfast(dst_db, dst_dek, bad_path, "backup-secret-pw", &stats, err, sizeof(err)));
+    bk_bytes[51] ^= 0x01U;
 
     /* KDF opslimit below floor */
-    uint8_t saved_ops = bk_bytes[16];
-    bk_bytes[16] = 1U;
+    uint8_t saved_ops = bk_bytes[19];
+    bk_bytes[19] = 1U;
     write_raw_file(bad_path, bk_bytes, (size_t)fsz);
-    ASSERT_TRUE(!transfer_import_cpass(dst_db, dst_dek, bad_path, "backup-secret-pw", &stats, err, sizeof(err)));
-    bk_bytes[16] = saved_ops;
+    ASSERT_TRUE(!transfer_import_lockfast(dst_db, dst_dek, bad_path, "backup-secret-pw", &stats, err, sizeof(err)));
+    bk_bytes[19] = saved_ops;
 
     /* Ciphertext/MAC bit-flip and truncation */
     bk_bytes[(size_t)fsz - 1U] ^= 0x80U;
     write_raw_file(bad_path, bk_bytes, (size_t)fsz);
-    ASSERT_TRUE(!transfer_import_cpass(dst_db, dst_dek, bad_path, "backup-secret-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(!transfer_import_lockfast(dst_db, dst_dek, bad_path, "backup-secret-pw", &stats, err, sizeof(err)));
     bk_bytes[(size_t)fsz - 1U] ^= 0x80U;
     write_raw_file(bad_path, bk_bytes, (size_t)fsz - 1U);
-    ASSERT_TRUE(!transfer_import_cpass(dst_db, dst_dek, bad_path, "backup-secret-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(!transfer_import_lockfast(dst_db, dst_dek, bad_path, "backup-secret-pw", &stats, err, sizeof(err)));
     free(bk_bytes);
 
     /* Valid import round-trip */
-    ASSERT_TRUE(transfer_import_cpass(dst_db, dst_dek, bk_path, "backup-secret-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(transfer_import_lockfast(dst_db, dst_dek, bk_path, "backup-secret-pw", &stats, err, sizeof(err)));
     ASSERT_TRUE(stats.imported == 2U && stats.skipped == 0U);
 
     /* Re-importing same backup skips exact duplicates */
-    ASSERT_TRUE(transfer_import_cpass(dst_db, dst_dek, bk_path, "backup-secret-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(transfer_import_lockfast(dst_db, dst_dek, bk_path, "backup-secret-pw", &stats, err, sizeof(err)));
     ASSERT_TRUE(stats.imported == 0U && stats.skipped == 2U);
 
     VaultSummary *list = NULL;
@@ -1005,27 +1005,27 @@ static void test_transfer_cpass_and_csv(void) {
     crypto_wipe(dst_dek, sizeof(dst_dek));
     db_close(src_db);
     db_close(dst_db);
-    printf("PASS: test_transfer_cpass_and_csv\n");
+    printf("PASS: test_transfer_lockfast_and_csv\n");
 }
 
 static void test_session_and_runtime(void) {
     /* Signal self-pipe and read-only secret free */
-    ASSERT_TRUE(cpass_signals_install(true));
-    ASSERT_TRUE(cpass_signals_fd() >= 0);
-    ASSERT_TRUE(cpass_signals_term_sig() == 0);
-    ASSERT_TRUE(!cpass_signals_consume_winch());
-    cpass_signals_drain();
-    cpass_signals_cleanup();
-    ASSERT_TRUE(cpass_signals_fd() == -1);
+    ASSERT_TRUE(lockfast_signals_install(true));
+    ASSERT_TRUE(lockfast_signals_fd() >= 0);
+    ASSERT_TRUE(lockfast_signals_term_sig() == 0);
+    ASSERT_TRUE(!lockfast_signals_consume_winch());
+    lockfast_signals_drain();
+    lockfast_signals_cleanup();
+    ASSERT_TRUE(lockfast_signals_fd() == -1);
 
-    cpass_secret_free(NULL);
+    lockfast_secret_free(NULL);
     uint8_t *ro_buf = sodium_malloc(32U);
     ASSERT_TRUE(ro_buf != NULL);
     ASSERT_TRUE(sodium_mprotect_readonly(ro_buf) == 0);
-    cpass_secret_free(ro_buf);
+    lockfast_secret_free(ro_buf);
 
-    /* File-backed CpassSession lifecycle */
-    char dir_tmpl[] = "/tmp/cpass_sess_XXXXXX";
+    /* File-backed LockfastSession lifecycle */
+    char dir_tmpl[] = "/tmp/lockfast_sess_XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
     ASSERT_TRUE(dir != NULL);
 
@@ -1034,7 +1034,7 @@ static void test_session_and_runtime(void) {
     snprintf(vault_path, sizeof(vault_path), "%s/sess.db", dir);
     snprintf(wal_path, sizeof(wal_path), "%s/sess.db-wal", dir);
 
-    CpassSession s;
+    LockfastSession s;
     session_init(&s, 300);
     ASSERT_TRUE(!session_is_unlocked(&s));
 
@@ -1309,13 +1309,13 @@ static void test_passkey_storage_and_backup(void) {
     /* Corrupting / truncating 4-field secret_blob fails cleanly and wipes output */
     BlobCopy raw_sec1 = read_blob_col(db, "SELECT secret_blob FROM entries WHERE id = ?;", id1);
     BlobCopy uuid1 = read_blob_col(db, "SELECT entry_uuid FROM entries WHERE id = ?;", id1);
-    uint8_t aad1[32];
-    memcpy(aad1, "CPASS_V3_SECRET", 15U);
-    memcpy(aad1 + 15U, uuid1.data, 16U);
+    uint8_t aad1[34];
+    memcpy(aad1, "LOCKFAST_V3_SECRET", 18U);
+    memcpy(aad1 + 18U, uuid1.data, 16U);
 
     uint8_t *pt1 = NULL;
     size_t pt1_len = 0;
-    ASSERT_TRUE(crypto_decrypt(dek, raw_sec1.data, raw_sec1.len, aad1, 31U, &pt1, &pt1_len));
+    ASSERT_TRUE(crypto_decrypt(dek, raw_sec1.data, raw_sec1.len, aad1, 34U, &pt1, &pt1_len));
     ASSERT_TRUE(pt1_len > 20U);
 
     /* Case 1: trailing byte after 4th field */
@@ -1325,13 +1325,13 @@ static void test_passkey_storage_and_backup(void) {
     bad_pt[pt1_len] = 0x55U;
     uint8_t *bad_blob = NULL;
     size_t bad_blob_len = 0;
-    ASSERT_TRUE(crypto_encrypt(dek, bad_pt, pt1_len + 1U, aad1, 31U, &bad_blob, &bad_blob_len));
+    ASSERT_TRUE(crypto_encrypt(dek, bad_pt, pt1_len + 1U, aad1, 34U, &bad_blob, &bad_blob_len));
     write_blob_col(db, "UPDATE entries SET secret_blob = ? WHERE id = ?;", id1, bad_blob, bad_blob_len);
     assert_entry_get_fails_and_wipes(db, dek, id1);
     free(bad_blob);
 
     /* Case 2: truncated plaintext inside 4th field sub-blob */
-    ASSERT_TRUE(crypto_encrypt(dek, pt1, pt1_len - 5U, aad1, 31U, &bad_blob, &bad_blob_len));
+    ASSERT_TRUE(crypto_encrypt(dek, pt1, pt1_len - 5U, aad1, 34U, &bad_blob, &bad_blob_len));
     write_blob_col(db, "UPDATE entries SET secret_blob = ? WHERE id = ?;", id1, bad_blob, bad_blob_len);
     assert_entry_get_fails_and_wipes(db, dek, id1);
     free(bad_blob);
@@ -1346,7 +1346,7 @@ static void test_passkey_storage_and_backup(void) {
     memcpy(bad_pt, pt1, pt1_len);
     write_le32_test(bad_pt + sub_len_off, orig_sub_len + 1U);
     bad_pt[pt1_len] = 0x77U;
-    ASSERT_TRUE(crypto_encrypt(dek, bad_pt, pt1_len + 1U, aad1, 31U, &bad_blob, &bad_blob_len));
+    ASSERT_TRUE(crypto_encrypt(dek, bad_pt, pt1_len + 1U, aad1, 34U, &bad_blob, &bad_blob_len));
     write_blob_col(db, "UPDATE entries SET secret_blob = ? WHERE id = ?;", id1, bad_blob, bad_blob_len);
     assert_entry_get_fails_and_wipes(db, dek, id1);
     free(bad_blob);
@@ -1354,7 +1354,7 @@ static void test_passkey_storage_and_backup(void) {
     /* Case 4: embedded NUL inside passkey sub-blob */
     memcpy(bad_pt, pt1, pt1_len);
     bad_pt[sub_len_off + 4U + 4U] = '\0'; /* corrupt first byte of credential_id */
-    ASSERT_TRUE(crypto_encrypt(dek, bad_pt, pt1_len, aad1, 31U, &bad_blob, &bad_blob_len));
+    ASSERT_TRUE(crypto_encrypt(dek, bad_pt, pt1_len, aad1, 34U, &bad_blob, &bad_blob_len));
     write_blob_col(db, "UPDATE entries SET secret_blob = ? WHERE id = ?;", id1, bad_blob, bad_blob_len);
     assert_entry_get_fails_and_wipes(db, dek, id1);
     free(bad_blob);
@@ -1395,30 +1395,30 @@ static void test_passkey_storage_and_backup(void) {
     assert_passkey_equal(&got.passkey, &e1.passkey);
     crypto_wipe(&got, sizeof(got));
 
-    /* CPASSBK2 export + import + dedup + CPASSBK1 backward compatibility */
-    char dir_tmpl[] = "/tmp/cpass_pkbk_XXXXXX";
+    /* LOCKFASTBK2 export + import + dedup + LOCKFASTBK1 backward compatibility */
+    char dir_tmpl[] = "/tmp/lockfast_pkbk_XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
     ASSERT_TRUE(dir != NULL);
 
     char bk2_path[512];
     char bk2_upg_path[512];
     char bk1_path[512];
-    snprintf(bk2_path, sizeof(bk2_path), "%s/pk_v2.cpass", dir);
-    snprintf(bk2_upg_path, sizeof(bk2_upg_path), "%s/pk_upgrade.cpass", dir);
-    snprintf(bk1_path, sizeof(bk1_path), "%s/legacy_v1.cpass", dir);
+    snprintf(bk2_path, sizeof(bk2_path), "%s/pk_v2.lockfast", dir);
+    snprintf(bk2_upg_path, sizeof(bk2_upg_path), "%s/pk_upgrade.lockfast", dir);
+    snprintf(bk1_path, sizeof(bk1_path), "%s/legacy_v1.lockfast", dir);
 
     size_t exported = 0;
     char err[256];
-    ASSERT_TRUE(transfer_export_cpass(db, dek, bk2_path, "pk-backup-pw", &exported, err, sizeof(err)));
+    ASSERT_TRUE(transfer_export_lockfast(db, dek, bk2_path, "pk-backup-pw", &exported, err, sizeof(err)));
     ASSERT_TRUE(exported == 2U);
 
-    /* Verify CPASSBK3 magic header */
-    uint8_t magic_hdr[8];
+    /* Verify LOCKFASTBK3 magic header */
+    uint8_t magic_hdr[11];
     FILE *fp = fopen(bk2_path, "rb");
     ASSERT_TRUE(fp != NULL);
     ASSERT_TRUE(fread(magic_hdr, 1U, sizeof(magic_hdr), fp) == sizeof(magic_hdr));
     fclose(fp);
-    ASSERT_TRUE(memcmp(magic_hdr, "CPASSBK3", 8U) == 0);
+    ASSERT_TRUE(memcmp(magic_hdr, "LOCKFASTBK3", 11U) == 0);
 
     sqlite3 *dst_db = NULL;
     ASSERT_TRUE(db_open(":memory:", &dst_db));
@@ -1426,11 +1426,11 @@ static void test_passkey_storage_and_backup(void) {
     ASSERT_TRUE(db_init_vault(dst_db, "dst-pk-master", dst_dek));
 
     TransferStats stats = {0, 0};
-    ASSERT_TRUE(transfer_import_cpass(dst_db, dst_dek, bk2_path, "pk-backup-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(transfer_import_lockfast(dst_db, dst_dek, bk2_path, "pk-backup-pw", &stats, err, sizeof(err)));
     ASSERT_TRUE(stats.imported == 2U && stats.skipped == 0U);
 
     /* Re-importing skips exact passkey duplicates */
-    ASSERT_TRUE(transfer_import_cpass(dst_db, dst_dek, bk2_path, "pk-backup-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(transfer_import_lockfast(dst_db, dst_dek, bk2_path, "pk-backup-pw", &stats, err, sizeof(err)));
     ASSERT_TRUE(stats.imported == 0U && stats.skipped == 2U);
 
     ASSERT_TRUE(db_list_entries(dst_db, dst_dek, NULL, &list, &count) && count == 2U);
@@ -1475,24 +1475,24 @@ static void test_passkey_storage_and_backup(void) {
                         "upgrade.example",
                         "PRIVATE-KEY-UPGRADE");
     ASSERT_TRUE(db_add_entry(upg_src_db, upg_src_dek, &existing_login, NULL));
-    ASSERT_TRUE(transfer_export_cpass(upg_src_db, upg_src_dek, bk2_upg_path, "upg-bk-pw", &exported, err, sizeof(err)));
+    ASSERT_TRUE(transfer_export_lockfast(upg_src_db, upg_src_dek, bk2_upg_path, "upg-bk-pw", &exported, err, sizeof(err)));
     ASSERT_TRUE(exported == 1U);
 
-    ASSERT_TRUE(transfer_import_cpass(dst_db, dst_dek, bk2_upg_path, "upg-bk-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(transfer_import_lockfast(dst_db, dst_dek, bk2_upg_path, "upg-bk-pw", &stats, err, sizeof(err)));
     ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
-    ASSERT_TRUE(transfer_import_cpass(dst_db, dst_dek, bk2_upg_path, "upg-bk-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(transfer_import_lockfast(dst_db, dst_dek, bk2_upg_path, "upg-bk-pw", &stats, err, sizeof(err)));
     ASSERT_TRUE(stats.imported == 0U && stats.skipped == 1U);
 
     crypto_wipe(upg_src_dek, sizeof(upg_src_dek));
     db_close(upg_src_db);
 
-    /* Synthetic legacy CPASSBK1 payload imports cleanly */
-    uint8_t bk1_hdr[52];
+    /* Synthetic legacy LOCKFASTBK1 payload imports cleanly */
+    uint8_t bk1_hdr[55];
     uint8_t bk1_salt[VAULT_SALT_LEN];
     crypto_random_salt(bk1_salt);
     size_t h_off = 0;
-    memcpy(bk1_hdr + h_off, "CPASSBK1", 8U);
-    h_off += 8U;
+    memcpy(bk1_hdr + h_off, "LOCKFASTBK1", 11U);
+    h_off += 11U;
     write_le32_test(bk1_hdr + h_off, 1U);
     h_off += 4U;
     write_le32_test(bk1_hdr + h_off, (uint32_t)VAULT_KDF_ALG);
@@ -1533,7 +1533,7 @@ static void test_passkey_storage_and_backup(void) {
     fclose(fp);
     free(bk1_blob);
 
-    ASSERT_TRUE(transfer_import_cpass(dst_db, dst_dek, bk1_path, "legacy-bk-pw", &stats, err, sizeof(err)));
+    ASSERT_TRUE(transfer_import_lockfast(dst_db, dst_dek, bk1_path, "legacy-bk-pw", &stats, err, sizeof(err)));
     ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
 
     ASSERT_TRUE(db_list_entries(dst_db, dst_dek, "LegacyAccount", &list, &count) && count == 1U);
@@ -1571,7 +1571,7 @@ static void assert_entries_byte_equal(const VaultEntry *a, const VaultEntry *b) 
 }
 
 static void test_bitwarden_json_passkey_roundtrip(void) {
-    char dir_tmpl[] = "/tmp/cpass_bwjson_XXXXXX";
+    char dir_tmpl[] = "/tmp/lockfast_bwjson_XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
     ASSERT_TRUE(dir != NULL);
 
@@ -1865,7 +1865,7 @@ static void test_bitwarden_json_passkey_roundtrip(void) {
 }
 
 static void test_bitwarden_encrypted_json_roundtrip(void) {
-    char dir_tmpl[] = "/tmp/cpass_bwenc_XXXXXX";
+    char dir_tmpl[] = "/tmp/lockfast_bwenc_XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
     ASSERT_TRUE(dir != NULL);
 
@@ -2057,7 +2057,7 @@ static void test_bitwarden_encrypted_json_roundtrip(void) {
     crypto_wipe(pb_enc, sizeof(pb_enc));
     crypto_wipe(pb_mac, sizeof(pb_mac));
 
-    CpassSession s;
+    LockfastSession s;
     session_init(&s, 60);
     bool s_init = false;
     ASSERT_TRUE(session_open(&s, ":memory:", &s_init) && !s_init);
@@ -2090,29 +2090,29 @@ static void test_bitwarden_encrypted_json_roundtrip(void) {
 }
 
 static void test_landlock_sandbox(void) {
-    /* Parent-dir helper and CPASS_NO_SANDBOX=1 checks */
+    /* Parent-dir helper and LOCKFAST_NO_SANDBOX=1 checks */
     char pbuf[256];
-    ASSERT_TRUE(cpass_sandbox_parent_dir("/tmp/a/vault.db", pbuf, sizeof(pbuf)) && strcmp(pbuf, "/tmp/a") == 0);
-    ASSERT_TRUE(cpass_sandbox_parent_dir("/vault.db", pbuf, sizeof(pbuf)) && strcmp(pbuf, "/") == 0);
-    ASSERT_TRUE(cpass_sandbox_parent_dir("vault.db", pbuf, sizeof(pbuf)) && strcmp(pbuf, ".") == 0);
-    ASSERT_TRUE(!cpass_sandbox_parent_dir(":memory:", pbuf, sizeof(pbuf)));
-    ASSERT_TRUE(!cpass_sandbox_parent_dir("", pbuf, sizeof(pbuf)));
+    ASSERT_TRUE(lockfast_sandbox_parent_dir("/tmp/a/vault.db", pbuf, sizeof(pbuf)) && strcmp(pbuf, "/tmp/a") == 0);
+    ASSERT_TRUE(lockfast_sandbox_parent_dir("/vault.db", pbuf, sizeof(pbuf)) && strcmp(pbuf, "/") == 0);
+    ASSERT_TRUE(lockfast_sandbox_parent_dir("vault.db", pbuf, sizeof(pbuf)) && strcmp(pbuf, ".") == 0);
+    ASSERT_TRUE(!lockfast_sandbox_parent_dir(":memory:", pbuf, sizeof(pbuf)));
+    ASSERT_TRUE(!lockfast_sandbox_parent_dir("", pbuf, sizeof(pbuf)));
 
-    const char *prev_ns = getenv("CPASS_NO_SANDBOX");
+    const char *prev_ns = getenv("LOCKFAST_NO_SANDBOX");
     char *saved_ns = prev_ns ? strdup(prev_ns) : NULL;
-    ASSERT_TRUE(setenv("CPASS_NO_SANDBOX", "1", 1) == 0);
-    ASSERT_TRUE(cpass_sandbox_disabled_by_env());
-    ASSERT_TRUE(cpass_sandbox_apply_agent("/tmp") == SANDBOX_DISABLED);
-    ASSERT_TRUE(cpass_sandbox_apply_client(NULL, NULL, NULL, NULL) == SANDBOX_DISABLED);
+    ASSERT_TRUE(setenv("LOCKFAST_NO_SANDBOX", "1", 1) == 0);
+    ASSERT_TRUE(lockfast_sandbox_disabled_by_env());
+    ASSERT_TRUE(lockfast_sandbox_apply_agent("/tmp") == SANDBOX_DISABLED);
+    ASSERT_TRUE(lockfast_sandbox_apply_client(NULL, NULL, NULL, NULL) == SANDBOX_DISABLED);
     if (saved_ns) {
-        ASSERT_TRUE(setenv("CPASS_NO_SANDBOX", saved_ns, 1) == 0);
+        ASSERT_TRUE(setenv("LOCKFAST_NO_SANDBOX", saved_ns, 1) == 0);
         free(saved_ns);
     } else {
-        ASSERT_TRUE(unsetenv("CPASS_NO_SANDBOX") == 0);
+        ASSERT_TRUE(unsetenv("LOCKFAST_NO_SANDBOX") == 0);
     }
 
-    char allowed_tmpl[] = "/tmp/cpass_ll_allow_XXXXXX";
-    char denied_tmpl[] = "/tmp/cpass_ll_deny_XXXXXX";
+    char allowed_tmpl[] = "/tmp/lockfast_ll_allow_XXXXXX";
+    char denied_tmpl[] = "/tmp/lockfast_ll_deny_XXXXXX";
     char *allowed_dir = mkdtemp(allowed_tmpl);
     char *denied_dir = mkdtemp(denied_tmpl);
     ASSERT_TRUE(allowed_dir != NULL && denied_dir != NULL);
@@ -2126,13 +2126,13 @@ static void test_landlock_sandbox(void) {
     pid_t pid = fork();
     ASSERT_TRUE(pid >= 0);
     if (pid == 0) {
-        (void)unsetenv("CPASS_NO_SANDBOX");
-        SandboxResult res = cpass_sandbox_apply_agent(allowed_dir);
+        (void)unsetenv("LOCKFAST_NO_SANDBOX");
+        SandboxResult res = lockfast_sandbox_apply_agent(allowed_dir);
         if (res == SANDBOX_UNSUPPORTED) {
             _exit(0);
         }
         if (res != SANDBOX_OK) {
-            fprintf(stderr, "Child cpass_sandbox_apply_agent failed: %d\n", (int)res);
+            fprintf(stderr, "Child lockfast_sandbox_apply_agent failed: %d\n", (int)res);
             _exit(2);
         }
 
@@ -2193,7 +2193,7 @@ static void test_landlock_sandbox(void) {
 }
 
 static void test_proton_pass_and_cross_platform_bridge(void) {
-    char dir_tmpl[] = "/tmp/cpass_proton_XXXXXX";
+    char dir_tmpl[] = "/tmp/lockfast_proton_XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
     ASSERT_TRUE(dir != NULL);
 
@@ -2217,7 +2217,7 @@ static void test_proton_pass_and_cross_platform_bridge(void) {
     snprintf(sess_zip, sizeof(sess_zip), "%s/sess_proton.zip", dir);
     snprintf(sess_json, sizeof(sess_json), "%s/sess_proton.json", dir);
 
-    /* 1. Bitwarden -> cpass -> Proton Pass ZIP -> cpass -> Bitwarden round-trip */
+    /* 1. Bitwarden -> lockfast -> Proton Pass ZIP -> lockfast -> Bitwarden round-trip */
     static const char BW_P256_FIXTURE[] =
         "{\n"
         "  \"encrypted\": false,\n"
@@ -2306,7 +2306,7 @@ static void test_proton_pass_and_cross_platform_bridge(void) {
     free(zbuf);
     ASSERT_TRUE(strstr((const char *)extracted, "\"version\": \"1.45.0\"") != NULL);
     ASSERT_TRUE(strstr((const char *)extracted, "\"contentFormatVersion\": 8") != NULL);
-    cpass_secret_free(extracted);
+    lockfast_secret_free(extracted);
 
     ASSERT_TRUE(transfer_import_proton_zip(db2, dek2, proton_zip, &stats, err, sizeof(err)));
     ASSERT_TRUE(stats.imported == 1U && stats.skipped == 0U);
@@ -2363,7 +2363,7 @@ static void test_proton_pass_and_cross_platform_bridge(void) {
     crypto_wipe(l3, c3 * sizeof(VaultSummary));
     free(l3);
 
-    /* 2. Real Proton Pass v1.45.0 JSON -> cpass -> Proton Pass ZIP -> cpass round-trip */
+    /* 2. Real Proton Pass v1.45.0 JSON -> lockfast -> Proton Pass ZIP -> lockfast round-trip */
     static const char PROTON_LIVE_FIXTURE[] =
         "{\n"
         "  \"encrypted\": false,\n"
@@ -2382,22 +2382,22 @@ static void test_proton_pass_and_cross_platform_bridge(void) {
         "            \"metadata\": {\"name\": \"WebAuthn Demo\", \"note\": \"Live v1.45.0 sample\"},\n"
         "            \"content\": {\n"
         "              \"itemEmail\": \"\",\n"
-        "              \"itemUsername\": \"cpass_test\",\n"
+        "              \"itemUsername\": \"lockfast_test\",\n"
         "              \"password\": \"\",\n"
         "              \"urls\": [\"https://webauthn.io\"],\n"
-        "              \"totpUri\": \"otpauth://totp/webauthn.io:cpass_test?secret=JBSWY3DPEHPK3PXP&issuer=webauthn.io\",\n"
+        "              \"totpUri\": \"otpauth://totp/webauthn.io:lockfast_test?secret=JBSWY3DPEHPK3PXP&issuer=webauthn.io\",\n"
         "              \"passkeys\": [\n"
         "                {\n"
         "                  \"keyId\": \"jvy05hjQKKmYNmGCDpIyXQ\",\n"
-        "                  \"content\": \"gqFj3AGIzIjMo2tlecyGzKNrdHnMgsyhdMymYXNzaWduzKFjzKNPS1DMo2tpZMyQzKNhbGfMgsyhdMymYXNzaWduzKFjzKVFZERTQcyka29wc8yQzKNiaXbMkMyjcGFyzJPMksyCzKF0zKNpbnTMoWPM/8yCzKF0zKNpbnTMoWPMgcylaW5uZXLM3AAQBgAAAAAAAAAAAAAAAAAAAMySzILMoXTMo2ludMyhY8z+zILMoXTMpWJ5dGVzzKFjzNwAIHnMzMz1zMzM/1wdaszMzIDMzMzUzMzMz2LMzMzQzMzMrhYyNDHMzMzhzMzM3THMzMyyzMzM0czMzJDMzMzgzMzMkXtLVzhZzMzM4GfMzMyszJLMgsyhdMyjaW50zKFjzPzMgsyhdMylYnl0ZXPMoWPM3AAgzMzMs8zMzOfMzMzHHMzMzNFvG8zMzNTMzMyCG1TMzMzBzMzM8MzMzKYyzMzMxszMzIYtzMzMt8zMzILMzMzkXDc/GMzMzKU/zMzMlczMzLzMzMz6zMzMohrMo2NpZMzcABDMzMyOzMzM/MzMzLTMzMzmGMzMzNAozMzMqczMzJg2YczMzIIOzMzMkjJdzKNyaWTMq3dlYmF1dGhuLmlvzKN1aGTM3AAVd2ViYXV0aG5pby1jcGFzc190ZXN0zKNjbnTMwMyjZXh0zIHMq2htYWNfc2VjcmV0zMDMo3VkbsyqY3Bhc3NfdGVzdMyidW7MqmNwYXNzX3Rlc3ShdgE=\",\n"
+        "                  \"content\": \"gqFj3AGRzIjMo2tlecyGzKNrdHnMgsyhdMymYXNzaWduzKFjzKNPS1DMo2tpZMyQzKNhbGfMgsyhdMymYXNzaWduzKFjzKVFZERTQcyka29wc8yQzKNiaXbMkMyjcGFyzJPMksyCzKF0zKNpbnTMoWPM/8yCzKF0zKNpbnTMoWPMgcylaW5uZXLM3AAQBgAAAAAAAAAAAAAAAAAAAMySzILMoXTMo2ludMyhY8z+zILMoXTMpWJ5dGVzzKFjzNwAIHnMzMz1zMzM/1wdaszMzIDMzMzUzMzMz2LMzMzQzMzMrhYyNDHMzMzhzMzM3THMzMyyzMzM0czMzJDMzMzgzMzMkXtLVzhZzMzM4GfMzMyszJLMgsyhdMyjaW50zKFjzPzMgsyhdMylYnl0ZXPMoWPM3AAgzMzMs8zMzOfMzMzHHMzMzNFvG8zMzNTMzMyCG1TMzMzBzMzM8MzMzKYyzMzMxszMzIYtzMzMt8zMzILMzMzkXDc/GMzMzKU/zMzMlczMzLzMzMz6zMzMohrMo2NpZMzcABDMzMyOzMzM/MzMzLTMzMzmGMzMzNAozMzMqczMzJg2YczMzIIOzMzMkjJdzKNyaWTMq3dlYmF1dGhuLmlvzKN1aGTM3AAYd2ViYXV0aG5pby1sb2NrZmFzdF90ZXN0zKNjbnTMwMyjZXh0zIHMq2htYWNfc2VjcmV0zMDMo3VkbsytbG9ja2Zhc3RfdGVzdMyidW7MrWxvY2tmYXN0X3Rlc3ShdgE=\",\n"
         "                  \"domain\": \"webauthn.io\",\n"
         "                  \"rpId\": \"webauthn.io\",\n"
         "                  \"rpName\": \"WebAuthn.io\",\n"
-        "                  \"userName\": \"cpass_test\",\n"
-        "                  \"userDisplayName\": \"cpass_test\",\n"
+        "                  \"userName\": \"lockfast_test\",\n"
+        "                  \"userDisplayName\": \"lockfast_test\",\n"
         "                  \"createTime\": 1733745000,\n"
         "                  \"credentialId\": \"jvy05hjQKKmYNmGCDpIyXQ==\",\n"
-        "                  \"userHandle\": \"d2ViYXV0aG5pby1jcGFzc190ZXN0\"\n"
+        "                  \"userHandle\": \"d2ViYXV0aG5pby1sb2NrZmFzdF90ZXN0\"\n"
         "                }\n"
         "              ]\n"
         "            }\n"
@@ -2453,7 +2453,7 @@ static void test_proton_pass_and_cross_platform_bridge(void) {
     (void)unlink(proton_out_zip);
 
     /* Session wrapper round-trip (import JSON -> export ZIP -> import ZIP -> export JSON) */
-    CpassSession ps1, ps2;
+    LockfastSession ps1, ps2;
     session_init(&ps1, 60);
     session_init(&ps2, 60);
     bool ps_init = false;
@@ -2482,7 +2482,7 @@ static void test_proton_pass_and_cross_platform_bridge(void) {
     ASSERT_TRUE(db_get_entry(pdb1, pdek1, pl1[0].id, &pe1));
     ASSERT_TRUE(db_get_entry(pdb2, pdek2, pl2[0].id, &pe2));
     ASSERT_TRUE(strcmp(pe1.title, "WebAuthn Demo") == 0);
-    ASSERT_TRUE(strcmp(pe1.username, "cpass_test") == 0);
+    ASSERT_TRUE(strcmp(pe1.username, "lockfast_test") == 0);
     ASSERT_TRUE(strcmp(pe1.url, "https://webauthn.io") == 0);
     ASSERT_TRUE(strcmp(pe1.totp, "JBSWY3DPEHPK3PXP") == 0);
     ASSERT_TRUE(pe1.passkey.present && pe2.passkey.present);
@@ -2545,7 +2545,7 @@ static bool buf_contains_bytes(const uint8_t *haystack,
 }
 
 static void test_proton_pgp_and_zero_plaintext_cross_bridge(void) {
-    char dir_tmpl[] = "/tmp/cpass_proton_pgp_XXXXXX";
+    char dir_tmpl[] = "/tmp/lockfast_proton_pgp_XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
     ASSERT_TRUE(dir != NULL);
 
@@ -2743,7 +2743,7 @@ static void test_proton_pgp_and_zero_plaintext_cross_bridge(void) {
     crypto_wipe(&e3, sizeof(e3));
 
     /* 3. All 4 session wrappers (import/export .pgp and PGP .zip) + plaintext ZIP probe checks */
-    CpassSession s1, s2;
+    LockfastSession s1, s2;
     session_init(&s1, 60);
     session_init(&s2, 60);
     bool s_init = false;
@@ -2816,7 +2816,7 @@ static void test_proton_pgp_and_zero_plaintext_cross_bridge(void) {
 }
 
 static void test_folders_and_bw_org_collections_roundtrip(void) {
-    char dir_tmpl[] = "/tmp/cpass_org_folders_XXXXXX";
+    char dir_tmpl[] = "/tmp/lockfast_org_folders_XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
     ASSERT_TRUE(dir != NULL);
 
@@ -2827,7 +2827,7 @@ static void test_folders_and_bw_org_collections_roundtrip(void) {
     char bw_org_enc[512];
     char sess_org_plain[512];
     char sess_org_enc[512];
-    snprintf(bk3_path, sizeof(bk3_path), "%s/vault_v3.cpass", dir);
+    snprintf(bk3_path, sizeof(bk3_path), "%s/vault_v3.lockfast", dir);
     snprintf(bw_pers_plain, sizeof(bw_pers_plain), "%s/bw_pers_plain.json", dir);
     snprintf(bw_pers_enc, sizeof(bw_pers_enc), "%s/bw_pers_enc.json", dir);
     snprintf(bw_org_plain, sizeof(bw_org_plain), "%s/bw_org_plain.json", dir);
@@ -2942,24 +2942,24 @@ static void test_folders_and_bw_org_collections_roundtrip(void) {
     ASSERT_TRUE(strcmp(slist[0].collection, "ProdCore, SecOps") == 0);
     free(slist);
 
-    /* 3. CPASSBK3 export/import + legacy CPASSBK1/CPASSBK2 payload compatibility */
+    /* 3. LOCKFASTBK3 export/import + legacy LOCKFASTBK1/LOCKFASTBK2 payload compatibility */
     char err[256];
     size_t exported = 0U;
-    ASSERT_TRUE(transfer_export_cpass(db1, dek1, bk3_path, "Bk3-Secret!99", &exported, err, sizeof(err)));
+    ASSERT_TRUE(transfer_export_lockfast(db1, dek1, bk3_path, "Bk3-Secret!99", &exported, err, sizeof(err)));
     ASSERT_TRUE(exported == 3U);
 
     FILE *bf = fopen(bk3_path, "rb");
     ASSERT_TRUE(bf != NULL);
-    char magic[9] = "";
-    ASSERT_TRUE(fread(magic, 1U, 8U, bf) == 8U);
+    char magic[12] = "";
+    ASSERT_TRUE(fread(magic, 1U, 11U, bf) == 11U);
     fclose(bf);
-    ASSERT_TRUE(memcmp(magic, "CPASSBK3", 8U) == 0);
+    ASSERT_TRUE(memcmp(magic, "LOCKFASTBK3", 11U) == 0);
 
     sqlite3 *db_bk = NULL;
     uint8_t dek_bk[VAULT_KEY_LEN];
     TransferStats stats = {0U, 0U};
     ASSERT_TRUE(db_open(":memory:", &db_bk) && db_init_vault(db_bk, "master-bk", dek_bk));
-    ASSERT_TRUE(transfer_import_cpass(db_bk, dek_bk, bk3_path, "Bk3-Secret!99", &stats, err, sizeof(err)));
+    ASSERT_TRUE(transfer_import_lockfast(db_bk, dek_bk, bk3_path, "Bk3-Secret!99", &stats, err, sizeof(err)));
     ASSERT_TRUE(stats.imported == 3U && stats.skipped == 0U);
 
     ASSERT_TRUE(db_list_entries(db_bk, dek_bk, "ProdCore", &slist, &scount) && scount == 1U);
@@ -3101,7 +3101,7 @@ static void test_folders_and_bw_org_collections_roundtrip(void) {
     ASSERT_TRUE(exported == 1U);
 
     /* Session wrapper checks for org exports */
-    CpassSession sorg;
+    LockfastSession sorg;
     session_init(&sorg, 60);
     bool sinit = false;
     ASSERT_TRUE(session_open(&sorg, ":memory:", &sinit) && !sinit);
@@ -3261,7 +3261,7 @@ int main(void) {
     test_core_helpers();
     test_totp_rfc6238_and_parsing();
     test_totp_vault_backward_compat();
-    test_transfer_cpass_and_csv();
+    test_transfer_lockfast_and_csv();
     test_session_and_runtime();
     test_passkey_storage_and_backup();
     test_bitwarden_json_passkey_roundtrip();

@@ -31,11 +31,11 @@
 #define SECRET_PACKED_MAX    (4U * 4U + MAX_PASS_LEN + MAX_NOTES_LEN + MAX_TOTP_LEN + PASSKEY_PACKED_MAX)
 #define DB_STMT_CACHE_MAX    8U
 
-static const char CANARY_TEXT[]           = "CPASS_VALID_VAULT_V3";
-static const char AAD_DOMAIN_VERIFIER[]   = "CPASS_V3_VERIFIER";
-static const char AAD_DOMAIN_DEK[]        = "CPASS_V3_DEK";
-static const char AAD_DOMAIN_ENTRY_META[] = "CPASS_V3_META";
-static const char AAD_DOMAIN_ENTRY_SEC[]  = "CPASS_V3_SECRET";
+static const char CANARY_TEXT[]           = "LOCKFAST_VALID_VAULT_V3";
+static const char AAD_DOMAIN_VERIFIER[]   = "LOCKFAST_V3_VERIFIER";
+static const char AAD_DOMAIN_DEK[]        = "LOCKFAST_V3_DEK";
+static const char AAD_DOMAIN_ENTRY_META[] = "LOCKFAST_V3_META";
+static const char AAD_DOMAIN_ENTRY_SEC[]  = "LOCKFAST_V3_SECRET";
 
 #define META_AAD_SUFFIX_LEN (4U + 4U + 8U + 8U + VAULT_SALT_LEN)
 
@@ -872,7 +872,7 @@ static bool unpack_secret(const uint8_t *pt,
                                                                                                                                                                                                                                                                 }
 
                                                                                                                                                                                                                                                                 char app_dir[PATH_MAX];
-                                                                                                                                                                                                                                                                int n_dir = snprintf(app_dir, sizeof(app_dir), "%s/cpass", base_dir);
+                                                                                                                                                                                                                                                                int n_dir = snprintf(app_dir, sizeof(app_dir), "%s/lockfast", base_dir);
                                                                                                                                                                                                                                                                 if (n_dir < 0 || (size_t)n_dir >= sizeof(app_dir)) {
                                                                                                                                                                                                                                                                 fprintf(stderr, "Fatal: vault directory path too long.\n");
                                                                                                                                                                                                                                                                 return false;
@@ -988,7 +988,7 @@ static bool unpack_secret(const uint8_t *pt,
                                                                                                                                                                                                                                                                 const char *local_app = getenv("LOCALAPPDATA");
                                                                                                                                                                                                                                                                 if (local_app && local_app[0] != '\0') {
                                                                                                                                                                                                                                                                 char app_dir[1024];
-                                                                                                                                                                                                                                                                int nd = snprintf(app_dir, sizeof(app_dir), "%s\\cpass", local_app);
+                                                                                                                                                                                                                                                                int nd = snprintf(app_dir, sizeof(app_dir), "%s\\lockfast", local_app);
                                                                                                                                                                                                                                                                 if (nd > 0 && (size_t)nd < sizeof(app_dir)) {
                                                                                                                                                                                                                                                                 (void)_mkdir(app_dir);
                                                                                                                                                                                                                                                                 int nf = snprintf(out_path, cap, "%s\\vault.db", app_dir);
@@ -1454,7 +1454,7 @@ bool db_reset_master_password_with_dek(sqlite3 *db,
     }
 
     bool nested_tx = false;
-    if (!tx_begin_immediate(db, "cpass_rekey", &nested_tx)) {
+    if (!tx_begin_immediate(db, "lockfast_rekey", &nested_tx)) {
         free(verifier);
         free(wrapped_dek);
         return false;
@@ -1473,12 +1473,12 @@ bool db_reset_master_password_with_dek(sqlite3 *db,
     free(wrapped_dek);
 
     if (ok) {
-        if (!tx_commit(db, "cpass_rekey", nested_tx)) {
-            tx_rollback(db, "cpass_rekey", nested_tx);
+        if (!tx_commit(db, "lockfast_rekey", nested_tx)) {
+            tx_rollback(db, "lockfast_rekey", nested_tx);
             ok = false;
         }
     } else {
-        tx_rollback(db, "cpass_rekey", nested_tx);
+        tx_rollback(db, "lockfast_rekey", nested_tx);
     }
     return ok;
 }
@@ -1939,7 +1939,7 @@ bool db_get_entry(sqlite3 *db,
                                                                                                                                                                                                                                                                 *out_updated = false;
 
                                                                                                                                                                                                                                                                 bool nested_tx = false;
-                                                                                                                                                                                                                                                                if (!tx_begin_immediate(db, "cpass_upd_entry", &nested_tx)) {
+                                                                                                                                                                                                                                                                if (!tx_begin_immediate(db, "lockfast_upd_entry", &nested_tx)) {
                                                                                                                                                                                                                                                                 return false;
                                                                                                                                                                                                                                                                 }
 
@@ -2000,13 +2000,13 @@ bool db_get_entry(sqlite3 *db,
                                                                                                                                                                                                                                                                 }
 
                                                                                                                                                                                                                                                                 if (ok) {
-                                                                                                                                                                                                                                                                if (!tx_commit(db, "cpass_upd_entry", nested_tx)) {
-                                                                                                                                                                                                                                                                tx_rollback(db, "cpass_upd_entry", nested_tx);
+                                                                                                                                                                                                                                                                if (!tx_commit(db, "lockfast_upd_entry", nested_tx)) {
+                                                                                                                                                                                                                                                                tx_rollback(db, "lockfast_upd_entry", nested_tx);
                                                                                                                                                                                                                                                                 *out_updated = false;
                                                                                                                                                                                                                                                                 ok = false;
                                                                                                                                                                                                                                                                 }
                                                                                                                                                                                                                                                                 } else {
-                                                                                                                                                                                                                                                                tx_rollback(db, "cpass_upd_entry", nested_tx);
+                                                                                                                                                                                                                                                                tx_rollback(db, "lockfast_upd_entry", nested_tx);
                                                                                                                                                                                                                                                                 }
 
                                                                                                                                                                                                                                                                 return ok;
@@ -2036,8 +2036,9 @@ bool db_get_entry(sqlite3 *db,
 
 /* ---------------- Revocable Keyslots & DEK Rotation ---------------- */
 
-#define KEYSLOT_AAD_DOMAIN  "cpass-keyslot-v1"
-#define KEYSLOT_AAD_LEN     (16U + 4U + 4U + 4U + 8U)
+#define KEYSLOT_AAD_DOMAIN  "lockfast-keyslot-v1"
+#define KEYSLOT_AAD_DOM_LEN 19U
+#define KEYSLOT_AAD_LEN     (KEYSLOT_AAD_DOM_LEN + 4U + 4U + 4U + 8U)
 #define KEYSLOT_WRAPPED_LEN (VAULT_KEY_LEN + VAULT_MAC_LEN)
 
 static bool ensure_keyslots_table(sqlite3 *db) {
@@ -2089,11 +2090,11 @@ static void build_keyslot_aad(uint32_t slot_type,
                               uint32_t total_shares,
                               int64_t created_at,
                               uint8_t out_aad[KEYSLOT_AAD_LEN]) {
-    memcpy(out_aad, KEYSLOT_AAD_DOMAIN, 16U);
-    write_le32(out_aad + 16U, slot_type);
-    write_le32(out_aad + 20U, threshold);
-    write_le32(out_aad + 24U, total_shares);
-    write_le64(out_aad + 28U, (uint64_t)created_at);
+    memcpy(out_aad, KEYSLOT_AAD_DOMAIN, KEYSLOT_AAD_DOM_LEN);
+    write_le32(out_aad + KEYSLOT_AAD_DOM_LEN, slot_type);
+    write_le32(out_aad + KEYSLOT_AAD_DOM_LEN + 4U, threshold);
+    write_le32(out_aad + KEYSLOT_AAD_DOM_LEN + 8U, total_shares);
+    write_le64(out_aad + KEYSLOT_AAD_DOM_LEN + 12U, (uint64_t)created_at);
 }
 
 bool db_add_keyslot(sqlite3 *db,
@@ -2115,7 +2116,7 @@ bool db_add_keyslot(sqlite3 *db,
     }
 
     bool nested_tx = false;
-    if (!tx_begin_immediate(db, "cpass_add_ks", &nested_tx)) {
+    if (!tx_begin_immediate(db, "lockfast_add_ks", &nested_tx)) {
         return false;
     }
 
@@ -2180,15 +2181,15 @@ bool db_add_keyslot(sqlite3 *db,
     }
 
     if (ok) {
-        if (!tx_commit(db, "cpass_add_ks", nested_tx)) {
-            tx_rollback(db, "cpass_add_ks", nested_tx);
+        if (!tx_commit(db, "lockfast_add_ks", nested_tx)) {
+            tx_rollback(db, "lockfast_add_ks", nested_tx);
             if (out_slot_id) {
                 *out_slot_id = 0;
             }
             ok = false;
         }
     } else {
-        tx_rollback(db, "cpass_add_ks", nested_tx);
+        tx_rollback(db, "lockfast_add_ks", nested_tx);
     }
 
     return ok;
@@ -2467,7 +2468,7 @@ bool db_rotate_dek(sqlite3 *db,
     size_t row_count = 0U;
     size_t row_cap = 0U;
 
-    if (!tx_begin_immediate(db, "cpass_rot_dek", &nested_tx)) {
+    if (!tx_begin_immediate(db, "lockfast_rot_dek", &nested_tx)) {
         goto cleanup;
     }
 
@@ -2581,12 +2582,12 @@ bool db_rotate_dek(sqlite3 *db,
     }
 
     if (ok) {
-        if (!tx_commit(db, "cpass_rot_dek", nested_tx)) {
-            tx_rollback(db, "cpass_rot_dek", nested_tx);
+        if (!tx_commit(db, "lockfast_rot_dek", nested_tx)) {
+            tx_rollback(db, "lockfast_rot_dek", nested_tx);
             ok = false;
         }
     } else {
-        tx_rollback(db, "cpass_rot_dek", nested_tx);
+        tx_rollback(db, "lockfast_rot_dek", nested_tx);
     }
 
 cleanup:

@@ -96,7 +96,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         uint8_t *pt = NULL;
         size_t pt_len = 0U;
         if (bw_encstring_decrypt(g_enc_key, g_mac_key, (const char *)rest, rest_len, &pt, &pt_len)) {
-            cpass_secret_free(pt);
+            lockfast_secret_free(pt);
         }
         return 0;
     }

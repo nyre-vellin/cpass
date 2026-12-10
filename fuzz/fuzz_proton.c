@@ -53,7 +53,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         uint8_t *out = NULL;
         size_t out_len = 0U;
         if (zip_extract_file_locked(rest, rest_len, "Proton Pass/data.json", &out, &out_len, err, sizeof(err))) {
-            cpass_secret_free(out);
+            lockfast_secret_free(out);
         }
         return 0;
     }

@@ -288,7 +288,7 @@ static void test_bitwarden_kdf_and_encstring_crosscheck(void) {
     ASSERT_TRUE(bw_encstring_decrypt(enc0, mac0, bw_es0, strlen(bw_es0), &pt0, &pt0_len));
     ASSERT_TRUE(pt0_len == sizeof("{\"encrypted\":false,\"items\":[]}") - 1U);
     ASSERT_TRUE(strcmp((const char *)pt0, "{\"encrypted\":false,\"items\":[]}") == 0);
-    cpass_secret_free(pt0);
+    lockfast_secret_free(pt0);
 
     /* 2. Bitwarden kdfType=1 (Argon2id p=4, m=15 MiB, t=2) Python cross-check */
     const char *pw1 = "vaultwarden-pass-2026";
@@ -312,7 +312,7 @@ static void test_bitwarden_kdf_and_encstring_crosscheck(void) {
     ASSERT_TRUE(bw_encstring_decrypt(enc1, mac1, bw_es1, strlen(bw_es1), &pt1, &pt1_len));
     ASSERT_TRUE(pt1_len == 30U);
     ASSERT_TRUE(strcmp((const char *)pt1, "Passkey & TOTP backup payload!") == 0);
-    cpass_secret_free(pt1);
+    lockfast_secret_free(pt1);
 
     crypto_wipe(enc0, sizeof(enc0));
     crypto_wipe(mac0, sizeof(mac0));
@@ -352,7 +352,7 @@ static void test_encstring_roundtrip_and_security(void) {
         if (plen > 0U) {
             ASSERT_TRUE(memcmp(dec, big, plen) == 0);
         }
-        cpass_secret_free(dec);
+        lockfast_secret_free(dec);
 
         /* Wrong keys rejected */
         ASSERT_TRUE(!bw_encstring_decrypt(wrong_key, mac_key, enc, enc_len, &dec, &dec_len));

@@ -1168,7 +1168,7 @@ bool bw_derive_keys(const char *password,
              hkdf_expand_label32(master_key, "mac", 3U, out_mac_key);
     }
 
-    cpass_secret_free(master_key);
+    lockfast_secret_free(master_key);
     if (!ok) {
         crypto_wipe(out_enc_key, BW_KEY_LEN);
         crypto_wipe(out_mac_key, BW_KEY_LEN);
@@ -1382,7 +1382,7 @@ bool bw_encstring_decrypt(const uint8_t enc_key[BW_KEY_LEN],
     free(ct);
 
     if (!dec_ok) {
-        cpass_secret_free(pt);
+        lockfast_secret_free(pt);
         return false;
     }
 

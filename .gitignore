@@ -6,8 +6,8 @@ vault.db*
 *.bak
 
 # Compiled binaries, objects, dependencies, and build artifacts
-cpass
-cpass_debug
+lockfast
+lockfast_debug
 *.o
 *.d
 build/
@@ -21,10 +21,10 @@ build/
 .vscode/
 .idea/
 
-cpass-tui
-cpass-tui-debug
-cpass-agent
-cpass-agent-debug
+lockfast-tui
+lockfast-tui-debug
+lockfast-agent
+lockfast-agent-debug
 
 # libFuzzer crash/artifact files if run manually outside build/fuzz/
 crash-*

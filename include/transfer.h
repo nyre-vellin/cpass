@@ -11,7 +11,7 @@ typedef struct {
     size_t skipped;
 } TransferStats;
 
-bool transfer_export_cpass(sqlite3 *db,
+bool transfer_export_lockfast(sqlite3 *db,
                            const uint8_t dek[VAULT_KEY_LEN],
                            const char *out_path,
                            const char *backup_password,
@@ -40,7 +40,7 @@ bool transfer_import_backup_payload(sqlite3 *db,
                                     char *err_buf,
                                     size_t err_cap);
 
-bool transfer_import_cpass(sqlite3 *db,
+bool transfer_import_lockfast(sqlite3 *db,
                            const uint8_t dek[VAULT_KEY_LEN],
                            const char *in_path,
                            const char *backup_password,

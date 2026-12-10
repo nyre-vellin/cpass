@@ -110,7 +110,7 @@ typedef struct {
 typedef struct {
     TermState     term;
     FrameBuf      fb;
-    CpassSession  session;
+    LockfastSession  session;
     const char   *vault_path;
     int           timeout_sec;
     bool          use_utf8;
@@ -152,11 +152,11 @@ static void print_usage(const char *prog) {
     printf("Usage:\n");
     printf("  %s [OPTIONS]                       Launch interactive vault TUI\n\n", prog);
     printf("Options:\n");
-    printf("  --vault <path>       Path to vault database (default: $XDG_DATA_HOME/cpass/vault.db)\n");
+    printf("  --vault <path>       Path to vault database (default: $XDG_DATA_HOME/lockfast/vault.db)\n");
     printf("  --timeout <seconds>  Idle auto-lock timeout in seconds (0 disables, default: %d)\n",
            DEFAULT_IDLE_TIMEOUT_SEC);
-    printf("  --no-agent           Disable cpass-agent key caching (or set CPASS_NO_AGENT=1)\n");
-    printf("  --no-sandbox         Disable Linux Landlock sandbox (or set CPASS_NO_SANDBOX=1)\n");
+    printf("  --no-agent           Disable lockfast-agent key caching (or set LOCKFAST_NO_AGENT=1)\n");
+    printf("  --no-sandbox         Disable Linux Landlock sandbox (or set LOCKFAST_NO_SANDBOX=1)\n");
     printf("  -V, --version        Show version information and exit\n");
     printf("  -h, --help           Show this help message and exit\n");
 }
@@ -165,18 +165,18 @@ static bool parse_tui_args(int argc, char **argv, TuiOptions *out_opts) {
     memset(out_opts, 0, sizeof(*out_opts));
     out_opts->timeout_sec = DEFAULT_IDLE_TIMEOUT_SEC;
 
-    const char *env_timeout = getenv("CPASS_TIMEOUT");
+    const char *env_timeout = getenv("LOCKFAST_TIMEOUT");
     if (env_timeout && env_timeout[0] != '\0') {
         int val = 0;
         if (vault_parse_nonneg_int(env_timeout, MAX_IDLE_TIMEOUT_SEC, &val)) {
             out_opts->timeout_sec = val;
         }
     }
-    const char *env_no_agent = getenv("CPASS_NO_AGENT");
+    const char *env_no_agent = getenv("LOCKFAST_NO_AGENT");
     if (env_no_agent && strcmp(env_no_agent, "1") == 0) {
         out_opts->no_agent = true;
     }
-    out_opts->no_sandbox = cpass_sandbox_disabled_by_env();
+    out_opts->no_sandbox = lockfast_sandbox_disabled_by_env();
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -330,7 +330,7 @@ static void form_destroy(TuiApp *app) {
         return;
     }
     crypto_wipe(app->form, sizeof(*app->form));
-    cpass_secret_free(app->form);
+    lockfast_secret_free(app->form);
     app->form = NULL;
 }
 
@@ -419,13 +419,13 @@ static void app_adjust_scroll(TuiApp *app, int list_rows) {
 }
 
 static WaitEvent wait_for_event(TuiApp *app, int timeout_ms) {
-    int sig = cpass_signals_term_sig();
+    int sig = lockfast_signals_term_sig();
     if (sig != 0) {
         app->exit_reason = EXIT_SIGNAL;
         app->term_sig = sig;
         return WAIT_EXIT;
     }
-    if (cpass_signals_consume_winch()) {
+    if (lockfast_signals_consume_winch()) {
         (void)term_get_size(&app->term.rows, &app->term.cols);
         app->force_clear = true;
         return WAIT_RESIZE;
@@ -441,7 +441,7 @@ static WaitEvent wait_for_event(TuiApp *app, int timeout_ms) {
     fds[0].events = POLLIN;
     fds[0].revents = 0;
 
-    int sig_fd = cpass_signals_fd();
+    int sig_fd = lockfast_signals_fd();
     if (sig_fd >= 0) {
         fds[1].fd = sig_fd;
         fds[1].events = POLLIN;
@@ -451,17 +451,17 @@ static WaitEvent wait_for_event(TuiApp *app, int timeout_ms) {
 
     int prc = poll(fds, nfds, timeout_ms);
     if (sig_fd >= 0 && (fds[1].revents & POLLIN)) {
-        cpass_signals_drain();
+        lockfast_signals_drain();
     }
     clipboard_reap_cleaner(false);
 
-    sig = cpass_signals_term_sig();
+    sig = lockfast_signals_term_sig();
     if (sig != 0) {
         app->exit_reason = EXIT_SIGNAL;
         app->term_sig = sig;
         return WAIT_EXIT;
     }
-    if (cpass_signals_consume_winch()) {
+    if (lockfast_signals_consume_winch()) {
         (void)term_get_size(&app->term.rows, &app->term.cols);
         app->force_clear = true;
         return WAIT_RESIZE;
@@ -515,7 +515,7 @@ static void draw_top_bar(TuiApp *app, const char *status_tag) {
     fb_append_str(fb, "\x1b[1;7m");
 
     char left[64];
-    int n = snprintf(left, sizeof(left), " cpass-tui | %s | ", status_tag);
+    int n = snprintf(left, sizeof(left), " lockfast-tui | %s | ", status_tag);
     size_t left_len = (n > 0) ? (size_t)n : 0U;
 
     if ((int)left_len >= cols) {
@@ -647,8 +647,8 @@ static bool run_auth_loop(TuiApp *app, bool initialized) {
     char *pass1 = sodium_malloc(MAX_PASS_LEN);
     char *pass2 = sodium_malloc(MAX_PASS_LEN);
     if (!pass1 || !pass2) {
-        cpass_secret_free(pass2);
-        cpass_secret_free(pass1);
+        lockfast_secret_free(pass2);
+        lockfast_secret_free(pass1);
         app->exit_reason = EXIT_ERROR;
         app->fatal_msg = "Fatal: failed to allocate locked memory.";
         return false;
@@ -690,7 +690,7 @@ static bool run_auth_loop(TuiApp *app, bool initialized) {
             if (rst == TERM_READ_NONE) {
                 break;
             }
-            int sig_now = cpass_signals_term_sig();
+            int sig_now = lockfast_signals_term_sig();
             if (sig_now != 0) {
                 app->exit_reason = EXIT_SIGNAL;
                 app->term_sig = sig_now;
@@ -754,7 +754,7 @@ static bool run_auth_loop(TuiApp *app, bool initialized) {
                             len2 = 0U;
                             step = 0;
 
-                            int sig = cpass_signals_term_sig();
+                            int sig = lockfast_signals_term_sig();
                             if (sig != 0) {
                                 app->exit_reason = EXIT_SIGNAL;
                                 app->term_sig = sig;
@@ -773,7 +773,7 @@ static bool run_auth_loop(TuiApp *app, bool initialized) {
                     crypto_wipe(pass1, MAX_PASS_LEN);
                     len1 = 0U;
 
-                    int sig = cpass_signals_term_sig();
+                    int sig = lockfast_signals_term_sig();
                     if (sig != 0) {
                         app->exit_reason = EXIT_SIGNAL;
                         app->term_sig = sig;
@@ -796,8 +796,8 @@ static bool run_auth_loop(TuiApp *app, bool initialized) {
         }
     }
 
-    cpass_secret_free(pass2);
-    cpass_secret_free(pass1);
+    lockfast_secret_free(pass2);
+    lockfast_secret_free(pass1);
     return unlocked;
 }
 
@@ -1714,7 +1714,7 @@ static void action_open_edit(TuiApp *app) {
     }
     if (!session_get_entry(&app->session, target_id, &form->entry)) {
         crypto_wipe(form, sizeof(*form));
-        cpass_secret_free(form);
+        lockfast_secret_free(form);
         if (!verify_session_or_expire(app)) {
             return;
         }
@@ -1752,7 +1752,7 @@ static void action_quick_gen_password(TuiApp *app) {
     crypto_generate_password(gen, 24U);
     bool copied = copy_secret_safe(gen);
     crypto_wipe(gen, 25U);
-    cpass_secret_free(gen);
+    lockfast_secret_free(gen);
 
     if (copied) {
         char msg[TUI_TOAST_CAP];
@@ -1814,7 +1814,7 @@ static void form_submit(TuiApp *app) {
         }
         memset(norm_totp, 0, MAX_TOTP_LEN);
         if (!totp_normalize_spec(form->entry.totp, norm_totp, MAX_TOTP_LEN)) {
-            cpass_secret_free(norm_totp);
+            lockfast_secret_free(norm_totp);
             snprintf(form->err, sizeof(form->err), "Invalid TOTP secret or otpauth:// URI.");
             form->active = FORM_TOTP;
             return;
@@ -1823,7 +1823,7 @@ static void form_submit(TuiApp *app) {
         snprintf(form->entry.totp, MAX_TOTP_LEN, "%s", norm_totp);
         form->len[FORM_TOTP] = strlen(form->entry.totp);
         crypto_wipe(norm_totp, MAX_TOTP_LEN);
-        cpass_secret_free(norm_totp);
+        lockfast_secret_free(norm_totp);
     }
 
     bool is_add = (app->modal == MODAL_ADD);
@@ -2210,7 +2210,7 @@ static void run_browser_loop(TuiApp *app) {
             if (rst == TERM_READ_NONE) {
                 break;
             }
-            int sig_now = cpass_signals_term_sig();
+            int sig_now = lockfast_signals_term_sig();
             if (sig_now != 0) {
                 app->exit_reason = EXIT_SIGNAL;
                 app->term_sig = sig_now;
@@ -2251,7 +2251,7 @@ static void app_cleanup(TuiApp *app) {
     crypto_wipe(app->delete_title, sizeof(app->delete_title));
 
     if (app->inspected) {
-        cpass_secret_free(app->inspected);
+        lockfast_secret_free(app->inspected);
         app->inspected = NULL;
     }
     app->has_inspected = false;
@@ -2264,7 +2264,7 @@ static void app_cleanup(TuiApp *app) {
 
     fb_free(&app->fb);
     session_lock(&app->session);
-    cpass_signals_cleanup();
+    lockfast_signals_cleanup();
     clipboard_reap_cleaner(false);
 }
 
@@ -2273,31 +2273,31 @@ int main(int argc, char **argv) {
 
     TuiOptions opts;
     if (!parse_tui_args(argc, argv, &opts)) {
-        print_usage(argc > 0 ? argv[0] : "cpass-tui");
+        print_usage(argc > 0 ? argv[0] : "lockfast-tui");
         return 1;
     }
     if (opts.show_help) {
-        print_usage(argc > 0 ? argv[0] : "cpass-tui");
+        print_usage(argc > 0 ? argv[0] : "lockfast-tui");
         return 0;
     }
     if (opts.show_version) {
-        printf("cpass-tui %s\n", CPASS_VERSION);
+        printf("lockfast-tui %s\n", LOCKFAST_VERSION);
         return 0;
     }
 
     if (isatty(STDIN_FILENO) != 1 || isatty(STDOUT_FILENO) != 1) {
-        fprintf(stderr, "Error: cpass-tui requires an interactive terminal (TTY) for stdin and stdout.\n");
+        fprintf(stderr, "Error: lockfast-tui requires an interactive terminal (TTY) for stdin and stdout.\n");
         return 1;
     }
 
-    if (!cpass_harden_process(true)) {
+    if (!lockfast_harden_process(true)) {
         fprintf(stderr, "Fatal: failed to apply process security hardening.\n");
         return 1;
     }
 
     if (!crypto_init()) {
         fprintf(stderr, "Fatal: failed to initialize libsodium.\n");
-        cpass_signals_cleanup();
+        lockfast_signals_cleanup();
         return 1;
     }
 
@@ -2319,7 +2319,7 @@ int main(int argc, char **argv) {
     const char *vault_path = opts.vault_override;
     if (!vault_path) {
         if (!db_default_vault_path(default_vault_path, sizeof(default_vault_path))) {
-            cpass_signals_cleanup();
+            lockfast_signals_cleanup();
             return 1;
         }
         vault_path = default_vault_path;
@@ -2336,12 +2336,12 @@ int main(int argc, char **argv) {
     if (!opts.no_sandbox) {
         char vault_dir[4096];
         char sock_dir[128];
-        const char *vdir = cpass_sandbox_parent_dir(vault_path, vault_dir, sizeof(vault_dir))
+        const char *vdir = lockfast_sandbox_parent_dir(vault_path, vault_dir, sizeof(vault_dir))
                                ? vault_dir : NULL;
         const char *sdir = (app.use_agent &&
-                            cpass_sandbox_parent_dir(app.agent_sock, sock_dir, sizeof(sock_dir)))
+                            lockfast_sandbox_parent_dir(app.agent_sock, sock_dir, sizeof(sock_dir)))
                                ? sock_dir : NULL;
-        if (cpass_sandbox_apply_client(vdir, sdir, NULL, NULL) == SANDBOX_ERROR) {
+        if (lockfast_sandbox_apply_client(vdir, sdir, NULL, NULL) == SANDBOX_ERROR) {
             fprintf(stderr, "Fatal: failed to apply Landlock sandbox.\n");
             app_cleanup(&app);
             return 1;
@@ -2394,7 +2394,7 @@ int main(int argc, char **argv) {
             break;
         }
         if (unlocked_via_agent) {
-            app_set_toast(&app, false, "Unlocked via cpass-agent");
+            app_set_toast(&app, false, "Unlocked via lockfast-agent");
         }
 
         app.relock_requested = false;

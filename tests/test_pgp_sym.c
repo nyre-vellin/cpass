@@ -174,7 +174,7 @@ static void test_pgp_roundtrip_and_security(void) {
         if (plen > 0U) {
             ASSERT_TRUE(memcmp(dec, pt, plen) == 0);
         }
-        cpass_secret_free(dec);
+        lockfast_secret_free(dec);
 
         /* Security rejections on small case */
         if (idx == 1U) {
@@ -199,7 +199,7 @@ static void test_pgp_roundtrip_and_security(void) {
             ASSERT_TRUE(extract_armor_b64(armored, raw_bin, sizeof(raw_bin), &raw_len));
             ASSERT_TRUE(pgp_sym_decrypt_locked(raw_bin, raw_len, pw, pw_len, &dec, &dec_len, err, sizeof(err)));
             ASSERT_TRUE(dec_len == plen && memcmp(dec, pt, plen) == 0);
-            cpass_secret_free(dec);
+            lockfast_secret_free(dec);
 
             /* Truncated packet */
             ASSERT_TRUE(!pgp_sym_decrypt_locked(raw_bin, raw_len - 5U, pw, pw_len, &dec, &dec_len, err, sizeof(err)));
@@ -228,7 +228,7 @@ static void test_pgp_roundtrip_and_security(void) {
             ppos += rem_seipd;
             ASSERT_TRUE(pgp_sym_decrypt_locked(partial_bin, ppos, pw, pw_len, &dec, &dec_len, err, sizeof(err)));
             ASSERT_TRUE(dec_len == plen && memcmp(dec, pt, plen) == 0);
-            cpass_secret_free(dec);
+            lockfast_secret_free(dec);
         }
 
         free(armored);
@@ -297,7 +297,7 @@ static void test_pgp_roundtrip_and_security(void) {
         }
         ASSERT_TRUE(dec_out_len == strlen(COMP_PT));
         ASSERT_TRUE(memcmp(dec, COMP_PT, dec_out_len) == 0);
-        cpass_secret_free(dec);
+        lockfast_secret_free(dec);
         crypto_wipe(s2k_key, sizeof(s2k_key));
         crypto_wipe(dec_plain, sizeof(dec_plain));
     }
@@ -357,13 +357,13 @@ static void test_gpg_bidirectional_interop(void) {
         return;
     }
 
-    char gpghome_tmpl[] = "/tmp/cpass_gpghome_XXXXXX";
+    char gpghome_tmpl[] = "/tmp/lockfast_gpghome_XXXXXX";
     char *gpghome = mkdtemp(gpghome_tmpl);
     ASSERT_TRUE(gpghome != NULL);
     ASSERT_TRUE(chmod(gpghome, 0700) == 0);
 
-    char cpass_asc[512], gpg_dec_out[512], gpg_plain[512], gpg_asc[512];
-    snprintf(cpass_asc, sizeof(cpass_asc), "%s/from_cpass.asc", gpghome);
+    char lockfast_asc[512], gpg_dec_out[512], gpg_plain[512], gpg_asc[512];
+    snprintf(lockfast_asc, sizeof(lockfast_asc), "%s/from_lockfast.asc", gpghome);
     snprintf(gpg_dec_out, sizeof(gpg_dec_out), "%s/gpg_dec.json", gpghome);
     snprintf(gpg_plain, sizeof(gpg_plain), "%s/plain.json", gpghome);
     snprintf(gpg_asc, sizeof(gpg_asc), "%s/from_gpg.asc", gpghome);
@@ -387,7 +387,7 @@ static void test_gpg_bidirectional_interop(void) {
                                         &arm_len,
                                         err,
                                         sizeof(err)));
-    write_file_bytes(cpass_asc, (const uint8_t *)armored, arm_len);
+    write_file_bytes(lockfast_asc, (const uint8_t *)armored, arm_len);
     free(armored);
 
     char *const dec_argv[] = {
@@ -398,7 +398,7 @@ static void test_gpg_bidirectional_interop(void) {
         "--pinentry-mode", "loopback",
         "--passphrase", (char *)pass,
         "--output", gpg_dec_out,
-        "--decrypt", cpass_asc,
+        "--decrypt", lockfast_asc,
         NULL
     };
     ASSERT_TRUE(run_cmd_argv(dec_argv) == 0);
@@ -467,7 +467,7 @@ static void test_gpg_bidirectional_interop(void) {
                                            sizeof(err)));
         ASSERT_TRUE(pt_out_len == sample_len);
         ASSERT_TRUE(memcmp(pt_out, sample_json, sample_len) == 0);
-        cpass_secret_free(pt_out);
+        lockfast_secret_free(pt_out);
     }
 
     if (access("/usr/bin/gpgconf", X_OK) == 0) {

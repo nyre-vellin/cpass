@@ -32,11 +32,11 @@ bool sss_combine(const SssShare *shares,
                  size_t share_count,
                  uint8_t out_secret[SSS_SECRET_LEN]);
 
-/* Encodes/decodes printable grouped Base32 shares with BLAKE2b checksum ("CPASS-S1-...") */
+/* Encodes/decodes printable grouped Base32 shares with BLAKE2b checksum ("LOCKFAST-S1-...") */
 bool sss_share_encode(const SssShare *share, char *out_str, size_t out_cap);
 bool sss_share_decode(const char *str, SssShare *out_share);
 
-/* Encodes/decodes printable 1-of-1 recovery keys with BLAKE2b checksum ("CPASS-R1-...") */
+/* Encodes/decodes printable 1-of-1 recovery keys with BLAKE2b checksum ("LOCKFAST-R1-...") */
 bool sss_recovery_key_encode(const uint8_t key[SSS_SECRET_LEN],
                              char *out_str,
                              size_t out_cap);

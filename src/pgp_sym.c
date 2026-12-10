@@ -241,7 +241,7 @@ bool pgp_s2k_iterated_sha256(const uint8_t *passphrase,
     crypto_hash_sha256_state st;
     if (crypto_hash_sha256_init(&st) != 0) {
         crypto_wipe(&st, sizeof(st));
-        cpass_secret_free(chunk);
+        lockfast_secret_free(chunk);
         return false;
     }
 
@@ -261,7 +261,7 @@ bool pgp_s2k_iterated_sha256(const uint8_t *passphrase,
     }
 
     crypto_wipe(&st, sizeof(st));
-    cpass_secret_free(chunk);
+    lockfast_secret_free(chunk);
     if (!ok) {
         crypto_wipe(out_key, 32U);
     }
@@ -596,7 +596,7 @@ static bool append_locked_chunk(uint8_t **buf,
         if (*buf && *used > 0U) {
             memcpy(next, *buf, *used);
         }
-        cpass_secret_free(*buf);
+        lockfast_secret_free(*buf);
         *buf = next;
         *cap = new_cap;
     }
@@ -680,12 +680,12 @@ static bool pgp_read_packet_locked(const uint8_t *src,
             bool is_partial = false;
             if (!pgp_read_new_len(src, src_len, pos, &chunk_len, &is_partial) ||
                 chunk_len > src_len - *pos) {
-                cpass_secret_free(acc);
+                lockfast_secret_free(acc);
                 pgp_set_err(err_buf, err_cap, "Truncated or invalid new-format OpenPGP packet length.");
                 return false;
             }
             if (!append_locked_chunk(&acc, &acc_len, &acc_cap, src + *pos, chunk_len, PGP_MAX_PACKET_LEN)) {
-                cpass_secret_free(acc);
+                lockfast_secret_free(acc);
                 pgp_set_err(err_buf, err_cap, "OpenPGP packet exceeds maximum allowed size.");
                 return false;
             }
@@ -810,17 +810,17 @@ bool pgp_sym_encrypt_armored(const uint8_t *pt,
     uint8_t *session_key = sodium_malloc(32U);
     uint8_t *esk_plain = sodium_malloc(33U);
     if (!s2k_key || !session_key || !esk_plain) {
-        cpass_secret_free(s2k_key);
-        cpass_secret_free(session_key);
-        cpass_secret_free(esk_plain);
+        lockfast_secret_free(s2k_key);
+        lockfast_secret_free(session_key);
+        lockfast_secret_free(esk_plain);
         pgp_set_err(err_buf, err_cap, "Out of locked memory.");
         return false;
     }
 
     if (!pgp_s2k_iterated_sha256((const uint8_t *)passphrase, pass_len, salt, count_bytes, s2k_key)) {
-        cpass_secret_free(s2k_key);
-        cpass_secret_free(session_key);
-        cpass_secret_free(esk_plain);
+        lockfast_secret_free(s2k_key);
+        lockfast_secret_free(session_key);
+        lockfast_secret_free(esk_plain);
         pgp_set_err(err_buf, err_cap, "Failed to derive OpenPGP S2K key.");
         return false;
     }
@@ -843,11 +843,11 @@ bool pgp_sym_encrypt_armored(const uint8_t *pt,
     skesk[14] = s2k_count_byte;
 
     bool esk_ok = bw_aes256_cfb_encrypt(s2k_key, zero_iv, esk_plain, 33U, skesk + 15U);
-    cpass_secret_free(s2k_key);
-    cpass_secret_free(esk_plain);
+    lockfast_secret_free(s2k_key);
+    lockfast_secret_free(esk_plain);
     crypto_wipe(salt, sizeof(salt));
     if (!esk_ok) {
-        cpass_secret_free(session_key);
+        lockfast_secret_free(session_key);
         pgp_set_err(err_buf, err_cap, "Failed to encrypt OpenPGP session key.");
         return false;
     }
@@ -866,9 +866,9 @@ bool pgp_sym_encrypt_armored(const uint8_t *pt,
     uint8_t *dec_plain = sodium_malloc(dec_len);
     uint8_t *bin_msg = malloc(sizeof(skesk) + seipd_hdr_len + seipd_body_len);
     if (!dec_plain || !bin_msg) {
-        cpass_secret_free(dec_plain);
+        lockfast_secret_free(dec_plain);
         free(bin_msg);
-        cpass_secret_free(session_key);
+        lockfast_secret_free(session_key);
         pgp_set_err(err_buf, err_cap, "Out of memory building OpenPGP SEIPD packet.");
         return false;
     }
@@ -902,8 +902,8 @@ bool pgp_sym_encrypt_armored(const uint8_t *pt,
     bool cfb_ok = bw_aes256_cfb_encrypt(session_key, zero_iv, dec_plain, dec_len, bin_msg + bpos);
     bpos += dec_len;
 
-    cpass_secret_free(dec_plain);
-    cpass_secret_free(session_key);
+    lockfast_secret_free(dec_plain);
+    lockfast_secret_free(session_key);
     crypto_wipe(skesk, sizeof(skesk));
 
     bool arm_ok = false;
@@ -936,19 +936,19 @@ static bool extract_literal_from_inner(const uint8_t *inner,
         uint8_t *body = NULL;
         size_t body_len = 0U;
         if (!pgp_read_packet_locked(cur, cur_len, &pos, &tag, &body, &body_len, err_buf, err_cap)) {
-            cpass_secret_free(decomp);
+            lockfast_secret_free(decomp);
             return false;
         }
 
         if (tag == PGP_TAG_MARKER) {
-            cpass_secret_free(body);
+            lockfast_secret_free(body);
             continue;
         }
 
         if (tag == PGP_TAG_COMPRESSED) {
             if (decomp != NULL || pos != cur_len || body_len < 1U) {
-                cpass_secret_free(body);
-                cpass_secret_free(decomp);
+                lockfast_secret_free(body);
+                lockfast_secret_free(decomp);
                 pgp_set_err(err_buf, err_cap, "Invalid nested or empty OpenPGP compressed packet.");
                 return false;
             }
@@ -959,7 +959,7 @@ static bool extract_literal_from_inner(const uint8_t *inner,
             if (algo == 0U) {
                 decomp = sodium_malloc((clen > 0U) ? clen : 1U);
                 if (!decomp) {
-                    cpass_secret_free(body);
+                    lockfast_secret_free(body);
                     pgp_set_err(err_buf, err_cap, "Out of locked memory.");
                     return false;
                 }
@@ -975,7 +975,7 @@ static bool extract_literal_from_inner(const uint8_t *inner,
                                      &decomp_len,
                                      err_buf,
                                      err_cap)) {
-                    cpass_secret_free(body);
+                    lockfast_secret_free(body);
                     return false;
                 }
             } else if (algo == 2U) {
@@ -983,7 +983,7 @@ static bool extract_literal_from_inner(const uint8_t *inner,
                     (cdata[0] & 0x0FU) != 8U ||
                     ((((uint32_t)cdata[0] << 8) | (uint32_t)cdata[1]) % 31U) != 0U ||
                     (cdata[1] & 0x20U) != 0U) {
-                    cpass_secret_free(body);
+                    lockfast_secret_free(body);
                     pgp_set_err(err_buf, err_cap, "Invalid ZLIB header in OpenPGP compressed packet.");
                     return false;
                 }
@@ -995,22 +995,22 @@ static bool extract_literal_from_inner(const uint8_t *inner,
                                      &decomp_len,
                                      err_buf,
                                      err_cap)) {
-                    cpass_secret_free(body);
+                    lockfast_secret_free(body);
                     return false;
                 }
                 if (adler32_calc(decomp, decomp_len) != expected_adler) {
-                    cpass_secret_free(body);
-                    cpass_secret_free(decomp);
+                    lockfast_secret_free(body);
+                    lockfast_secret_free(decomp);
                     pgp_set_err(err_buf, err_cap, "OpenPGP ZLIB Adler-32 checksum mismatch.");
                     return false;
                 }
             } else {
-                cpass_secret_free(body);
+                lockfast_secret_free(body);
                 pgp_set_err(err_buf, err_cap, "Unsupported OpenPGP compression algorithm %u.", (unsigned)algo);
                 return false;
             }
 
-            cpass_secret_free(body);
+            lockfast_secret_free(body);
             cur = decomp;
             cur_len = decomp_len;
             pos = 0U;
@@ -1019,8 +1019,8 @@ static bool extract_literal_from_inner(const uint8_t *inner,
 
         if (tag == PGP_TAG_LITERAL) {
             if (pos != cur_len || body_len < 6U) {
-                cpass_secret_free(body);
-                cpass_secret_free(decomp);
+                lockfast_secret_free(body);
+                lockfast_secret_free(decomp);
                 pgp_set_err(err_buf, err_cap, "Invalid OpenPGP Literal Data packet.");
                 return false;
             }
@@ -1028,24 +1028,24 @@ static bool extract_literal_from_inner(const uint8_t *inner,
             uint8_t namelen = body[1];
             if ((fmt != 'b' && fmt != 't' && fmt != 'u') ||
                 (size_t)namelen > body_len - 6U) {
-                cpass_secret_free(body);
-                cpass_secret_free(decomp);
+                lockfast_secret_free(body);
+                lockfast_secret_free(decomp);
                 pgp_set_err(err_buf, err_cap, "Malformed OpenPGP Literal Data metadata.");
                 return false;
             }
             size_t data_off = 2U + (size_t)namelen + 4U;
             size_t pt_len = body_len - data_off;
             if (pt_len > PGP_MAX_PLAINTEXT_LEN) {
-                cpass_secret_free(body);
-                cpass_secret_free(decomp);
+                lockfast_secret_free(body);
+                lockfast_secret_free(decomp);
                 pgp_set_err(err_buf, err_cap, "OpenPGP plaintext exceeds 32 MiB limit.");
                 return false;
             }
 
             uint8_t *pt = sodium_malloc(pt_len + 1U);
             if (!pt) {
-                cpass_secret_free(body);
-                cpass_secret_free(decomp);
+                lockfast_secret_free(body);
+                lockfast_secret_free(decomp);
                 pgp_set_err(err_buf, err_cap, "Out of locked memory.");
                 return false;
             }
@@ -1054,20 +1054,20 @@ static bool extract_literal_from_inner(const uint8_t *inner,
             }
             pt[pt_len] = '\0';
 
-            cpass_secret_free(body);
-            cpass_secret_free(decomp);
+            lockfast_secret_free(body);
+            lockfast_secret_free(decomp);
             *out_pt = pt;
             *out_pt_len = pt_len;
             return true;
         }
 
-        cpass_secret_free(body);
-        cpass_secret_free(decomp);
+        lockfast_secret_free(body);
+        lockfast_secret_free(decomp);
         pgp_set_err(err_buf, err_cap, "Unexpected inner OpenPGP packet tag %u.", (unsigned)tag);
         return false;
     }
 
-    cpass_secret_free(decomp);
+    lockfast_secret_free(decomp);
     pgp_set_err(err_buf, err_cap, "Missing OpenPGP Literal Data packet.");
     return false;
 }
@@ -1114,12 +1114,12 @@ bool pgp_sym_decrypt_locked_ex(const uint8_t *msg,
 
     while (pos < bin_len) {
         if (!pgp_read_packet_locked(bin, bin_len, &pos, &tag, &pkt, &pkt_len, err_buf, err_cap)) {
-            cpass_secret_free(session_key);
+            lockfast_secret_free(session_key);
             free(armor_bin);
             return false;
         }
         if (tag == PGP_TAG_MARKER) {
-            cpass_secret_free(pkt);
+            lockfast_secret_free(pkt);
             pkt = NULL;
             continue;
         }
@@ -1127,16 +1127,16 @@ bool pgp_sym_decrypt_locked_ex(const uint8_t *msg,
             got_skesk = true;
             break;
         }
-        cpass_secret_free(pkt);
-        cpass_secret_free(session_key);
+        lockfast_secret_free(pkt);
+        lockfast_secret_free(session_key);
         free(armor_bin);
         pgp_set_err(err_buf, err_cap, "Expected OpenPGP Tag 3 SKESK packet.");
         return false;
     }
 
     if (!got_skesk || !pkt) {
-        cpass_secret_free(pkt);
-        cpass_secret_free(session_key);
+        lockfast_secret_free(pkt);
+        lockfast_secret_free(session_key);
         free(armor_bin);
         pgp_set_err(err_buf, err_cap, "Missing OpenPGP Tag 3 SKESK packet.");
         return false;
@@ -1147,8 +1147,8 @@ bool pgp_sym_decrypt_locked_ex(const uint8_t *msg,
         pkt[1] != PGP_CIPHER_AES256 ||
         pkt[2] != PGP_S2K_ITER_SALT ||
         pkt[3] != PGP_HASH_SHA256) {
-        cpass_secret_free(pkt);
-        cpass_secret_free(session_key);
+        lockfast_secret_free(pkt);
+        lockfast_secret_free(session_key);
         free(armor_bin);
         pgp_set_err(err_buf, err_cap, "Unsupported OpenPGP SKESK version, cipher, or S2K parameters.");
         return false;
@@ -1156,8 +1156,8 @@ bool pgp_sym_decrypt_locked_ex(const uint8_t *msg,
 
     uint32_t s2k_count = pgp_s2k_decode_count(pkt[12]);
     if (s2k_count > max_s2k_bytes) {
-        cpass_secret_free(pkt);
-        cpass_secret_free(session_key);
+        lockfast_secret_free(pkt);
+        lockfast_secret_free(session_key);
         free(armor_bin);
         pgp_set_err(err_buf, err_cap, "OpenPGP S2K iteration count exceeds allowed limit.");
         return false;
@@ -1166,9 +1166,9 @@ bool pgp_sym_decrypt_locked_ex(const uint8_t *msg,
     uint8_t *s2k_key = sodium_malloc(32U);
     if (!s2k_key ||
         !pgp_s2k_iterated_sha256((const uint8_t *)passphrase, pass_len, pkt + 4U, s2k_count, s2k_key)) {
-        cpass_secret_free(s2k_key);
-        cpass_secret_free(pkt);
-        cpass_secret_free(session_key);
+        lockfast_secret_free(s2k_key);
+        lockfast_secret_free(pkt);
+        lockfast_secret_free(session_key);
         free(armor_bin);
         pgp_set_err(err_buf, err_cap, "Failed to derive OpenPGP S2K key.");
         return false;
@@ -1180,10 +1180,10 @@ bool pgp_sym_decrypt_locked_ex(const uint8_t *msg,
     if (pkt_len == 46U) {
         uint8_t *esk_plain = sodium_malloc(33U);
         if (!esk_plain || !bw_aes256_cfb_decrypt(s2k_key, zero_iv, pkt + 13U, 33U, esk_plain)) {
-            cpass_secret_free(esk_plain);
-            cpass_secret_free(s2k_key);
-            cpass_secret_free(pkt);
-            cpass_secret_free(session_key);
+            lockfast_secret_free(esk_plain);
+            lockfast_secret_free(s2k_key);
+            lockfast_secret_free(pkt);
+            lockfast_secret_free(session_key);
             free(armor_bin);
             pgp_set_err(err_buf, err_cap, "Failed to decrypt OpenPGP encrypted session key.");
             return false;
@@ -1192,11 +1192,11 @@ bool pgp_sym_decrypt_locked_ex(const uint8_t *msg,
         if (alg_ok) {
             memcpy(session_key, esk_plain + 1U, 32U);
         }
-        cpass_secret_free(esk_plain);
+        lockfast_secret_free(esk_plain);
         if (!alg_ok) {
-            cpass_secret_free(s2k_key);
-            cpass_secret_free(pkt);
-            cpass_secret_free(session_key);
+            lockfast_secret_free(s2k_key);
+            lockfast_secret_free(pkt);
+            lockfast_secret_free(session_key);
             free(armor_bin);
             pgp_set_err(err_buf, err_cap, "Wrong passphrase or corrupted OpenPGP session key.");
             return false;
@@ -1204,20 +1204,20 @@ bool pgp_sym_decrypt_locked_ex(const uint8_t *msg,
     } else {
         memcpy(session_key, s2k_key, 32U);
     }
-    cpass_secret_free(s2k_key);
-    cpass_secret_free(pkt);
+    lockfast_secret_free(s2k_key);
+    lockfast_secret_free(pkt);
     pkt = NULL;
 
     /* Next packet must be Tag 18 SEIPD v1 */
     bool got_seipd = false;
     while (pos < bin_len) {
         if (!pgp_read_packet_locked(bin, bin_len, &pos, &tag, &pkt, &pkt_len, err_buf, err_cap)) {
-            cpass_secret_free(session_key);
+            lockfast_secret_free(session_key);
             free(armor_bin);
             return false;
         }
         if (tag == PGP_TAG_MARKER) {
-            cpass_secret_free(pkt);
+            lockfast_secret_free(pkt);
             pkt = NULL;
             continue;
         }
@@ -1225,8 +1225,8 @@ bool pgp_sym_decrypt_locked_ex(const uint8_t *msg,
             got_seipd = true;
             break;
         }
-        cpass_secret_free(pkt);
-        cpass_secret_free(session_key);
+        lockfast_secret_free(pkt);
+        lockfast_secret_free(session_key);
         free(armor_bin);
         pgp_set_err(err_buf, err_cap, "Expected OpenPGP Tag 18 SEIPD packet.");
         return false;
@@ -1236,8 +1236,8 @@ bool pgp_sym_decrypt_locked_ex(const uint8_t *msg,
     armor_bin = NULL;
 
     if (!got_seipd || !pkt || pos != bin_len || pkt_len < 1U + 18U + 22U || pkt[0] != 1U) {
-        cpass_secret_free(pkt);
-        cpass_secret_free(session_key);
+        lockfast_secret_free(pkt);
+        lockfast_secret_free(session_key);
         pgp_set_err(err_buf, err_cap, "Invalid or truncated OpenPGP Tag 18 SEIPD v1 packet.");
         return false;
     }
@@ -1245,17 +1245,17 @@ bool pgp_sym_decrypt_locked_ex(const uint8_t *msg,
     size_t dec_len = pkt_len - 1U;
     uint8_t *dec = sodium_malloc(dec_len);
     if (!dec) {
-        cpass_secret_free(pkt);
-        cpass_secret_free(session_key);
+        lockfast_secret_free(pkt);
+        lockfast_secret_free(session_key);
         pgp_set_err(err_buf, err_cap, "Out of locked memory.");
         return false;
     }
 
     bool dec_ok = bw_aes256_cfb_decrypt(session_key, zero_iv, pkt + 1U, dec_len, dec);
-    cpass_secret_free(pkt);
-    cpass_secret_free(session_key);
+    lockfast_secret_free(pkt);
+    lockfast_secret_free(session_key);
     if (!dec_ok) {
-        cpass_secret_free(dec);
+        lockfast_secret_free(dec);
         pgp_set_err(err_buf, err_cap, "OpenPGP SEIPD decryption failed.");
         return false;
     }
@@ -1269,7 +1269,7 @@ bool pgp_sym_decrypt_locked_ex(const uint8_t *msg,
     crypto_wipe(mdc_sha1, sizeof(mdc_sha1));
 
     if (!qc_ok || !mdc_hdr_ok || !mdc_cmp_ok) {
-        cpass_secret_free(dec);
+        lockfast_secret_free(dec);
         pgp_set_err(err_buf, err_cap, "Wrong passphrase or OpenPGP MDC integrity check failed.");
         return false;
     }
@@ -1280,7 +1280,7 @@ bool pgp_sym_decrypt_locked_ex(const uint8_t *msg,
                                              out_pt_len,
                                              err_buf,
                                              err_cap);
-    cpass_secret_free(dec);
+    lockfast_secret_free(dec);
     return lit_ok;
 }
 

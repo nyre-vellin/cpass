@@ -704,7 +704,7 @@ static bool bw_parse_fido2_array(JsonParser *p, size_t depth, BwItemBuf *item) {
         break;
     }
 
-    cpass_secret_free(tmp_pk);
+    lockfast_secret_free(tmp_pk);
     return ok;
 }
 
@@ -1262,7 +1262,7 @@ static bool bw_append_entry(VaultEntry **entries,
         if (*entries && *count > 0) {
             memcpy(next, *entries, (*count) * sizeof(VaultEntry));
         }
-        cpass_secret_free(*entries);
+        lockfast_secret_free(*entries);
         *entries = next;
         *cap = new_cap;
     }
@@ -1385,8 +1385,8 @@ bool transfer_import_bitwarden_json_buf(sqlite3 *db,
     BwItemBuf *item = sodium_malloc(sizeof(*item));
     VaultEntry *scratch_entry = sodium_malloc(sizeof(*scratch_entry));
     if (!item || !scratch_entry) {
-        cpass_secret_free(item);
-        cpass_secret_free(scratch_entry);
+        lockfast_secret_free(item);
+        lockfast_secret_free(scratch_entry);
         transfer_int_set_err(err_buf, err_cap, "Out of locked memory.");
         return false;
     }
@@ -1536,10 +1536,10 @@ bool transfer_import_bitwarden_json_buf(sqlite3 *db,
         }
     }
 
-    cpass_secret_free(item->creds);
+    lockfast_secret_free(item->creds);
     item->creds = NULL;
-    cpass_secret_free(item);
-    cpass_secret_free(scratch_entry);
+    lockfast_secret_free(item);
+    lockfast_secret_free(scratch_entry);
 
     if (ok) {
         if (entry_count == 0) {
@@ -1564,7 +1564,7 @@ bool transfer_import_bitwarden_json_buf(sqlite3 *db,
     bw_links_free(links, link_count);
     bw_id_name_map_free(&folders_map);
     bw_id_name_map_free(&colls_map);
-    cpass_secret_free(entries);
+    lockfast_secret_free(entries);
     return ok;
 }
 
@@ -1588,7 +1588,7 @@ bool transfer_import_bitwarden_json(sqlite3 *db,
     }
 
     bool ok = transfer_import_bitwarden_json_buf(db, dek, raw, raw_len, out_stats, err_buf, err_cap);
-    cpass_secret_free(raw);
+    lockfast_secret_free(raw);
     return ok;
 }
 
@@ -1610,7 +1610,7 @@ static bool jw_init_locked(JsonWriter *w) {
 
 static void jw_free_locked(JsonWriter *w) {
     if (w && w->buf) {
-        cpass_secret_free(w->buf);
+        lockfast_secret_free(w->buf);
         w->buf = NULL;
     }
     if (w) {
@@ -1659,7 +1659,7 @@ static bool jw_reserve(JsonWriter *w, size_t extra) {
         memcpy(next, w->buf, w->len);
     }
     next[w->len] = '\0';
-    cpass_secret_free(w->buf);
+    lockfast_secret_free(w->buf);
     w->buf = next;
     w->cap = new_cap;
     return true;
@@ -2024,7 +2024,7 @@ static bool serialize_bitwarden_json_locked(sqlite3 *db,
     VaultEntry *entry = sodium_malloc(sizeof(*entry));
     JsonWriter w;
     if (!entry || !jw_init_locked(&w)) {
-        cpass_secret_free(entry);
+        lockfast_secret_free(entry);
         jw_free_locked(&w);
         if (list) {
             crypto_wipe(list, count * sizeof(VaultSummary));
@@ -2119,7 +2119,7 @@ static bool serialize_bitwarden_json_locked(sqlite3 *db,
 
     bw_uuid_map_free(&folders_map);
     bw_uuid_map_free(&colls_map);
-    cpass_secret_free(entry);
+    lockfast_secret_free(entry);
     if (list) {
         crypto_wipe(list, count * sizeof(VaultSummary));
         free(list);
@@ -2189,7 +2189,7 @@ static bool export_bitwarden_json_common(sqlite3 *db,
                                           "Failed writing Bitwarden JSON output",
                                           err_buf,
                                           err_cap);
-    cpass_secret_free(json_buf);
+    lockfast_secret_free(json_buf);
 
     if (!wr_ok) {
         return false;
@@ -2342,7 +2342,7 @@ BwJsonKind transfer_probe_bitwarden_json_file(const char *in_path,
         return BW_JSON_INVALID;
     }
     BwJsonKind kind = probe_bitwarden_json_buf(raw, raw_len, err_buf, err_cap);
-    cpass_secret_free(raw);
+    lockfast_secret_free(raw);
     return kind;
 }
 
@@ -2642,7 +2642,7 @@ bool transfer_import_bitwarden_json_encrypted_buf(sqlite3 *db,
         transfer_int_set_err(err_buf, err_cap, "Wrong Bitwarden backup password (key validation failed).");
         goto cleanup;
     }
-    cpass_secret_free(val_pt);
+    lockfast_secret_free(val_pt);
 
     if (!bw_encstring_decrypt(enc_key,
                               mac_key,
@@ -2654,9 +2654,9 @@ bool transfer_import_bitwarden_json_encrypted_buf(sqlite3 *db,
         goto cleanup;
     }
 
-    cpass_secret_free(enc_key);
+    lockfast_secret_free(enc_key);
     enc_key = NULL;
-    cpass_secret_free(mac_key);
+    lockfast_secret_free(mac_key);
     mac_key = NULL;
     crypto_wipe(salt_str, sizeof(salt_str));
     crypto_wipe(enc_validation, sizeof(enc_validation));
@@ -2667,9 +2667,9 @@ bool transfer_import_bitwarden_json_encrypted_buf(sqlite3 *db,
     ok = transfer_import_bitwarden_json_buf(db, dek, pt_json, pt_json_len, out_stats, err_buf, err_cap);
 
 cleanup:
-    cpass_secret_free(pt_json);
-    cpass_secret_free(enc_key);
-    cpass_secret_free(mac_key);
+    lockfast_secret_free(pt_json);
+    lockfast_secret_free(enc_key);
+    lockfast_secret_free(mac_key);
     crypto_wipe(salt_str, sizeof(salt_str));
     crypto_wipe(enc_validation, sizeof(enc_validation));
     if (enc_data) {
@@ -2707,7 +2707,7 @@ bool transfer_import_bitwarden_json_encrypted(sqlite3 *db,
                                                          out_stats,
                                                          err_buf,
                                                          err_cap);
-    cpass_secret_free(raw);
+    lockfast_secret_free(raw);
     return ok;
 }
 
@@ -2745,9 +2745,9 @@ static bool export_bitwarden_json_encrypted_common(sqlite3 *db,
     uint8_t *enc_key = sodium_malloc(BW_KEY_LEN);
     uint8_t *mac_key = sodium_malloc(BW_KEY_LEN);
     if (!salt_ok || !enc_key || !mac_key) {
-        cpass_secret_free(enc_key);
-        cpass_secret_free(mac_key);
-        cpass_secret_free(pt_json);
+        lockfast_secret_free(enc_key);
+        lockfast_secret_free(mac_key);
+        lockfast_secret_free(pt_json);
         crypto_wipe(salt_b64, sizeof(salt_b64));
         transfer_int_set_err(err_buf, err_cap, "Out of locked memory.");
         return false;
@@ -2787,9 +2787,9 @@ static bool export_bitwarden_json_encrypted_common(sqlite3 *db,
                                        &enc_data_len);
 
     crypto_wipe(val_uuid, sizeof(val_uuid));
-    cpass_secret_free(pt_json);
-    cpass_secret_free(enc_key);
-    cpass_secret_free(mac_key);
+    lockfast_secret_free(pt_json);
+    lockfast_secret_free(enc_key);
+    lockfast_secret_free(mac_key);
 
     if (!enc_ok) {
         crypto_wipe(salt_b64, sizeof(salt_b64));
@@ -3003,7 +3003,7 @@ bool transfer_int_push_passkey_locked(VaultPasskey **creds,
         if (*creds && *count > 0) {
             memcpy(next, *creds, (*count) * sizeof(VaultPasskey));
         }
-        cpass_secret_free(*creds);
+        lockfast_secret_free(*creds);
         *creds = next;
         *cap = new_cap;
     }

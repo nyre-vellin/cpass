@@ -270,7 +270,7 @@ JsonExportFormat transfer_probe_json_file(const char *in_path,
         return JSON_FMT_UNKNOWN;
     }
     JsonExportFormat fmt = probe_json_buf(raw, raw_len, err_buf, err_cap);
-    cpass_secret_free(raw);
+    lockfast_secret_free(raw);
     return fmt;
 }
 
@@ -587,7 +587,7 @@ static bool proton_parse_passkeys_array(TransferJsonParser *p, size_t depth, Pro
         break;
     }
 
-    cpass_secret_free(tmp_pk);
+    lockfast_secret_free(tmp_pk);
     return ok;
 }
 
@@ -1081,8 +1081,8 @@ bool transfer_import_proton_json_buf(sqlite3 *db,
     ProtonItemBuf *item = sodium_malloc(sizeof(*item));
     VaultEntry *scratch_entry = sodium_malloc(sizeof(*scratch_entry));
     if (!item || !scratch_entry) {
-        cpass_secret_free(item);
-        cpass_secret_free(scratch_entry);
+        lockfast_secret_free(item);
+        lockfast_secret_free(scratch_entry);
         transfer_int_set_err(err_buf, err_cap, "Out of locked memory.");
         return false;
     }
@@ -1193,10 +1193,10 @@ bool transfer_import_proton_json_buf(sqlite3 *db,
         }
     }
 
-    cpass_secret_free(item->creds);
+    lockfast_secret_free(item->creds);
     item->creds = NULL;
-    cpass_secret_free(item);
-    cpass_secret_free(scratch_entry);
+    lockfast_secret_free(item);
+    lockfast_secret_free(scratch_entry);
 
     if (ok) {
         if (entry_count == 0U) {
@@ -1217,7 +1217,7 @@ bool transfer_import_proton_json_buf(sqlite3 *db,
         }
     }
 
-    cpass_secret_free(entries);
+    lockfast_secret_free(entries);
     return ok;
 }
 
@@ -1249,7 +1249,7 @@ bool transfer_import_proton_json(sqlite3 *db,
     }
 
     bool ok = transfer_import_proton_json_buf(db, dek, raw, raw_len, out_stats, err_buf, err_cap);
-    cpass_secret_free(raw);
+    lockfast_secret_free(raw);
     return ok;
 }
 
@@ -1289,7 +1289,7 @@ bool transfer_import_proton_zip_buf(sqlite3 *db,
                                               out_stats,
                                               err_buf,
                                               err_cap);
-    cpass_secret_free(json_buf);
+    lockfast_secret_free(json_buf);
     return ok;
 }
 
@@ -1321,7 +1321,7 @@ bool transfer_import_proton_zip(sqlite3 *db,
     }
 
     bool ok = transfer_import_proton_zip_buf(db, dek, raw, raw_len, out_stats, err_buf, err_cap);
-    cpass_secret_free(raw);
+    lockfast_secret_free(raw);
     return ok;
 }
 
@@ -1393,12 +1393,12 @@ static bool jw_write_proton_passkeys(TransferJsonWriter *w,
               transfer_int_jw_str(w, "                \"creationData\": {\n") &&
               transfer_int_jw_str(w, "                  \"osName\": \"Linux\",\n") &&
               transfer_int_jw_str(w, "                  \"osVersion\": \"\",\n") &&
-              transfer_int_jw_str(w, "                  \"deviceName\": \"cpass\",\n") &&
-              transfer_int_jw_str(w, "                  \"appVersion\": \"cpass@2.5.0\"\n") &&
+              transfer_int_jw_str(w, "                  \"deviceName\": \"lockfast\",\n") &&
+              transfer_int_jw_str(w, "                  \"appVersion\": \"lockfast@2.5.0\"\n") &&
               transfer_int_jw_str(w, "                }\n") &&
               transfer_int_jw_str(w, "              }\n            ]");
 
-    cpass_secret_free(content_b64);
+    lockfast_secret_free(content_b64);
     crypto_wipe(key_id, sizeof(key_id));
     crypto_wipe(cred_b64, sizeof(cred_b64));
     crypto_wipe(uh_b64, sizeof(uh_b64));
@@ -1511,7 +1511,7 @@ static bool serialize_proton_json_locked(sqlite3 *db,
     VaultEntry *entry = sodium_malloc(sizeof(*entry));
     TransferJsonWriter w;
     if (!entry || !transfer_int_jw_init_locked(&w)) {
-        cpass_secret_free(entry);
+        lockfast_secret_free(entry);
         transfer_int_jw_free_locked(&w);
         if (list) {
             crypto_wipe(list, count * sizeof(VaultSummary));
@@ -1564,7 +1564,7 @@ static bool serialize_proton_json_locked(sqlite3 *db,
         }
     }
 
-    cpass_secret_free(entry);
+    lockfast_secret_free(entry);
     if (list) {
         crypto_wipe(list, count * sizeof(VaultSummary));
         free(list);
@@ -1610,7 +1610,7 @@ bool transfer_export_proton_json(sqlite3 *db,
                                                        "Failed writing Proton Pass JSON output",
                                                        err_buf,
                                                        err_cap);
-    cpass_secret_free(json_buf);
+    lockfast_secret_free(json_buf);
 
     if (!wr_ok) {
         return false;
@@ -1648,7 +1648,7 @@ bool transfer_export_proton_zip(sqlite3 *db,
                                              json_len,
                                              err_buf,
                                              err_cap);
-    cpass_secret_free(json_buf);
+    lockfast_secret_free(json_buf);
 
     if (!wr_ok) {
         return false;
@@ -1691,7 +1691,7 @@ ProtonZipKind transfer_probe_proton_zip_file(const char *in_path,
                              "ZIP archive does not contain Proton Pass data.pgp or data.json.");
     }
 
-    cpass_secret_free(raw);
+    lockfast_secret_free(raw);
     return kind;
 }
 
@@ -1733,7 +1733,7 @@ bool transfer_import_proton_pgp_buf(sqlite3 *db,
                                               out_stats,
                                               err_buf,
                                               err_cap);
-    cpass_secret_free(json_buf);
+    lockfast_secret_free(json_buf);
     return ok;
 }
 
@@ -1784,7 +1784,7 @@ static bool import_proton_pgp_file_common(sqlite3 *db,
                                                    out_stats,
                                                    err_buf,
                                                    err_cap);
-    cpass_secret_free(raw);
+    lockfast_secret_free(raw);
     return ok;
 }
 
@@ -1843,7 +1843,7 @@ bool transfer_import_proton_pgp_zip_buf(sqlite3 *db,
                                              out_stats,
                                              err_buf,
                                              err_cap);
-    cpass_secret_free(pgp_buf);
+    lockfast_secret_free(pgp_buf);
     return ok;
 }
 
@@ -1897,7 +1897,7 @@ static bool serialize_proton_pgp_armored(sqlite3 *db,
                                       out_armored_len,
                                       err_buf,
                                       err_cap);
-    cpass_secret_free(json_buf);
+    lockfast_secret_free(json_buf);
     if (!ok) {
         return false;
     }

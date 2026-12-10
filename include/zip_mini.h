@@ -13,7 +13,7 @@ uint32_t zip_crc32(const uint8_t *data, size_t len);
 /*
  * Pure-C11 RFC 1951 raw DEFLATE inflate (block types 0, 1, 2).
  * Allocates NUL-terminated *out_buf via sodium_malloc() capped at max_out_len
- * (must be <= ZIP_MINI_MAX_OUT_LEN). Caller frees *out_buf with cpass_secret_free().
+ * (must be <= ZIP_MINI_MAX_OUT_LEN). Caller frees *out_buf with lockfast_secret_free().
  */
 bool zip_inflate_raw(const uint8_t *src,
                      size_t src_len,
@@ -37,7 +37,7 @@ bool zip_has_entry(const uint8_t *zip_buf,
  * /data.pgp|data.pgp when matching Proton Pass archives) from a ZIP archive in
  * memory (STORE or DEFLATE).
  * Allocates NUL-terminated *out_buf via sodium_malloc().
- * Caller frees *out_buf with cpass_secret_free().
+ * Caller frees *out_buf with lockfast_secret_free().
  */
 bool zip_extract_file_locked(const uint8_t *zip_buf,
                              size_t zip_len,

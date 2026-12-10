@@ -89,7 +89,7 @@ static void print_usage(const char *prog) {
            AGENT_MAX_TIMEOUT_SEC, AGENT_DEFAULT_MAX_TTL_SEC);
     printf("  -f, --foreground       Run in foreground (default)\n");
     printf("  -d, --daemon           Fork into background after socket is listening\n");
-    printf("  --no-sandbox           Disable Linux Landlock sandbox (or set CPASS_NO_SANDBOX=1)\n");
+    printf("  --no-sandbox           Disable Linux Landlock sandbox (or set LOCKFAST_NO_SANDBOX=1)\n");
     printf("  -V, --version          Show version information and exit\n");
     printf("  -h, --help             Show this help message and exit\n");
 }
@@ -108,7 +108,7 @@ static bool parse_args(int argc, char **argv, AgentOptions *out) {
     out->cmd = CMD_SERVE;
     out->idle_timeout_sec = AGENT_DEFAULT_IDLE_SEC;
     out->max_ttl_sec = AGENT_DEFAULT_MAX_TTL_SEC;
-    out->no_sandbox = cpass_sandbox_disabled_by_env();
+    out->no_sandbox = lockfast_sandbox_disabled_by_env();
 
     bool seen_fg = false;
     bool seen_daemon = false;
@@ -554,7 +554,7 @@ static int acquire_agent_lock(const char *sock_path) {
 
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
         if (errno == EWOULDBLOCK || errno == EAGAIN) {
-            fprintf(stderr, "cpass-agent is already running.\n");
+            fprintf(stderr, "lockfast-agent is already running.\n");
         } else {
             fprintf(stderr, "Fatal: flock failed on '%s': %s\n", lock_path, strerror(errno));
         }
@@ -611,26 +611,26 @@ static int run_control_cmd(AgentCmd cmd, const char *sock_path) {
     if (cmd == CMD_STATUS) {
         AgentStatusInfo info;
         if (!agent_ping(sock_path, &info)) {
-            fprintf(stderr, "cpass-agent is not running on '%s'.\n", sock_path);
+            fprintf(stderr, "lockfast-agent is not running on '%s'.\n", sock_path);
             return 1;
         }
-        printf("cpass-agent running (PID %u): cached_vaults=%u idle_timeout=%us max_ttl=%us\n",
+        printf("lockfast-agent running (PID %u): cached_vaults=%u idle_timeout=%us max_ttl=%us\n",
                info.daemon_pid, info.cached_count, info.idle_timeout_sec, info.max_ttl_sec);
         return 0;
     }
     if (cmd == CMD_LOCK) {
         if (!agent_lock_all(sock_path)) {
-            fprintf(stderr, "Failed to lock cpass-agent on '%s'.\n", sock_path);
+            fprintf(stderr, "Failed to lock lockfast-agent on '%s'.\n", sock_path);
             return 1;
         }
         printf("All cached vault keys wiped.\n");
         return 0;
     }
     if (!agent_shutdown(sock_path)) {
-        fprintf(stderr, "Failed to stop cpass-agent on '%s'.\n", sock_path);
+        fprintf(stderr, "Failed to stop lockfast-agent on '%s'.\n", sock_path);
         return 1;
     }
-    printf("cpass-agent stopped.\n");
+    printf("lockfast-agent stopped.\n");
     return 0;
 }
 
@@ -649,25 +649,25 @@ static void redirect_stdio_devnull(void) {
 int main(int argc, char **argv) {
     AgentOptions opts;
     if (!parse_args(argc, argv, &opts)) {
-        print_usage(argc > 0 ? argv[0] : "cpass-agent");
+        print_usage(argc > 0 ? argv[0] : "lockfast-agent");
         return 1;
     }
     if (opts.show_help) {
-        print_usage(argc > 0 ? argv[0] : "cpass-agent");
+        print_usage(argc > 0 ? argv[0] : "lockfast-agent");
         return 0;
     }
     if (opts.show_version) {
-        printf("cpass-agent %s\n", CPASS_VERSION);
+        printf("lockfast-agent %s\n", LOCKFAST_VERSION);
         return 0;
     }
 
-    if (!cpass_harden_process(false)) {
+    if (!lockfast_harden_process(false)) {
         fprintf(stderr, "Fatal: failed to apply process security hardening.\n");
         return 1;
     }
     if (!crypto_init()) {
         fprintf(stderr, "Fatal: failed to initialize libsodium.\n");
-        cpass_signals_cleanup();
+        lockfast_signals_cleanup();
         return 1;
     }
 
@@ -677,7 +677,7 @@ int main(int argc, char **argv) {
         if (!agent_default_socket_path(default_sock, sizeof(default_sock))) {
             fprintf(stderr,
                     "Fatal: cannot determine socket path (ensure XDG_RUNTIME_DIR is set or pass --socket).\n");
-            cpass_signals_cleanup();
+            lockfast_signals_cleanup();
             return 1;
         }
         sock_path = default_sock;
@@ -685,26 +685,26 @@ int main(int argc, char **argv) {
 
     if (opts.cmd != CMD_SERVE) {
         int rc = run_control_cmd(opts.cmd, sock_path);
-        cpass_signals_cleanup();
+        lockfast_signals_cleanup();
         return rc;
     }
 
     if (!agent_validate_socket_dir(sock_path, true)) {
         fprintf(stderr, "Fatal: invalid or insecure socket directory for '%s'.\n", sock_path);
-        cpass_signals_cleanup();
+        lockfast_signals_cleanup();
         return 1;
     }
 
     int lock_fd = acquire_agent_lock(sock_path);
     if (lock_fd < 0) {
-        cpass_signals_cleanup();
+        lockfast_signals_cleanup();
         return 1;
     }
 
     int listen_fd = bind_agent_socket(sock_path);
     if (listen_fd < 0) {
         close(lock_fd);
-        cpass_signals_cleanup();
+        lockfast_signals_cleanup();
         return 1;
     }
 
@@ -715,13 +715,13 @@ int main(int argc, char **argv) {
             close(listen_fd);
             (void)unlink(sock_path);
             close(lock_fd);
-            cpass_signals_cleanup();
+            lockfast_signals_cleanup();
             return 1;
         }
         if (pid > 0) {
             close(listen_fd);
             close(lock_fd);
-            cpass_signals_cleanup();
+            lockfast_signals_cleanup();
             _exit(0);
         }
         (void)setsid();
@@ -738,50 +738,50 @@ int main(int argc, char **argv) {
     srv.io_buf = sodium_malloc(AGENT_MAX_PAYLOAD_LEN);
     if (!srv.table || !srv.io_buf) {
         fprintf(stderr, "Fatal: failed to allocate locked memory.\n");
-        cpass_secret_free(srv.io_buf);
-        cpass_secret_free(srv.table);
+        lockfast_secret_free(srv.io_buf);
+        lockfast_secret_free(srv.table);
         close(listen_fd);
         (void)unlink(sock_path);
         close(lock_fd);
-        cpass_signals_cleanup();
+        lockfast_signals_cleanup();
         return 1;
     }
     memset(srv.table, 0, sizeof(*srv.table));
     memset(srv.io_buf, 0, AGENT_MAX_PAYLOAD_LEN);
     if (sodium_mprotect_noaccess(srv.table) != 0) {
         fprintf(stderr, "Fatal: failed to protect key table memory.\n");
-        cpass_secret_free(srv.io_buf);
-        cpass_secret_free(srv.table);
+        lockfast_secret_free(srv.io_buf);
+        lockfast_secret_free(srv.table);
         close(listen_fd);
         (void)unlink(sock_path);
         close(lock_fd);
-        cpass_signals_cleanup();
+        lockfast_signals_cleanup();
         return 1;
     }
 
     if (!opts.daemonize) {
-        (void)cpass_sd_notify("READY=1");
+        (void)lockfast_sd_notify("READY=1");
     }
 
     if (!opts.no_sandbox) {
         char sock_dir[PATH_MAX];
-        if (!cpass_sandbox_parent_dir(sock_path, sock_dir, sizeof(sock_dir)) ||
-            cpass_sandbox_apply_agent(sock_dir) == SANDBOX_ERROR) {
+        if (!lockfast_sandbox_parent_dir(sock_path, sock_dir, sizeof(sock_dir)) ||
+            lockfast_sandbox_apply_agent(sock_dir) == SANDBOX_ERROR) {
             fprintf(stderr, "Fatal: failed to apply Landlock sandbox.\n");
             if (sodium_mprotect_readwrite(srv.table) == 0) {
                 crypto_wipe(srv.table, sizeof(*srv.table));
             }
-            cpass_secret_free(srv.io_buf);
-            cpass_secret_free(srv.table);
+            lockfast_secret_free(srv.io_buf);
+            lockfast_secret_free(srv.table);
             close(listen_fd);
             (void)unlink(sock_path);
             close(lock_fd);
-            cpass_signals_cleanup();
+            lockfast_signals_cleanup();
             return 1;
         }
     }
 
-    while (srv.running && cpass_signals_term_sig() == 0) {
+    while (srv.running && lockfast_signals_term_sig() == 0) {
         int64_t now_ms = monotonic_now_ms();
         agent_sweep_expired(&srv, now_ms);
         int timeout_ms = compute_poll_timeout_ms(&srv, now_ms);
@@ -792,7 +792,7 @@ int main(int argc, char **argv) {
         fds[0].events = POLLIN;
         fds[0].revents = 0;
 
-        int sig_fd = cpass_signals_fd();
+        int sig_fd = lockfast_signals_fd();
         if (sig_fd >= 0) {
             fds[1].fd = sig_fd;
             fds[1].events = POLLIN;
@@ -802,9 +802,9 @@ int main(int argc, char **argv) {
 
         int prc = poll(fds, nfds, timeout_ms);
         if (sig_fd >= 0 && (fds[1].revents & POLLIN)) {
-            cpass_signals_drain();
+            lockfast_signals_drain();
         }
-        if (cpass_signals_term_sig() != 0) {
+        if (lockfast_signals_term_sig() != 0) {
             break;
         }
         if (prc < 0) {
@@ -832,11 +832,11 @@ int main(int argc, char **argv) {
     if (sodium_mprotect_readwrite(srv.table) == 0) {
         crypto_wipe(srv.table, sizeof(*srv.table));
     }
-    cpass_secret_free(srv.table);
-    cpass_secret_free(srv.io_buf);
+    lockfast_secret_free(srv.table);
+    lockfast_secret_free(srv.io_buf);
     close(listen_fd);
     (void)unlink(sock_path);
     close(lock_fd);
-    cpass_signals_cleanup();
+    lockfast_signals_cleanup();
     return 0;
 }

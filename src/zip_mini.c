@@ -261,7 +261,7 @@ static bool out_ensure(InflateOut *out, size_t need) {
     if (out->buf && out->used > 0U) {
         memcpy(next, out->buf, out->used);
     }
-    cpass_secret_free(out->buf);
+    lockfast_secret_free(out->buf);
     out->buf = next;
     out->cap = new_cap;
     return true;
@@ -482,7 +482,7 @@ bool zip_inflate_raw(const uint8_t *src,
     do {
         uint32_t btype = 0U;
         if (!br_read_bits(&br, 1U, &bfinal) || !br_read_bits(&br, 2U, &btype)) {
-            cpass_secret_free(out.buf);
+            lockfast_secret_free(out.buf);
             zip_set_err(err_buf, err_cap, "Truncated DEFLATE block header.");
             return false;
         }
@@ -490,7 +490,7 @@ bool zip_inflate_raw(const uint8_t *src,
         if (btype == 0U) {
             br_align_byte(&br);
             if (br.len - br.pos < 4U) {
-                cpass_secret_free(out.buf);
+                lockfast_secret_free(out.buf);
                 zip_set_err(err_buf, err_cap, "Truncated DEFLATE stored block.");
                 return false;
             }
@@ -498,13 +498,13 @@ bool zip_inflate_raw(const uint8_t *src,
             uint16_t nlen = read_le16(br.src + br.pos + 2U);
             br.pos += 4U;
             if ((uint16_t)(len ^ nlen) != 0xFFFFU || (size_t)len > br.len - br.pos) {
-                cpass_secret_free(out.buf);
+                lockfast_secret_free(out.buf);
                 zip_set_err(err_buf, err_cap, "Invalid DEFLATE stored block length.");
                 return false;
             }
             if (len > 0U) {
                 if (!out_ensure(&out, (size_t)len)) {
-                    cpass_secret_free(out.buf);
+                    lockfast_secret_free(out.buf);
                     zip_set_err(err_buf, err_cap, "DEFLATE output exceeds maximum size limit.");
                     return false;
                 }
@@ -514,18 +514,18 @@ bool zip_inflate_raw(const uint8_t *src,
             }
         } else if (btype == 1U) {
             if (!inflate_fixed_block(&br, &out)) {
-                cpass_secret_free(out.buf);
+                lockfast_secret_free(out.buf);
                 zip_set_err(err_buf, err_cap, "Malformed DEFLATE fixed Huffman block.");
                 return false;
             }
         } else if (btype == 2U) {
             if (!inflate_dynamic_block(&br, &out)) {
-                cpass_secret_free(out.buf);
+                lockfast_secret_free(out.buf);
                 zip_set_err(err_buf, err_cap, "Malformed DEFLATE dynamic Huffman block.");
                 return false;
             }
         } else {
-            cpass_secret_free(out.buf);
+            lockfast_secret_free(out.buf);
             zip_set_err(err_buf, err_cap, "Reserved DEFLATE block type 3.");
             return false;
         }
@@ -533,7 +533,7 @@ bool zip_inflate_raw(const uint8_t *src,
 
     size_t unused_whole = (size_t)(br.bitcnt / 8U);
     if (br.pos - unused_whole != src_len) {
-        cpass_secret_free(out.buf);
+        lockfast_secret_free(out.buf);
         zip_set_err(err_buf, err_cap, "Unexpected trailing bytes after DEFLATE stream.");
         return false;
     }
@@ -874,7 +874,7 @@ bool zip_extract_file_locked(const uint8_t *zip_buf,
             return false;
         }
         if (plain_len != (size_t)sel->uncomp_size) {
-            cpass_secret_free(plain);
+            lockfast_secret_free(plain);
             zip_set_err(err_buf, err_cap, "ZIP entry uncompressed size mismatch.");
             return false;
         }
@@ -882,7 +882,7 @@ bool zip_extract_file_locked(const uint8_t *zip_buf,
 
     uint32_t actual_crc = zip_crc32(plain, plain_len);
     if (actual_crc != sel->crc32) {
-        cpass_secret_free(plain);
+        lockfast_secret_free(plain);
         zip_set_err(err_buf,
                     err_cap,
                     "ZIP entry CRC-32 mismatch (expected 0x%08x, got 0x%08x).",

@@ -1,0 +1,1549 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>lockfast — Fast, minimal secret management for the Linux terminal</title>
+  <meta name="description" content="lockfast is a zero-dependency password manager written in pure C — combining a scriptable CLI, an instant TUI, and a sandboxed session agent.">
+  <style>
+    /* ==========================================================================
+       Design Tokens & Base Reset (Zero External Dependencies)
+       ========================================================================== */
+    :root {
+      --bg-obsidian: #0b0e11;
+      --bg-panel: #11161c;
+      --bg-panel-hover: #161c24;
+      --bg-terminal: #090c0f;
+      --border-subtle: #1f2730;
+      --border-strong: #2d3846;
+      --text-primary: #e6edf3;
+      --text-secondary: #8b949e;
+      --text-muted: #646e7a;
+      --accent-emerald: #34d399;
+      --accent-emerald-dim: rgba(52, 211, 153, 0.12);
+      --accent-emerald-border: rgba(52, 211, 153, 0.3);
+      --accent-amber: #f59e0b;
+      --accent-amber-dim: rgba(245, 158, 11, 0.14);
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+      --max-width: 1140px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      background-color: var(--bg-obsidian);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    body {
+      background-color: var(--bg-obsidian);
+      background-image:
+        radial-gradient(ellipse 80% 50% at 50% -15%, rgba(52, 211, 153, 0.07), transparent),
+        linear-gradient(to right, rgba(31, 39, 48, 0.25) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(31, 39, 48, 0.25) 1px, transparent 1px);
+      background-size: 100% 100%, 48px 48px, 48px 48px;
+      background-position: 0 0, -1px -1px, -1px -1px;
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    button {
+      font-family: inherit;
+      cursor: pointer;
+      border: none;
+      background: none;
+      color: inherit;
+    }
+
+    code, pre, .mono {
+      font-family: var(--font-mono);
+    }
+
+    .container {
+      width: 100%;
+      max-width: var(--max-width);
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* ==========================================================================
+       Sticky Minimal Header
+       ========================================================================== */
+    .site-header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(11, 14, 17, 0.86);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .header-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 64px;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 1.05rem;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+    }
+
+    .brand-icon {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 30px;
+      height: 30px;
+      border-radius: var(--radius-sm);
+      background: var(--accent-emerald-dim);
+      border: 1px solid var(--accent-emerald-border);
+      color: var(--accent-emerald);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 28px;
+    }
+
+    .nav-links a {
+      font-size: 0.875rem;
+      color: var(--text-secondary);
+      transition: color 0.15s ease;
+    }
+
+    .nav-links a:hover {
+      color: var(--text-primary);
+    }
+
+    .btn-header {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: 0.8125rem;
+      font-weight: 600;
+      background: var(--bg-panel);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .btn-header:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-panel-hover);
+    }
+
+    /* ==========================================================================
+       Hero Section
+       ========================================================================== */
+    .hero {
+      padding: 72px 0 80px;
+    }
+
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr);
+      gap: 48px;
+      align-items: center;
+    }
+
+    .pill-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: var(--accent-emerald-dim);
+      border: 1px solid var(--accent-emerald-border);
+      color: var(--accent-emerald);
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      margin-bottom: 20px;
+    }
+
+    .pill-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent-emerald);
+      box-shadow: 0 0 8px var(--accent-emerald);
+    }
+
+    .hero h1 {
+      font-size: clamp(2rem, 3.6vw, 3rem);
+      line-height: 1.14;
+      letter-spacing: -0.03em;
+      font-weight: 700;
+      color: var(--text-primary);
+      margin-bottom: 18px;
+    }
+
+    .hero-subtitle {
+      font-size: 1.05rem;
+      color: var(--text-secondary);
+      line-height: 1.65;
+      margin-bottom: 28px;
+      max-width: 52ch;
+    }
+
+    /* Copyable One-Liner Install Box */
+    .install-oneliner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--bg-terminal);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 10px 10px 10px 14px;
+      margin-bottom: 24px;
+      transition: border-color 0.15s ease;
+    }
+
+    .install-oneliner:hover {
+      border-color: var(--border-strong);
+    }
+
+    .install-cmd-scroll {
+      overflow-x: auto;
+      white-space: nowrap;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      color: var(--text-primary);
+      scrollbar-width: none;
+    }
+
+    .install-cmd-scroll::-webkit-scrollbar {
+      display: none;
+    }
+
+    .cmd-prompt {
+      color: var(--accent-emerald);
+      user-select: none;
+      margin-right: 8px;
+    }
+
+    .copy-btn {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-panel);
+      border: 1px solid var(--border-subtle);
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--text-primary);
+      transition: all 0.15s ease;
+    }
+
+    .copy-btn:hover {
+      border-color: var(--accent-emerald-border);
+      color: var(--accent-emerald);
+    }
+
+    .copy-btn.copied {
+      background: var(--accent-emerald-dim);
+      border-color: var(--accent-emerald-border);
+      color: var(--accent-emerald);
+    }
+
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 11px 20px;
+      border-radius: var(--radius-sm);
+      background: var(--accent-emerald);
+      color: #06140e;
+      font-weight: 600;
+      font-size: 0.9rem;
+      transition: filter 0.15s ease, transform 0.1s ease;
+    }
+
+    .btn-primary:hover {
+      filter: brightness(1.08);
+    }
+
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 11px 20px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-panel);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      font-weight: 500;
+      font-size: 0.9rem;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-panel-hover);
+    }
+
+    /* ==========================================================================
+       Interactive Terminal Showcase
+       ========================================================================== */
+    .terminal-window {
+      background: var(--bg-terminal);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.02) inset;
+    }
+
+    .terminal-chrome {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border-subtle);
+      flex-wrap: wrap;
+    }
+
+    .traffic-lights {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .traffic-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #27313d;
+      border: 1px solid #364352;
+    }
+
+    .terminal-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      background: var(--bg-obsidian);
+      padding: 3px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .term-tab {
+      padding: 5px 10px;
+      border-radius: 4px;
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: var(--text-secondary);
+      transition: all 0.15s ease;
+    }
+
+    .term-tab:hover {
+      color: var(--text-primary);
+    }
+
+    .term-tab.active {
+      background: var(--bg-panel-hover);
+      color: var(--accent-emerald);
+      box-shadow: 0 0 0 1px var(--border-subtle);
+    }
+
+    .terminal-body {
+      min-height: 365px;
+      display: flex;
+      flex-direction: column;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+    }
+
+    .term-pane {
+      display: none;
+      flex-direction: column;
+      flex: 1;
+    }
+
+    .term-pane.active {
+      display: flex;
+    }
+
+    /* TUI Interactive Pane */
+    .tui-topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 14px;
+      background: rgba(52, 211, 153, 0.06);
+      border-bottom: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+      font-size: 0.73rem;
+    }
+
+    .tui-topbar strong {
+      color: var(--accent-emerald);
+    }
+
+    .tui-status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--accent-amber);
+    }
+
+    .tui-filter-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: rgba(17, 22, 28, 0.45);
+    }
+
+    .tui-filter-label {
+      color: var(--accent-emerald);
+      font-weight: 700;
+    }
+
+    .tui-filter-input {
+      flex: 1;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+    }
+
+    .tui-filter-input::placeholder {
+      color: var(--text-muted);
+    }
+
+    .tui-split {
+      display: grid;
+      grid-template-columns: 1.05fr 1fr;
+      flex: 1;
+      min-height: 245px;
+    }
+
+    .tui-list {
+      border-right: 1px solid var(--border-subtle);
+      padding: 8px 0;
+      overflow-y: auto;
+    }
+
+    .tui-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 14px;
+      cursor: pointer;
+      color: var(--text-secondary);
+      transition: background-color 0.1s ease, color 0.1s ease;
+    }
+
+    .tui-row:hover {
+      background: rgba(255, 255, 255, 0.03);
+      color: var(--text-primary);
+    }
+
+    .tui-row.selected {
+      background: var(--accent-emerald-dim);
+      color: var(--accent-emerald);
+      border-left: 2px solid var(--accent-emerald);
+      padding-left: 12px;
+    }
+
+    .tui-row-tag {
+      font-size: 0.66rem;
+      padding: 1px 6px;
+      border-radius: 3px;
+      background: var(--bg-panel);
+      color: var(--text-muted);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .tui-row.selected .tui-row-tag {
+      border-color: var(--accent-emerald-border);
+      color: var(--accent-emerald);
+    }
+
+    .tui-detail {
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      background: rgba(11, 14, 17, 0.4);
+    }
+
+    .tui-detail-title {
+      color: var(--text-primary);
+      font-weight: 700;
+      font-size: 0.84rem;
+      border-bottom: 1px dashed var(--border-subtle);
+      padding-bottom: 8px;
+      word-break: break-all;
+    }
+
+    .tui-field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .tui-field-label {
+      font-size: 0.68rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+    }
+
+    .tui-field-val {
+      color: var(--text-primary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      word-break: break-all;
+    }
+
+    .tui-mini-btn {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+      flex-shrink: 0;
+    }
+
+    .tui-mini-btn:hover {
+      border-color: var(--accent-emerald-border);
+      color: var(--accent-emerald);
+    }
+
+    .totp-box {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 8px 10px;
+    }
+
+    .totp-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+
+    .totp-code {
+      font-size: 1rem;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      color: var(--accent-emerald);
+    }
+
+    .totp-timer {
+      font-size: 0.72rem;
+      color: var(--accent-amber);
+    }
+
+    .totp-track {
+      width: 100%;
+      height: 4px;
+      background: var(--bg-obsidian);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .totp-fill {
+      height: 100%;
+      background: var(--accent-emerald);
+      transition: width 0.25s linear, background-color 0.25s ease;
+    }
+
+    .totp-fill.low {
+      background: var(--accent-amber);
+    }
+
+    .tui-footer {
+      padding: 8px 14px;
+      background: var(--bg-panel);
+      border-top: 1px solid var(--border-subtle);
+      color: var(--text-muted);
+      font-size: 0.7rem;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      justify-content: space-between;
+    }
+
+    .tui-footer span strong {
+      color: var(--text-secondary);
+    }
+
+    /* CLI & Agent Transcript Panes */
+    .transcript {
+      padding: 18px 16px;
+      line-height: 1.7;
+      color: var(--text-secondary);
+      overflow-x: auto;
+      flex: 1;
+    }
+
+    .transcript pre {
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .t-prompt { color: var(--accent-emerald); font-weight: 700; }
+    .t-cmd { color: var(--text-primary); }
+    .t-out { color: var(--text-secondary); }
+    .t-ok { color: var(--accent-emerald); font-weight: 600; }
+    .t-warn { color: var(--accent-amber); }
+
+    /* ==========================================================================
+       Sections & Cards
+       ========================================================================== */
+    section {
+      padding: 72px 0;
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    .section-header {
+      margin-bottom: 40px;
+      max-width: 640px;
+    }
+
+    .section-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent-emerald);
+      margin-bottom: 10px;
+    }
+
+    .section-title {
+      font-size: clamp(1.5rem, 2.5vw, 2.1rem);
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      color: var(--text-primary);
+      margin-bottom: 12px;
+    }
+
+    .section-desc {
+      color: var(--text-secondary);
+      font-size: 0.98rem;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 20px;
+    }
+
+    .card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 24px;
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+
+    .card:hover {
+      border-color: var(--border-strong);
+      transform: translateY(-2px);
+    }
+
+    .card-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 38px;
+      height: 38px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-obsidian);
+      border: 1px solid var(--border-subtle);
+      color: var(--accent-emerald);
+      margin-bottom: 16px;
+    }
+
+    .card-title-mono {
+      font-family: var(--font-mono);
+      font-size: 1.05rem;
+      font-weight: 700;
+      color: var(--text-primary);
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .card-title {
+      font-size: 1.02rem;
+      font-weight: 600;
+      color: var(--text-primary);
+      margin-bottom: 8px;
+    }
+
+    .card p {
+      font-size: 0.9rem;
+      color: var(--text-secondary);
+      line-height: 1.6;
+    }
+
+    /* ==========================================================================
+       Installation Section with Tabs
+       ========================================================================== */
+    .install-panel {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+    }
+
+    .install-tabs {
+      display: flex;
+      border-bottom: 1px solid var(--border-subtle);
+      background: rgba(11, 14, 17, 0.5);
+      overflow-x: auto;
+    }
+
+    .install-tab {
+      padding: 14px 20px;
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      color: var(--text-secondary);
+      border-bottom: 2px solid transparent;
+      white-space: nowrap;
+      transition: color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .install-tab:hover {
+      color: var(--text-primary);
+    }
+
+    .install-tab.active {
+      color: var(--accent-emerald);
+      border-bottom-color: var(--accent-emerald);
+      background: var(--bg-panel);
+    }
+
+    .install-content {
+      padding: 24px;
+    }
+
+    .install-pane {
+      display: none;
+    }
+
+    .install-pane.active {
+      display: block;
+    }
+
+    .code-block-wrap {
+      position: relative;
+      background: var(--bg-terminal);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .code-block-wrap pre {
+      font-size: 0.84rem;
+      color: var(--text-primary);
+      overflow-x: auto;
+      line-height: 1.65;
+    }
+
+    .install-note {
+      margin-top: 14px;
+      font-size: 0.85rem;
+      color: var(--text-secondary);
+    }
+
+    /* ==========================================================================
+       Footer
+       ========================================================================== */
+    .site-footer {
+      border-top: 1px solid var(--border-subtle);
+      padding: 40px 0 36px;
+      background: rgba(9, 12, 15, 0.7);
+    }
+
+    .footer-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+
+    .footer-brand {
+      font-family: var(--font-mono);
+      font-size: 0.88rem;
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .footer-links {
+      display: flex;
+      gap: 24px;
+      font-size: 0.85rem;
+      color: var(--text-secondary);
+    }
+
+    .footer-links a:hover {
+      color: var(--accent-emerald);
+    }
+
+    .footer-colophon {
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: var(--text-muted);
+      padding-top: 18px;
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    /* ==========================================================================
+       Responsive Breakpoints
+       ========================================================================== */
+    @media (max-width: 960px) {
+      .hero-grid {
+        grid-template-columns: 1fr;
+        gap: 36px;
+      }
+
+      .grid-3 {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 640px) {
+      .nav-links {
+        display: none;
+      }
+
+      .hero {
+        padding: 48px 0 56px;
+      }
+
+      section {
+        padding: 52px 0;
+      }
+
+      .grid-3 {
+        grid-template-columns: 1fr;
+      }
+
+      .tui-split {
+        grid-template-columns: 1fr;
+      }
+
+      .tui-list {
+        border-right: none;
+        border-bottom: 1px solid var(--border-subtle);
+        max-height: 155px;
+      }
+
+      .code-block-wrap {
+        flex-direction: column;
+      }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Sticky Minimal Header -->
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="#" class="brand" aria-label="lockfast home">
+        <span class="brand-icon" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="11" width="16" height="10" rx="2"></rect>
+            <path d="M8 11V7a4 4 0 0 1 8 0v4"></path>
+            <circle cx="12" cy="16" r="1"></circle>
+          </svg>
+        </span>
+        lockfast
+      </a>
+
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#architecture">Architecture</a>
+        <a href="#capabilities">Capabilities</a>
+        <a href="#install">Install</a>
+        <a href="#capabilities">Security</a>
+      </nav>
+
+      <a href="https://github.com/nyre-vellin/lockfast" target="_blank" rel="noopener noreferrer" class="btn-header">
+        GitHub ↗
+      </a>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero Section -->
+    <section class="hero" style="border-top: none;">
+      <div class="container hero-grid">
+        <!-- Left Column -->
+        <div>
+          <div class="pill-badge">
+            <span class="pill-dot" aria-hidden="true"></span>
+            PURE C • STATIC MUSL • x86_64 &amp; aarch64
+          </div>
+          <h1>Fast, minimal secret management for the Linux terminal.</h1>
+          <p class="hero-subtitle">
+            lockfast is a zero-dependency password manager written in pure C — combining a scriptable CLI, an instant TUI, and a sandboxed session agent.
+          </p>
+
+          <!-- Copyable One-Liner -->
+          <div class="install-oneliner">
+            <div class="install-cmd-scroll" id="hero-install-cmd">
+              <span class="cmd-prompt">$</span>curl -fsSL https://raw.githubusercontent.com/nyre-vellin/lockfast/main/scripts/install.sh | sh
+            </div>
+            <button
+              type="button"
+              class="copy-btn"
+              data-copy="curl -fsSL https://raw.githubusercontent.com/nyre-vellin/lockfast/main/scripts/install.sh | sh"
+              aria-label="Copy install command"
+            >
+              Copy
+            </button>
+          </div>
+
+          <div class="hero-actions">
+            <a href="https://github.com/nyre-vellin/lockfast/releases" target="_blank" rel="noopener noreferrer" class="btn-primary">
+              Download Release
+            </a>
+            <a href="https://github.com/nyre-vellin/lockfast" target="_blank" rel="noopener noreferrer" class="btn-secondary">
+              Browse Source
+            </a>
+          </div>
+        </div>
+
+        <!-- Right Column: Interactive Terminal Showcase -->
+        <div class="terminal-window" aria-label="Interactive lockfast terminal showcase">
+          <div class="terminal-chrome">
+            <div class="traffic-lights" aria-hidden="true">
+              <span class="traffic-dot"></span>
+              <span class="traffic-dot"></span>
+              <span class="traffic-dot"></span>
+            </div>
+            <div class="terminal-tabs" role="tablist" aria-label="Terminal modes">
+              <button type="button" class="term-tab active" role="tab" aria-selected="true" data-term-tab="tui">lockfast-tui</button>
+              <button type="button" class="term-tab" role="tab" aria-selected="false" data-term-tab="cli">lockfast (CLI)</button>
+              <button type="button" class="term-tab" role="tab" aria-selected="false" data-term-tab="agent">lockfast-agent</button>
+            </div>
+          </div>
+
+          <div class="terminal-body">
+            <!-- Tab 1: Interactive TUI Vault Viewer -->
+            <div class="term-pane active" id="pane-tui" role="tabpanel">
+              <div class="tui-topbar">
+                <span><strong>lockfast-tui</strong> v0.4.0 · ~/.local/share/lockfast/vault.db</span>
+                <span class="tui-status-pill">● unlocked (sandbox)</span>
+              </div>
+
+              <div class="tui-filter-bar">
+                <span class="tui-filter-label">/</span>
+                <input
+                  type="text"
+                  id="tui-filter"
+                  class="tui-filter-input"
+                  placeholder="filter entries (e.g. fedora, github, proton)..."
+                  aria-label="Filter vault entries"
+                >
+                <span id="tui-count" style="color: var(--text-muted); font-size: 0.7rem;">5/5</span>
+              </div>
+
+              <div class="tui-split">
+                <div class="tui-list" id="tui-list" role="listbox" aria-label="Vault entries">
+                  <!-- Populated by JS -->
+                </div>
+
+                <div class="tui-detail" id="tui-detail">
+                  <div class="tui-detail-title" id="detail-name">github.com/nyre-vellin</div>
+
+                  <div class="tui-field">
+                    <span class="tui-field-label">Username</span>
+                    <div class="tui-field-val">
+                      <span id="detail-user">nyre-vellin</span>
+                    </div>
+                  </div>
+
+                  <div class="tui-field">
+                    <span class="tui-field-label">Password</span>
+                    <div class="tui-field-val">
+                      <span id="detail-pass">••••••••••••••••</span>
+                      <button type="button" class="tui-mini-btn" id="toggle-reveal-btn">reveal [r]</button>
+                    </div>
+                  </div>
+
+                  <div class="tui-field">
+                    <span class="tui-field-label">TOTP (SHA1 · 30s)</span>
+                    <div class="totp-box">
+                      <div class="totp-header">
+                        <span class="totp-code" id="totp-code">482 917</span>
+                        <span class="totp-timer" id="totp-timer">24s</span>
+                      </div>
+                      <div class="totp-track">
+                        <div class="totp-fill" id="totp-fill" style="width: 80%;"></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="tui-footer">
+                <span><strong>[j/k]</strong> move &nbsp;<strong>[/]</strong> filter &nbsp;<strong>[r]</strong> reveal &nbsp;<strong>[c]</strong> copy &nbsp;<strong>[t]</strong> totp &nbsp;<strong>[q]</strong> quit</span>
+                <span id="tui-toast" style="color: var(--accent-emerald);"></span>
+              </div>
+            </div>
+
+            <!-- Tab 2: CLI Transcript -->
+            <div class="term-pane" id="pane-cli" role="tabpanel">
+              <div class="transcript">
+<pre><span class="t-prompt">$</span> <span class="t-cmd">lockfast --version</span>
+<span class="t-out">lockfast 0.4.0 (pure-c, static-musl, x86_64-linux)</span>
+
+<span class="t-prompt">$</span> <span class="t-cmd">lockfast gen 24 --reveal</span>
+<span class="t-ok">k9#mP2!vQ8xL4@zR7wN1$bT6</span>
+
+<span class="t-prompt">$</span> <span class="t-cmd">lockfast totp github</span>
+<span class="t-ok">482917</span> <span class="t-warn">(expires in 19s)</span>
+
+<span class="t-prompt">$</span> <span class="t-cmd">lockfast export --format backup -o vault-2026.lfbak</span>
+<span class="t-out">sandbox: seccomp-bpf enabled
+encrypting 42 entries (Argon2id + AEAD)...</span>
+<span class="t-ok">✓ wrote encrypted backup: vault-2026.lfbak (18.4 KiB)</span></pre>
+              </div>
+            </div>
+
+            <!-- Tab 3: Agent Transcript -->
+            <div class="term-pane" id="pane-agent" role="tabpanel">
+              <div class="transcript">
+<pre><span class="t-prompt">$</span> <span class="t-cmd">systemctl --user enable --now lockfast-agent.service</span>
+<span class="t-out">Created symlink /home/nyre/.config/systemd/user/default.target.wants/lockfast-agent.service
+  → /usr/lib/systemd/user/lockfast-agent.service.</span>
+
+<span class="t-prompt">$</span> <span class="t-cmd">systemctl --user status lockfast-agent.service</span>
+<span class="t-ok">●</span> <span class="t-cmd">lockfast-agent.service - lockfast session key agent</span>
+     Loaded: loaded (/usr/lib/systemd/user/lockfast-agent.service; enabled)
+     Active: <span class="t-ok">active (running)</span> since Thu 2026-12-10 13:12:04 IST; 18min ago
+   Main PID: 4108 (lockfast-agent)
+     Memory: 1.2M (peak: 1.4M)
+        CPU: 14ms
+     CGroup: /user.slice/user-1000.slice/lockfast-agent.service
+             └─4108 /usr/local/bin/lockfast-agent --ttl 900</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Three-Binary Architecture Section -->
+    <section id="architecture">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-eyebrow">Architecture</div>
+          <h2 class="section-title">Three focused binaries. Zero bloat.</h2>
+          <p class="section-desc">
+            Each component has a single responsibility, linked against a shared core library for consistent cryptography and minimal memory footprint.
+          </p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="4 17 10 11 4 5"></polyline>
+                <line x1="12" y1="19" x2="20" y2="19"></line>
+              </svg>
+            </div>
+            <h3 class="card-title-mono">lockfast</h3>
+            <p>
+              Scriptable command-line client for vault CRUD, password generation, TOTP codes, and encrypted import/export. Built to compose cleanly in shell pipelines.
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+                <line x1="9" y1="4" x2="9" y2="20"></line>
+              </svg>
+            </div>
+            <h3 class="card-title-mono">lockfast-tui</h3>
+            <p>
+              Full-screen keyboard-driven terminal interface designed for instant startup and zero GUI overhead. Filter, inspect, and copy secrets without leaving the terminal.
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+              </svg>
+            </div>
+            <h3 class="card-title-mono">lockfast-agent</h3>
+            <p>
+              Optional background session daemon managed via systemd user service for frictionless short-lived unlocks with automatic TTL expiration and memory wiping.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Security & Engineering Capabilities Grid -->
+    <section id="capabilities">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-eyebrow">Security &amp; Engineering</div>
+          <h2 class="section-title">Hardened for local-first trust.</h2>
+          <p class="section-desc">
+            Designed from the ground up in pure C with OS-level isolation, fuzz-tested parsers, and verifiable static releases.
+          </p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <h3 class="card-title">Zero-Dependency Static Builds</h3>
+            <p>
+              Musl-linked static binaries for Linux x86_64 and aarch64 — drop onto any machine with nothing to install and no runtime library drift.
+            </p>
+          </article>
+
+          <article class="card">
+            <h3 class="card-title">Sandboxed Runtime</h3>
+            <p>
+              Built-in OS-level sandboxing restricts syscalls and filesystem access to minimize attack surface during vault operations and parsing.
+            </p>
+          </article>
+
+          <article class="card">
+            <h3 class="card-title">Shamir's Secret Sharing</h3>
+            <p>
+              Split master recovery material into threshold shares for resilient offline backup without trusting a single physical copy.
+            </p>
+          </article>
+
+          <article class="card">
+            <h3 class="card-title">Cross-Vault Migration</h3>
+            <p>
+              Native support for importing and exporting Bitwarden (JSON &amp; encrypted), Proton Pass, PGP symmetric archives, and CSV.
+            </p>
+          </article>
+
+          <article class="card">
+            <h3 class="card-title">Fuzz-Tested Parsers</h3>
+            <p>
+              Continuous libFuzzer harnesses covering TOTP, TUI rendering, backups, SSS, and third-party vault importers to catch edge-case memory bugs.
+            </p>
+          </article>
+
+          <article class="card">
+            <h3 class="card-title">Verified Distribution</h3>
+            <p>
+              Official install script verifies SHA256SUMS.txt checksums against GitHub Releases before extracting or installing any binary.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Installation Section -->
+    <section id="install">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-eyebrow">Installation</div>
+          <h2 class="section-title">Up and running in seconds.</h2>
+          <p class="section-desc">
+            Install verified static musl binaries, compile directly from source, or package an RPM for Fedora.
+          </p>
+        </div>
+
+        <div class="install-panel">
+          <div class="install-tabs" role="tablist" aria-label="Installation methods">
+            <button type="button" class="install-tab active" role="tab" aria-selected="true" data-install-tab="quick">Quick Install</button>
+            <button type="button" class="install-tab" role="tab" aria-selected="false" data-install-tab="source">Build from Source</button>
+            <button type="button" class="install-tab" role="tab" aria-selected="false" data-install-tab="rpm">Fedora / RPM</button>
+          </div>
+
+          <div class="install-content">
+            <!-- Quick Install -->
+            <div class="install-pane active" id="install-quick" role="tabpanel">
+              <div class="code-block-wrap">
+<pre>curl -fsSL https://raw.githubusercontent.com/nyre-vellin/lockfast/main/scripts/install.sh | sh</pre>
+                <button
+                  type="button"
+                  class="copy-btn"
+                  data-copy="curl -fsSL https://raw.githubusercontent.com/nyre-vellin/lockfast/main/scripts/install.sh | sh"
+                >
+                  Copy
+                </button>
+              </div>
+              <p class="install-note">
+                Automatically detects Linux <code class="mono">x86_64</code> or <code class="mono">aarch64</code>, downloads the latest GitHub Release tarball, and verifies <code class="mono">SHA256SUMS.txt</code> before installing.
+              </p>
+            </div>
+
+            <!-- Build from Source -->
+            <div class="install-pane" id="install-source" role="tabpanel">
+              <div class="code-block-wrap">
+<pre>git clone https://github.com/nyre-vellin/lockfast.git
+cd lockfast
+make
+sudo make install</pre>
+                <button
+                  type="button"
+                  class="copy-btn"
+                  data-copy="git clone https://github.com/nyre-vellin/lockfast.git && cd lockfast && make && sudo make install"
+                >
+                  Copy
+                </button>
+              </div>
+              <p class="install-note">
+                Compiles <code class="mono">lockfast</code>, <code class="mono">lockfast-tui</code>, and <code class="mono">lockfast-agent</code> with standard C toolchain. Run <code class="mono">make test</code> to verify the unit test suite.
+              </p>
+            </div>
+
+            <!-- Fedora / RPM -->
+            <div class="install-pane" id="install-rpm" role="tabpanel">
+              <div class="code-block-wrap">
+<pre>rpmbuild -ba packaging/rpm/lockfast.spec
+systemctl --user enable --now lockfast-agent.service</pre>
+                <button
+                  type="button"
+                  class="copy-btn"
+                  data-copy="rpmbuild -ba packaging/rpm/lockfast.spec && systemctl --user enable --now lockfast-agent.service"
+                >
+                  Copy
+                </button>
+              </div>
+              <p class="install-note">
+                Builds an installable RPM package using the included spec file and activates the optional systemd user session agent.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Minimal Footer -->
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-top">
+        <div class="footer-brand">lockfast — Pure C TUI Password Manager</div>
+        <div class="footer-links">
+          <a href="https://github.com/nyre-vellin/lockfast" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/nyre-vellin/lockfast/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+          <a href="https://github.com/nyre-vellin/lockfast/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+        </div>
+      </div>
+      <div class="footer-colophon">
+        Zero trackers · Zero external fonts · Self-contained static HTML
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      'use strict';
+
+      /* ======================================================================
+         Clipboard Helper (Safe in Sandboxed iFrames)
+         ====================================================================== */
+      function copyText(text) {
+        try {
+          var ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.top = '-9999px';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+          return true;
+        } catch (err) {
+          return false;
+        }
+      }
+
+      document.querySelectorAll('.copy-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var text = btn.getAttribute('data-copy');
+          if (!text) return;
+          copyText(text);
+          var original = btn.textContent;
+          btn.textContent = 'Copied!';
+          btn.classList.add('copied');
+          setTimeout(function () {
+            btn.textContent = original;
+            btn.classList.remove('copied');
+          }, 1800);
+        });
+      });
+
+      /* ======================================================================
+         Tab Switching (Terminal Showcase & Install Section)
+         ====================================================================== */
+      function setupTabs(tabSelector, attrName, panePrefix) {
+        var tabs = document.querySelectorAll(tabSelector);
+        tabs.forEach(function (tab) {
+          tab.addEventListener('click', function () {
+            var target = tab.getAttribute(attrName);
+            tabs.forEach(function (t) {
+              t.classList.remove('active');
+              t.setAttribute('aria-selected', 'false');
+            });
+            tab.classList.add('active');
+            tab.setAttribute('aria-selected', 'true');
+
+            document.querySelectorAll('[id^="' + panePrefix + '"]').forEach(function (pane) {
+              pane.classList.toggle('active', pane.id === panePrefix + target);
+            });
+          });
+        });
+      }
+
+      setupTabs('.term-tab', 'data-term-tab', 'pane-');
+      setupTabs('.install-tab', 'data-install-tab', 'install-');
+
+      /* ======================================================================
+         Interactive TUI Vault Simulation + Live 30s TOTP Countdown
+         ====================================================================== */
+      var entries = [
+        {
+          name: 'github.com/nyre-vellin',
+          tag: 'git',
+          user: 'nyre-vellin',
+          pass: 'k9#mP2!vQ8xL4@zR7wN1',
+          seed: 482917
+        },
+        {
+          name: 'fedora-copr',
+          tag: 'rpm',
+          user: 'nyre@fedoraproject.org',
+          pass: 'F3d0r@!c0pr#99xV2mQ8',
+          seed: 719304
+        },
+        {
+          name: 'vaultwarden-admin',
+          tag: 'infra',
+          user: 'admin@internal.lan',
+          pass: 'vW$84nK!2pL7#xR5qM0z',
+          seed: 195462
+        },
+        {
+          name: 'tailscale-key',
+          tag: 'net',
+          user: 'tskey-auth-k92a...8f',
+          pass: 'tskey-auth-k92aX7mP4L1qR8f',
+          seed: 603841
+        },
+        {
+          name: 'proton-mail',
+          tag: 'mail',
+          user: 'nyre-vellin@proton.me',
+          pass: 'Pr0t0n#7mQ!vN4xK2@wL',
+          seed: 834219
+        }
+      ];
+
+      var filtered = entries.slice();
+      var selectedIndex = 0;
+      var revealed = false;
+
+      var listEl = document.getElementById('tui-list');
+      var filterEl = document.getElementById('tui-filter');
+      var countEl = document.getElementById('tui-count');
+      var detailName = document.getElementById('detail-name');
+      var detailUser = document.getElementById('detail-user');
+      var detailPass = document.getElementById('detail-pass');
+      var revealBtn = document.getElementById('toggle-reveal-btn');
+      var totpCodeEl = document.getElementById('totp-code');
+      var totpTimerEl = document.getElementById('totp-timer');
+      var totpFillEl = document.getElementById('totp-fill');
+      var toastEl = document.getElementById('tui-toast');
+
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        clearTimeout(showToast._t);
+        showToast._t = setTimeout(function () {
+          toastEl.textContent = '';
+        }, 1600);
+      }
+
+      function computeDemoTotp(seed) {
+        var step = Math.floor(Date.now() / 30000);
+        var mixed = Math.abs((seed * 2654435761 + step * 40503) % 1000000);
+        var str = String(mixed).padStart(6, '0');
+        return str.slice(0, 3) + ' ' + str.slice(3);
+      }
+
+      function renderDetail() {
+        var item = filtered[selectedIndex];
+        if (!item) {
+          detailName.textContent = '(no matching entries)';
+          detailUser.textContent = '—';
+          detailPass.textContent = '—';
+          totpCodeEl.textContent = '--- ---';
+          return;
+        }
+        detailName.textContent = item.name;
+        detailUser.textContent = item.user;
+        detailPass.textContent = revealed ? item.pass : '••••••••••••••••';
+        revealBtn.textContent = revealed ? 'hide [r]' : 'reveal [r]';
+        totpCodeEl.textContent = computeDemoTotp(item.seed);
+      }
+
+      function renderList() {
+        listEl.innerHTML = '';
+        countEl.textContent = filtered.length + '/' + entries.length;
+        if (selectedIndex >= filtered.length) {
+          selectedIndex = Math.max(0, filtered.length - 1);
+        }
+
+        filtered.forEach(function (item, idx) {
+          var row = document.createElement('div');
+          row.className = 'tui-row' + (idx === selectedIndex ? ' selected' : '');
+          row.setAttribute('role', 'option');
+          row.setAttribute('aria-selected', idx === selectedIndex ? 'true' : 'false');
+          row.innerHTML = '<span>' + item.name + '</span><span class="tui-row-tag">' + item.tag + '</span>';
+          row.addEventListener('click', function () {
+            selectedIndex = idx;
+            revealed = false;
+            renderList();
+            renderDetail();
+          });
+          listEl.appendChild(row);
+        });
+
+        renderDetail();
+      }
+
+      filterEl.addEventListener('input', function () {
+        var q = filterEl.value.trim().toLowerCase();
+        filtered = entries.filter(function (e) {
+          return e.name.toLowerCase().indexOf(q) !== -1 || e.tag.toLowerCase().indexOf(q) !== -1;
+        });
+        selectedIndex = 0;
+        revealed = false;
+        renderList();
+      });
+
+      revealBtn.addEventListener('click', function () {
+        if (!filtered[selectedIndex]) return;
+        revealed = !revealed;
+        renderDetail();
+      });
+
+      // Live 30-second TOTP countdown ticker
+      function tickTotp() {
+        var now = Date.now();
+        var elapsed = (now % 30000) / 1000;
+        var remaining = Math.ceil(30 - elapsed);
+        var pct = ((30 - elapsed) / 30) * 100;
+
+        totpTimerEl.textContent = remaining + 's';
+        totpFillEl.style.width = pct.toFixed(1) + '%';
+        totpFillEl.classList.toggle('low', remaining <= 6);
+
+        var item = filtered[selectedIndex];
+        if (item) {
+          totpCodeEl.textContent = computeDemoTotp(item.seed);
+        }
+      }
+
+      // Optional keyboard navigation when not typing in the filter box
+      document.addEventListener('keydown', function (e) {
+        if (document.activeElement === filterEl) {
+          if (e.key === 'Escape' || e.key === 'Enter') {
+            filterEl.blur();
+          }
+          return;
+        }
+        var tuiPane = document.getElementById('pane-tui');
+        if (!tuiPane || !tuiPane.classList.contains('active')) return;
+
+        if (e.key === 'j' && filtered.length > 0) {
+          selectedIndex = (selectedIndex + 1) % filtered.length;
+          revealed = false;
+          renderList();
+        } else if (e.key === 'k' && filtered.length > 0) {
+          selectedIndex = (selectedIndex - 1 + filtered.length) % filtered.length;
+          revealed = false;
+          renderList();
+        } else if (e.key === 'r' && filtered[selectedIndex]) {
+          revealed = !revealed;
+          renderDetail();
+        } else if (e.key === 'c' && filtered[selectedIndex]) {
+          copyText(filtered[selectedIndex].pass);
+          showToast('copied password');
+        } else if (e.key === 't' && filtered[selectedIndex]) {
+          copyText(computeDemoTotp(filtered[selectedIndex].seed).replace(' ', ''));
+          showToast('copied TOTP');
+        } else if (e.key === '/') {
+          e.preventDefault();
+          filterEl.focus();
+        }
+      });
+
+      renderList();
+      tickTotp();
+      setInterval(tickTotp, 250);
+    })();
+  </script>
+</body>
+</html>

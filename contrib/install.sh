@@ -5,7 +5,7 @@ usage() {
     cat <<EOF
 Usage: $0 [--prefix <dir>] [--uninstall] [-h|--help]
 
-Install cpass binaries and systemd user service from a release tarball.
+Install lockfast binaries and systemd user service from a release tarball.
 
 Options:
   --prefix <dir>   Install binaries into <dir>/bin (default: \$HOME/.local)
@@ -100,7 +100,7 @@ elif [ -n "${HOME:-}" ]; then
 fi
 
 if [ "$UNINSTALL" -eq 1 ]; then
-    for bin in cpass cpass-tui cpass-agent; do
+    for bin in lockfast lockfast-tui lockfast-agent; do
         target="$BINDIR/$bin"
         if [ -e "$target" ] || [ -L "$target" ]; then
             rm -f "$target"
@@ -109,10 +109,10 @@ if [ "$UNINSTALL" -eq 1 ]; then
     done
 
     if [ -n "$SYSTEMD_USER_DIR" ]; then
-        unit="$SYSTEMD_USER_DIR/cpass-agent.service"
+        unit="$SYSTEMD_USER_DIR/lockfast-agent.service"
         if [ -e "$unit" ] || [ -L "$unit" ]; then
             if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-                systemctl --user disable --now cpass-agent.service >/dev/null 2>&1 || true
+                systemctl --user disable --now lockfast-agent.service >/dev/null 2>&1 || true
             fi
             rm -f "$unit"
             printf 'Removed %s\n' "$unit"
@@ -127,19 +127,19 @@ if [ "$UNINSTALL" -eq 1 ]; then
 fi
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-if [ -f "$SCRIPT_DIR/bin/cpass" ]; then
+if [ -f "$SCRIPT_DIR/bin/lockfast" ]; then
     BIN_SRC_DIR="$SCRIPT_DIR/bin"
-    SERVICE_SRC="$SCRIPT_DIR/contrib/cpass-agent.service"
-elif [ "$(basename -- "$SCRIPT_DIR")" = "contrib" ] && [ -f "$(dirname -- "$SCRIPT_DIR")/cpass" ]; then
+    SERVICE_SRC="$SCRIPT_DIR/contrib/lockfast-agent.service"
+elif [ "$(basename -- "$SCRIPT_DIR")" = "contrib" ] && [ -f "$(dirname -- "$SCRIPT_DIR")/lockfast" ]; then
     BIN_SRC_DIR="$(dirname -- "$SCRIPT_DIR")"
-    SERVICE_SRC="$SCRIPT_DIR/cpass-agent.service"
+    SERVICE_SRC="$SCRIPT_DIR/lockfast-agent.service"
 else
-    printf 'Error: could not locate cpass binaries (expected %s/bin/cpass).\n' "$SCRIPT_DIR" >&2
+    printf 'Error: could not locate lockfast binaries (expected %s/bin/lockfast).\n' "$SCRIPT_DIR" >&2
     exit 1
 fi
 
 mkdir -p "$BINDIR"
-for bin in cpass cpass-tui cpass-agent; do
+for bin in lockfast lockfast-tui lockfast-agent; do
     src="$BIN_SRC_DIR/$bin"
     if [ ! -f "$src" ]; then
         printf 'Error: missing binary %s\n' "$src" >&2
@@ -155,10 +155,10 @@ done
 SERVICE_INSTALLED=0
 if [ -n "$SYSTEMD_USER_DIR" ] && [ -f "$SERVICE_SRC" ]; then
     mkdir -p "$SYSTEMD_USER_DIR"
-    SERVICE_DST="$SYSTEMD_USER_DIR/cpass-agent.service"
-    SERVICE_TMP="$SYSTEMD_USER_DIR/.cpass-agent.service.tmp.$$"
+    SERVICE_DST="$SYSTEMD_USER_DIR/lockfast-agent.service"
+    SERVICE_TMP="$SYSTEMD_USER_DIR/.lockfast-agent.service.tmp.$$"
     if [ "$PREFIX" != "$DEFAULT_PREFIX" ]; then
-        EXEC_PATH="$BINDIR/cpass-agent"
+        EXEC_PATH="$BINDIR/lockfast-agent"
         TAB_CHAR=$(printf '\t')
         case "$EXEC_PATH" in
             *" "*|*"$TAB_CHAR"*)
@@ -168,11 +168,11 @@ if [ -n "$SYSTEMD_USER_DIR" ] && [ -f "$SERVICE_SRC" ]; then
                 EXEC_SPEC="$EXEC_PATH"
                 ;;
         esac
-        CPASS_AGENT_EXEC="$EXEC_SPEC" awk '
+        LOCKFAST_AGENT_EXEC="$EXEC_SPEC" awk '
             /^ExecStart=/ {
                 rest = $0
                 sub(/^ExecStart=[^ ]*/, "", rest)
-                print "ExecStart=" ENVIRON["CPASS_AGENT_EXEC"] rest
+                print "ExecStart=" ENVIRON["LOCKFAST_AGENT_EXEC"] rest
                 next
             }
             { print }
@@ -201,8 +201,8 @@ case ":${PATH:-}:" in
         ;;
 esac
 printf '  2. Verify the installation:\n'
-printf '       cpass --version\n'
+printf '       lockfast --version\n'
 if [ "$SERVICE_INSTALLED" -eq 1 ]; then
     printf '  3. (Optional, systemd) Enable the key-caching agent service:\n'
-    printf '       systemctl --user enable --now cpass-agent.service\n'
+    printf '       systemctl --user enable --now lockfast-agent.service\n'
 fi

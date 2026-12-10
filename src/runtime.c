@@ -70,8 +70,8 @@ static bool set_fd_cloexec_nonblock(int fd) {
     return true;
 }
 
-bool cpass_signals_install(bool handle_winch) {
-    cpass_signals_cleanup();
+bool lockfast_signals_install(bool handle_winch) {
+    lockfast_signals_cleanup();
     g_term_signal = 0;
     g_winch_pending = 0;
 
@@ -82,7 +82,7 @@ bool cpass_signals_install(bool handle_winch) {
     }
     if (!set_fd_cloexec_nonblock(g_sig_pipe[0]) ||
         !set_fd_cloexec_nonblock(g_sig_pipe[1])) {
-        cpass_signals_cleanup();
+        lockfast_signals_cleanup();
     return false;
         }
 
@@ -90,7 +90,7 @@ bool cpass_signals_install(bool handle_winch) {
         memset(&sa_pipe, 0, sizeof(sa_pipe));
         sa_pipe.sa_handler = SIG_IGN;
         if (sigaction(SIGPIPE, &sa_pipe, NULL) != 0) {
-            cpass_signals_cleanup();
+            lockfast_signals_cleanup();
             return false;
         }
 
@@ -103,7 +103,7 @@ bool cpass_signals_install(bool handle_winch) {
         if (sigaction(SIGINT, &sa, NULL) != 0 ||
             sigaction(SIGTERM, &sa, NULL) != 0 ||
             sigaction(SIGHUP, &sa, NULL) != 0) {
-            cpass_signals_cleanup();
+            lockfast_signals_cleanup();
         return false;
             }
 
@@ -115,7 +115,7 @@ bool cpass_signals_install(bool handle_winch) {
                 sigfillset(&sa_w.sa_mask);
                 sa_w.sa_flags = 0;
                 if (sigaction(SIGWINCH, &sa_w, NULL) != 0) {
-                    cpass_signals_cleanup();
+                    lockfast_signals_cleanup();
                     return false;
                 }
             }
@@ -126,7 +126,7 @@ bool cpass_signals_install(bool handle_winch) {
             return true;
 }
 
-bool cpass_harden_process(bool handle_winch) {
+bool lockfast_harden_process(bool handle_winch) {
     umask(0077);
 
     struct rlimit rl;
@@ -142,10 +142,10 @@ bool cpass_harden_process(bool handle_winch) {
     }
     #endif
 
-    return cpass_signals_install(handle_winch);
+    return lockfast_signals_install(handle_winch);
 }
 
-void cpass_signals_cleanup(void) {
+void lockfast_signals_cleanup(void) {
     if (g_sig_pipe[0] >= 0) {
         close(g_sig_pipe[0]);
         g_sig_pipe[0] = -1;
@@ -156,11 +156,11 @@ void cpass_signals_cleanup(void) {
     }
 }
 
-int cpass_signals_fd(void) {
+int lockfast_signals_fd(void) {
     return g_sig_pipe[0];
 }
 
-void cpass_signals_drain(void) {
+void lockfast_signals_drain(void) {
     if (g_sig_pipe[0] < 0) {
         return;
     }
@@ -169,33 +169,33 @@ void cpass_signals_drain(void) {
     }
 }
 #else
-bool cpass_signals_install(bool handle_winch) {
+bool lockfast_signals_install(bool handle_winch) {
     (void)handle_winch;
     g_term_signal = 0;
     g_winch_pending = 0;
     return true;
 }
 
-bool cpass_harden_process(bool handle_winch) {
-    return cpass_signals_install(handle_winch);
+bool lockfast_harden_process(bool handle_winch) {
+    return lockfast_signals_install(handle_winch);
 }
 
-void cpass_signals_cleanup(void) {
+void lockfast_signals_cleanup(void) {
 }
 
-int cpass_signals_fd(void) {
+int lockfast_signals_fd(void) {
     return -1;
 }
 
-void cpass_signals_drain(void) {
+void lockfast_signals_drain(void) {
 }
 #endif
 
-int cpass_signals_term_sig(void) {
+int lockfast_signals_term_sig(void) {
     return (int)g_term_signal;
 }
 
-bool cpass_signals_consume_winch(void) {
+bool lockfast_signals_consume_winch(void) {
     if (g_winch_pending != 0) {
         g_winch_pending = 0;
         return true;
@@ -203,14 +203,14 @@ bool cpass_signals_consume_winch(void) {
     return false;
 }
 
-void cpass_secret_free(void *ptr) {
+void lockfast_secret_free(void *ptr) {
     if (ptr) {
         (void)sodium_mprotect_readwrite(ptr);
         sodium_free(ptr);
     }
 }
 
-bool cpass_sd_notify(const char *state) {
+bool lockfast_sd_notify(const char *state) {
 #ifdef _WIN32
     (void)state;
     return false;

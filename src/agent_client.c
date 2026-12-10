@@ -21,8 +21,8 @@
 #endif
 
 #define AGENT_IO_TIMEOUT_MS 2000
-#define AGENT_VID_DOMAIN    "CPASS_AGENT_VID1"
-#define AGENT_VID_DOM_LEN   16U
+#define AGENT_VID_DOMAIN    "LOCKFAST_AGENT_VID1"
+#define AGENT_VID_DOM_LEN   19U
 
 void agent_u16_to_le(uint8_t out[2], uint16_t v) {
     out[0] = (uint8_t)(v & 0xFFU);
@@ -244,7 +244,7 @@ bool agent_default_socket_path(char *out_path, size_t cap) {
     out_path[0] = '\0';
 
     struct sockaddr_un dummy;
-    const char *env_sock = getenv("CPASS_AGENT_SOCK");
+    const char *env_sock = getenv("LOCKFAST_AGENT_SOCK");
     if (env_sock && env_sock[0] != '\0') {
         if (!socket_path_fits(env_sock) || strlen(env_sock) >= cap) {
             return false;
@@ -278,7 +278,7 @@ bool agent_default_socket_path(char *out_path, size_t cap) {
         return false;
     }
 
-    int n = snprintf(out_path, cap, "%s/cpass/agent.sock", base_dir);
+    int n = snprintf(out_path, cap, "%s/lockfast/agent.sock", base_dir);
     if (n < 0 || (size_t)n >= cap || (size_t)n >= sizeof(dummy.sun_path)) {
         out_path[0] = '\0';
         return false;
@@ -476,7 +476,7 @@ bool agent_get_dek(const char *sock_path,
     }
 
     crypto_wipe(resp, AGENT_MAX_PAYLOAD_LEN);
-    cpass_secret_free(resp);
+    lockfast_secret_free(resp);
     return hit;
 }
 
@@ -506,7 +506,7 @@ bool agent_put_dek(const char *sock_path,
                                &resp_len);
 
     crypto_wipe(req, AGENT_VAULT_ID_LEN + VAULT_KEY_LEN);
-    cpass_secret_free(req);
+    lockfast_secret_free(req);
     return ok && status == (uint8_t)AGENT_STATUS_OK && resp_len == 0U;
 }
 

@@ -37,7 +37,7 @@ REL_PIE_CFLAGS := -fPIE
 REL_LDFLAGS    := -pie -Wl,-z,relro,-z,now $(LTO_LDFLAGS) $(EXTRA_LDFLAGS) $(LDLIBS)
 endif
 
-BASE_CFLAGS := $(WARN_FLAGS) $(DEP_FLAGS) $(INC_FLAGS) -DCPASS_VERSION=\"$(RESOLVED_VERSION)\"
+BASE_CFLAGS := $(WARN_FLAGS) $(DEP_FLAGS) $(INC_FLAGS) -DLOCKFAST_VERSION=\"$(RESOLVED_VERSION)\"
 REL_CFLAGS  := $(BASE_CFLAGS) $(OPT_CFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fstack-protector-strong $(REL_PIE_CFLAGS) $(EXTRA_CFLAGS)
 DBG_CFLAGS  := $(BASE_CFLAGS) -g -O0 -fsanitize=address,undefined -fno-omit-frame-pointer
 
@@ -96,14 +96,14 @@ AGENT_DEP    := $(AGENT_OBJ:.o=.d)
 DBG_AGENT_OBJ := build/debug/agent/agent_main.o
 DBG_AGENT_DEP := $(DBG_AGENT_OBJ:.o=.d)
 
-LIB_TARGET        := build/libcpass.a
-DBG_LIB_TARGET    := build/debug/libcpass.a
-TARGET            := cpass
-DBG_TARGET        := cpass_debug
-TUI_TARGET        := cpass-tui
-DBG_TUI_TARGET    := cpass-tui-debug
-AGENT_TARGET      := cpass-agent
-DBG_AGENT_TARGET  := cpass-agent-debug
+LIB_TARGET        := build/liblockfast.a
+DBG_LIB_TARGET    := build/debug/liblockfast.a
+TARGET            := lockfast
+DBG_TARGET        := lockfast_debug
+TUI_TARGET        := lockfast-tui
+DBG_TUI_TARGET    := lockfast-tui-debug
+AGENT_TARGET      := lockfast-agent
+DBG_AGENT_TARGET  := lockfast-agent-debug
 TEST_TARGET           := build/test/test_vault
 TEST_TUI_TARGET       := build/test/test_tui
 TEST_AGENT_TARGET     := build/test/test_agent
@@ -122,7 +122,7 @@ FUZZ_CFLAGS     := -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Iinc
 FUZZ_LIB_CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -MMD -MP -Iinclude -Itui -g -O1 -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer
 FUZZ_LIB_OBJS   := $(patsubst src/%.c,build/fuzz/lib/%.o,$(LIB_SRCS)) build/fuzz/lib/term.o build/fuzz/lib/tui_util.o
 FUZZ_LIB_DEPS   := $(FUZZ_LIB_OBJS:.o=.d)
-FUZZ_TARGET_SRCS := fuzz/fuzz_totp.c fuzz/fuzz_tui.c fuzz/fuzz_bw_json.c fuzz/fuzz_csv.c fuzz/fuzz_cpass_backup.c fuzz/fuzz_bw_enc.c fuzz/fuzz_proton.c fuzz/fuzz_pgp.c fuzz/fuzz_sss.c
+FUZZ_TARGET_SRCS := fuzz/fuzz_totp.c fuzz/fuzz_tui.c fuzz/fuzz_bw_json.c fuzz/fuzz_csv.c fuzz/fuzz_lockfast_backup.c fuzz/fuzz_bw_enc.c fuzz/fuzz_proton.c fuzz/fuzz_pgp.c fuzz/fuzz_sss.c
 FUZZ_TARGETS    := $(patsubst fuzz/%.c,build/fuzz/%,$(FUZZ_TARGET_SRCS))
 
 .PHONY: all lib debug test test-tui test-agent test-bw-crypto test-proton-crypto test-pgp-sym test-sss tui tui-debug agent agent-debug fuzz fuzz-smoke install install-tui install-agent uninstall clean
@@ -286,12 +286,12 @@ build/debug/agent/agent_main.o: $(AGENT_SRC)
 fuzz: $(FUZZ_TARGETS)
 
 fuzz-smoke: $(FUZZ_TARGETS)
-	@mkdir -p build/fuzz/work/totp build/fuzz/work/tui build/fuzz/work/bw_json build/fuzz/work/csv build/fuzz/work/cpass_backup build/fuzz/work/bw_enc build/fuzz/work/proton build/fuzz/work/pgp build/fuzz/work/sss
+	@mkdir -p build/fuzz/work/totp build/fuzz/work/tui build/fuzz/work/bw_json build/fuzz/work/csv build/fuzz/work/lockfast_backup build/fuzz/work/bw_enc build/fuzz/work/proton build/fuzz/work/pgp build/fuzz/work/sss
 	./build/fuzz/fuzz_totp build/fuzz/work/totp fuzz/corpus/totp -artifact_prefix=build/fuzz/work/totp/ -max_total_time=$(FUZZ_TIME) -max_len=16384
 	./build/fuzz/fuzz_tui build/fuzz/work/tui fuzz/corpus/tui -artifact_prefix=build/fuzz/work/tui/ -max_total_time=$(FUZZ_TIME) -max_len=16384
 	./build/fuzz/fuzz_bw_json build/fuzz/work/bw_json fuzz/corpus/bw_json -artifact_prefix=build/fuzz/work/bw_json/ -max_total_time=$(FUZZ_TIME) -max_len=16384
 	./build/fuzz/fuzz_csv build/fuzz/work/csv fuzz/corpus/csv -artifact_prefix=build/fuzz/work/csv/ -max_total_time=$(FUZZ_TIME) -max_len=16384
-	./build/fuzz/fuzz_cpass_backup build/fuzz/work/cpass_backup fuzz/corpus/cpass_backup -artifact_prefix=build/fuzz/work/cpass_backup/ -max_total_time=$(FUZZ_TIME) -max_len=16384
+	./build/fuzz/fuzz_lockfast_backup build/fuzz/work/lockfast_backup fuzz/corpus/lockfast_backup -artifact_prefix=build/fuzz/work/lockfast_backup/ -max_total_time=$(FUZZ_TIME) -max_len=16384
 	./build/fuzz/fuzz_bw_enc build/fuzz/work/bw_enc fuzz/corpus/bw_enc -artifact_prefix=build/fuzz/work/bw_enc/ -max_total_time=$(FUZZ_TIME) -max_len=16384
 	./build/fuzz/fuzz_proton build/fuzz/work/proton fuzz/corpus/proton -artifact_prefix=build/fuzz/work/proton/ -max_total_time=$(FUZZ_TIME) -max_len=16384
 	./build/fuzz/fuzz_pgp build/fuzz/work/pgp fuzz/corpus/pgp -artifact_prefix=build/fuzz/work/pgp/ -max_total_time=$(FUZZ_TIME) -max_len=16384

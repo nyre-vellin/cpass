@@ -113,7 +113,7 @@ bool bw_encstring_encrypt(const uint8_t enc_key[BW_KEY_LEN],
                           char **out_str,
                           size_t *out_len);
 
-/* Allocates *out_pt via sodium_malloc(*out_pt_len + 1U); caller frees with cpass_secret_free() */
+/* Allocates *out_pt via sodium_malloc(*out_pt_len + 1U); caller frees with lockfast_secret_free() */
 bool bw_encstring_decrypt(const uint8_t enc_key[BW_KEY_LEN],
                           const uint8_t mac_key[BW_KEY_LEN],
                           const char *enc_str,

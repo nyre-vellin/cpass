@@ -72,7 +72,7 @@ jobs:
               make clean
               make STATIC=1 VERSION="$RELEASE_TAG" all tui agent
 
-              for bin in cpass cpass-tui cpass-agent; do
+              for bin in lockfast lockfast-tui lockfast-agent; do
                 file_info=$(file "$bin")
                 printf "%s\n" "$file_info"
                 case "$file_info" in
@@ -84,19 +84,19 @@ jobs:
                 esac
               done
 
-              ./cpass --version
-              ./cpass-tui --version
-              ./cpass-agent --version
-              ./cpass --no-agent --no-sandbox gen 24 --reveal
+              ./lockfast --version
+              ./lockfast-tui --version
+              ./lockfast-agent --version
+              ./lockfast --no-agent --no-sandbox gen 24 --reveal
 
-              PKG_DIR="cpass-${RELEASE_TAG}-linux-${ARCH}"
-              TARBALL="cpass-${RELEASE_TAG}-linux-${ARCH}-static.tar.gz"
+              PKG_DIR="lockfast-${RELEASE_TAG}-linux-${ARCH}"
+              TARBALL="lockfast-${RELEASE_TAG}-linux-${ARCH}-static.tar.gz"
               STAGE="/tmp/$PKG_DIR"
               rm -rf "$STAGE" "$TARBALL"
               mkdir -p "$STAGE/bin" "$STAGE/contrib"
 
-              install -m 0755 cpass cpass-tui cpass-agent "$STAGE/bin/"
-              install -m 0644 contrib/cpass-agent.service "$STAGE/contrib/cpass-agent.service"
+              install -m 0755 lockfast lockfast-tui lockfast-agent "$STAGE/bin/"
+              install -m 0644 contrib/lockfast-agent.service "$STAGE/contrib/lockfast-agent.service"
               install -m 0755 contrib/install.sh "$STAGE/install.sh"
               install -m 0644 README.md "$STAGE/README.md"
               if [ -f LICENSE ]; then
@@ -112,8 +112,8 @@ jobs:
       - name: Upload release tarball
         uses: actions/upload-artifact@v4
         with:
-          name: cpass-${{ matrix.arch }}
-          path: cpass-*-linux-${{ matrix.arch }}-static.tar.gz
+          name: lockfast-${{ matrix.arch }}
+          path: lockfast-*-linux-${{ matrix.arch }}-static.tar.gz
           if-no-files-found: error
 
   release:
@@ -126,20 +126,20 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: cpass-*
+          pattern: lockfast-*
           merge-multiple: true
 
       - name: Generate SHA256SUMS.txt
         run: |
           set -eu
           cd dist
-          sha256sum cpass-*.tar.gz > SHA256SUMS.txt
+          sha256sum lockfast-*.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Generate build provenance attestations
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: 'dist/cpass-*.tar.gz'
+          subject-path: 'dist/lockfast-*.tar.gz'
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

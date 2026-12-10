@@ -2187,16 +2187,16 @@ bool proton_passkey_decode_content(const char *content_b64,
     uint8_t *outer_buf = sodium_malloc(outer_cap);
     uint8_t *inner_buf = sodium_malloc(PROTON_MAX_INNER_BYTES);
     if (!outer_buf || !inner_buf) {
-        cpass_secret_free(outer_buf);
-        cpass_secret_free(inner_buf);
+        lockfast_secret_free(outer_buf);
+        lockfast_secret_free(inner_buf);
         set_err(err_buf, err_cap, "Out of locked memory decoding passkey.");
         return false;
     }
 
     size_t outer_len = 0U;
     if (!proton_b64_any_decode(content_b64, b64_len, outer_buf, outer_cap, &outer_len)) {
-        cpass_secret_free(outer_buf);
-        cpass_secret_free(inner_buf);
+        lockfast_secret_free(outer_buf);
+        lockfast_secret_free(inner_buf);
         set_err(err_buf, err_cap, "Invalid Base64 in Proton passkey content.");
         return false;
     }
@@ -2232,13 +2232,13 @@ bool proton_passkey_decode_content(const char *content_b64,
         }
     }
     if (!ok || ordr.pos != ordr.len || !has_v || version != 1 || !has_c || inner_len == 0U) {
-        cpass_secret_free(outer_buf);
-        cpass_secret_free(inner_buf);
+        lockfast_secret_free(outer_buf);
+        lockfast_secret_free(inner_buf);
         set_err(err_buf, err_cap, "Malformed Proton passkey outer MessagePack envelope.");
         return false;
     }
 
-    cpass_secret_free(outer_buf);
+    lockfast_secret_free(outer_buf);
     outer_buf = NULL;
 
     ProtonRawKey raw_key;
@@ -2330,7 +2330,7 @@ bool proton_passkey_decode_content(const char *content_b64,
         }
     }
 
-    cpass_secret_free(inner_buf);
+    lockfast_secret_free(inner_buf);
     inner_buf = NULL;
 
     if (!ok || irdr.pos != irdr.len || !has_key || !has_cid || !has_rid) {
@@ -2518,8 +2518,8 @@ bool proton_passkey_encode_content(const VaultPasskey *pk,
     uint8_t *inner_buf = sodium_malloc(inner_cap);
     uint8_t *outer_buf = sodium_malloc(outer_cap);
     if (!inner_buf || !outer_buf) {
-        cpass_secret_free(inner_buf);
-        cpass_secret_free(outer_buf);
+        lockfast_secret_free(inner_buf);
+        lockfast_secret_free(outer_buf);
         crypto_wipe(&raw_key, sizeof(raw_key));
         crypto_wipe(cid, sizeof(cid));
         crypto_wipe(uh, sizeof(uh));
@@ -2573,7 +2573,7 @@ bool proton_passkey_encode_content(const VaultPasskey *pk,
                mp_write_str(&ow, "v") && mp_write_uint(&ow, 1U);
     }
 
-    cpass_secret_free(inner_buf);
+    lockfast_secret_free(inner_buf);
     inner_buf = NULL;
     crypto_wipe(&raw_key, sizeof(raw_key));
 
@@ -2587,7 +2587,7 @@ bool proton_passkey_encode_content(const VaultPasskey *pk,
         }
     }
 
-    cpass_secret_free(outer_buf);
+    lockfast_secret_free(outer_buf);
     outer_buf = NULL;
 
     if (w_ok && out_key_id) {
@@ -2612,7 +2612,7 @@ bool proton_passkey_encode_content(const VaultPasskey *pk,
     crypto_wipe(uh, sizeof(uh));
 
     if (!w_ok) {
-        cpass_secret_free(b64_out);
+        lockfast_secret_free(b64_out);
         set_err(err_buf, err_cap, "Failed to serialize Proton passkey content.");
         return false;
     }

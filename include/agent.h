@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AGENT_MAGIC               "CPAG"
+#define AGENT_MAGIC               "LFAG"
 #define AGENT_MAGIC_LEN           4U
 #define AGENT_PROTO_VERSION       1U
 #define AGENT_HEADER_LEN          12U

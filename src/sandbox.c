@@ -6,7 +6,7 @@
 
 #if defined(__linux__) && defined(__has_include)
 #if __has_include(<linux/landlock.h>)
-#define CPASS_HAVE_LANDLOCK 1
+#define LOCKFAST_HAVE_LANDLOCK 1
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -18,12 +18,12 @@
 #endif
 #endif
 
-bool cpass_sandbox_disabled_by_env(void) {
-    const char *v = getenv("CPASS_NO_SANDBOX");
+bool lockfast_sandbox_disabled_by_env(void) {
+    const char *v = getenv("LOCKFAST_NO_SANDBOX");
     return (v != NULL && strcmp(v, "1") == 0);
 }
 
-bool cpass_sandbox_parent_dir(const char *path, char *out_dir, size_t cap) {
+bool lockfast_sandbox_parent_dir(const char *path, char *out_dir, size_t cap) {
     if (!out_dir || cap == 0U) {
         return false;
     }
@@ -62,13 +62,13 @@ bool cpass_sandbox_parent_dir(const char *path, char *out_dir, size_t cap) {
     return true;
 }
 
-#ifdef CPASS_HAVE_LANDLOCK
+#ifdef LOCKFAST_HAVE_LANDLOCK
 
 #if defined(__SANITIZE_ADDRESS__)
-#define CPASS_ASAN_ACTIVE 1
+#define LOCKFAST_ASAN_ACTIVE 1
 #elif defined(__has_feature)
 #if __has_feature(address_sanitizer)
-#define CPASS_ASAN_ACTIVE 1
+#define LOCKFAST_ASAN_ACTIVE 1
 #endif
 #endif
 
@@ -211,8 +211,8 @@ static SandboxResult enforce_ruleset(int ruleset_fd) {
     return SANDBOX_OK;
 }
 
-SandboxResult cpass_sandbox_apply_agent(const char *sock_dir) {
-    if (cpass_sandbox_disabled_by_env()) {
+SandboxResult lockfast_sandbox_apply_agent(const char *sock_dir) {
+    if (lockfast_sandbox_disabled_by_env()) {
         return SANDBOX_DISABLED;
     }
     if (!sock_dir || sock_dir[0] == '\0') {
@@ -231,12 +231,12 @@ SandboxResult cpass_sandbox_apply_agent(const char *sock_dir) {
         return SANDBOX_ERROR;
     }
 
-#ifdef CPASS_ASAN_ACTIVE
+#ifdef LOCKFAST_ASAN_ACTIVE
     /*
      * ASan's LeakSanitizer spawns a stop-the-world helper at exit that reads
      * /proc/<pid>/task. Allowing the permanent /proc root inode read-only in
      * sanitizer builds avoids procfs dentry/inode eviction flakiness under
-     * Landlock while keeping production cpass-agent strictly confined to sock_dir.
+     * Landlock while keeping production lockfast-agent strictly confined to sock_dir.
      */
     if (!add_path_rule(ruleset_fd,
                        "/proc",
@@ -251,11 +251,11 @@ SandboxResult cpass_sandbox_apply_agent(const char *sock_dir) {
     return enforce_ruleset(ruleset_fd);
 }
 
-SandboxResult cpass_sandbox_apply_client(const char *vault_dir,
+SandboxResult lockfast_sandbox_apply_client(const char *vault_dir,
                                          const char *agent_sock_dir,
                                          const char *extra_ro_dir,
                                          const char *extra_rw_dir) {
-    if (cpass_sandbox_disabled_by_env()) {
+    if (lockfast_sandbox_disabled_by_env()) {
         return SANDBOX_DISABLED;
     }
 
@@ -309,7 +309,7 @@ SandboxResult cpass_sandbox_apply_client(const char *vault_dir,
                              LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
                              handled,
                              true);
-#ifdef CPASS_ASAN_ACTIVE
+#ifdef LOCKFAST_ASAN_ACTIVE
     ok = ok && add_path_rule(ruleset_fd,
                              "/proc",
                              LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR,
@@ -327,15 +327,15 @@ SandboxResult cpass_sandbox_apply_client(const char *vault_dir,
 
 #else
 
-SandboxResult cpass_sandbox_apply_agent(const char *sock_dir) {
+SandboxResult lockfast_sandbox_apply_agent(const char *sock_dir) {
     (void)sock_dir;
-    if (cpass_sandbox_disabled_by_env()) {
+    if (lockfast_sandbox_disabled_by_env()) {
         return SANDBOX_DISABLED;
     }
     return SANDBOX_UNSUPPORTED;
 }
 
-SandboxResult cpass_sandbox_apply_client(const char *vault_dir,
+SandboxResult lockfast_sandbox_apply_client(const char *vault_dir,
                                          const char *agent_sock_dir,
                                          const char *extra_ro_dir,
                                          const char *extra_rw_dir) {
@@ -343,7 +343,7 @@ SandboxResult cpass_sandbox_apply_client(const char *vault_dir,
     (void)agent_sock_dir;
     (void)extra_ro_dir;
     (void)extra_rw_dir;
-    if (cpass_sandbox_disabled_by_env()) {
+    if (lockfast_sandbox_disabled_by_env()) {
         return SANDBOX_DISABLED;
     }
     return SANDBOX_UNSUPPORTED;

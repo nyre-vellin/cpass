@@ -140,7 +140,7 @@ static void test_shamir_subsets_and_codec(void) {
     SssShare decoded[5];
     for (size_t i = 0U; i < 5U; i++) {
         ASSERT_TRUE(sss_share_encode(&shares[i], encoded[i], sizeof(encoded[i])));
-        ASSERT_TRUE(strncmp(encoded[i], "CPASS-S1-", 9U) == 0);
+        ASSERT_TRUE(strncmp(encoded[i], "LOCKFAST-S1-", 12U) == 0);
         ASSERT_TRUE(sss_share_decode(encoded[i], &decoded[i]));
         ASSERT_TRUE(memcmp(&decoded[i], &shares[i], sizeof(SssShare)) == 0);
     }
@@ -171,7 +171,7 @@ static void test_shamir_subsets_and_codec(void) {
     ASSERT_TRUE(memcmp(&dec_messy, &shares[0], sizeof(SssShare)) == 0);
 
     /* Corrupting any Base32 payload/checksum char rejects strictly and wipes out_share */
-    for (size_t pos = 9U; encoded[0][pos] != '\0'; pos++) {
+    for (size_t pos = 12U; encoded[0][pos] != '\0'; pos++) {
         if (encoded[0][pos] == '-') {
             continue;
         }
@@ -182,7 +182,7 @@ static void test_shamir_subsets_and_codec(void) {
         ASSERT_TRUE(!sss_share_decode(bad, &tmp));
         ASSERT_TRUE(all_zero(&tmp, sizeof(tmp)));
     }
-    ASSERT_TRUE(!sss_share_decode("CPASS-X1-AAAA", &dec_messy));
+    ASSERT_TRUE(!sss_share_decode("LOCKFAST-X1-AAAA", &dec_messy));
     ASSERT_TRUE(!sss_share_decode("", &dec_messy));
 
     /* 2-of-2 and 5-of-5 */
@@ -196,10 +196,10 @@ static void test_shamir_subsets_and_codec(void) {
     char rkey_str[SSS_SHARE_STR_MAX];
     uint8_t rkey_dec[SSS_SECRET_LEN];
     ASSERT_TRUE(sss_recovery_key_encode(secret, rkey_str, sizeof(rkey_str)));
-    ASSERT_TRUE(strncmp(rkey_str, "CPASS-R1-", 9U) == 0);
+    ASSERT_TRUE(strncmp(rkey_str, "LOCKFAST-R1-", 12U) == 0);
     ASSERT_TRUE(sss_recovery_key_decode(rkey_str, rkey_dec));
     ASSERT_TRUE(memcmp(rkey_dec, secret, SSS_SECRET_LEN) == 0);
-    rkey_str[10] = (rkey_str[10] == 'A') ? 'B' : 'A';
+    rkey_str[13] = (rkey_str[13] == 'A') ? 'B' : 'A';
     ASSERT_TRUE(!sss_recovery_key_decode(rkey_str, rkey_dec));
     ASSERT_TRUE(all_zero(rkey_dec, sizeof(rkey_dec)));
 
@@ -207,7 +207,7 @@ static void test_shamir_subsets_and_codec(void) {
 }
 
 static void test_keyslots_recovery_and_dek_rotation(void) {
-    char dir_tmpl[] = "/tmp/cpass_sss_XXXXXX";
+    char dir_tmpl[] = "/tmp/lockfast_sss_XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
     ASSERT_TRUE(dir != NULL);
 
@@ -330,7 +330,7 @@ static void test_keyslots_recovery_and_dek_rotation(void) {
     db_close(db);
     db = NULL;
 
-    CpassSession sess;
+    LockfastSession sess;
     session_init(&sess, 60);
     bool initialized = false;
     ASSERT_TRUE(session_open(&sess, vpath, &initialized) && initialized);

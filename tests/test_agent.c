@@ -72,8 +72,8 @@ static pid_t spawn_agent_fg(const char *sock_path,
         } else {
             (void)unsetenv("NOTIFY_SOCKET");
         }
-        execl("./cpass-agent-debug",
-              "cpass-agent-debug",
+        execl("./lockfast-agent-debug",
+              "lockfast-agent-debug",
               "--socket",
               sock_path,
               "--idle-timeout",
@@ -100,7 +100,7 @@ static int run_agent_cmd_quiet(const char *const argv[]) {
                 close(devnull);
             }
         }
-        execv("./cpass-agent-debug", (char *const *)(uintptr_t)argv);
+        execv("./lockfast-agent-debug", (char *const *)(uintptr_t)argv);
         _exit(127);
     }
     int status = 0;
@@ -111,7 +111,7 @@ static int run_agent_cmd_quiet(const char *const argv[]) {
 }
 
 static void test_db_salt_and_vault_id(void) {
-    char tmpdir[] = "/tmp/cpass_agent_vid_XXXXXX";
+    char tmpdir[] = "/tmp/lockfast_agent_vid_XXXXXX";
     ASSERT_TRUE(mkdtemp(tmpdir) != NULL);
     ASSERT_TRUE(chmod(tmpdir, 0700) == 0);
 
@@ -183,20 +183,20 @@ static void test_db_salt_and_vault_id(void) {
     ASSERT_TRUE(nb > 0 && (size_t)nb < sizeof(bad_sock));
     ASSERT_TRUE(!agent_validate_socket_dir(bad_sock, false));
 
-    /* CPASS_AGENT_SOCK validation (absolute vs relative/oversized) */
-    const char *prev_env = getenv("CPASS_AGENT_SOCK");
+    /* LOCKFAST_AGENT_SOCK validation (absolute vs relative/oversized) */
+    const char *prev_env = getenv("LOCKFAST_AGENT_SOCK");
     char *saved_env = prev_env ? strdup(prev_env) : NULL;
     char sock_buf[128];
-    ASSERT_TRUE(setenv("CPASS_AGENT_SOCK", "relative.sock", 1) == 0);
+    ASSERT_TRUE(setenv("LOCKFAST_AGENT_SOCK", "relative.sock", 1) == 0);
     ASSERT_TRUE(!agent_default_socket_path(sock_buf, sizeof(sock_buf)));
-    ASSERT_TRUE(setenv("CPASS_AGENT_SOCK", "/tmp/valid_cpass_sock_path/agent.sock", 1) == 0);
+    ASSERT_TRUE(setenv("LOCKFAST_AGENT_SOCK", "/tmp/valid_lockfast_sock_path/agent.sock", 1) == 0);
     ASSERT_TRUE(agent_default_socket_path(sock_buf, sizeof(sock_buf)));
-    ASSERT_TRUE(strcmp(sock_buf, "/tmp/valid_cpass_sock_path/agent.sock") == 0);
+    ASSERT_TRUE(strcmp(sock_buf, "/tmp/valid_lockfast_sock_path/agent.sock") == 0);
     if (saved_env) {
-        ASSERT_TRUE(setenv("CPASS_AGENT_SOCK", saved_env, 1) == 0);
+        ASSERT_TRUE(setenv("LOCKFAST_AGENT_SOCK", saved_env, 1) == 0);
         free(saved_env);
     } else {
-        ASSERT_TRUE(unsetenv("CPASS_AGENT_SOCK") == 0);
+        ASSERT_TRUE(unsetenv("LOCKFAST_AGENT_SOCK") == 0);
     }
 
     (void)rmdir(bad_dir);
@@ -208,7 +208,7 @@ static void test_db_salt_and_vault_id(void) {
 }
 
 static void test_agent_daemon_lifecycle(void) {
-    char tmpdir[] = "/tmp/cpass_agent_test_XXXXXX";
+    char tmpdir[] = "/tmp/lockfast_agent_test_XXXXXX";
     ASSERT_TRUE(mkdtemp(tmpdir) != NULL);
     ASSERT_TRUE(chmod(tmpdir, 0700) == 0);
 
@@ -223,11 +223,11 @@ static void test_agent_daemon_lifecycle(void) {
     const char *prev_notify = getenv("NOTIFY_SOCKET");
     char *saved_notify = prev_notify ? strdup(prev_notify) : NULL;
     ASSERT_TRUE(unsetenv("NOTIFY_SOCKET") == 0);
-    ASSERT_TRUE(!cpass_sd_notify("READY=1"));
+    ASSERT_TRUE(!lockfast_sd_notify("READY=1"));
     ASSERT_TRUE(setenv("NOTIFY_SOCKET", "", 1) == 0);
-    ASSERT_TRUE(!cpass_sd_notify("READY=1"));
+    ASSERT_TRUE(!lockfast_sd_notify("READY=1"));
     ASSERT_TRUE(setenv("NOTIFY_SOCKET", "relative.sock", 1) == 0);
-    ASSERT_TRUE(!cpass_sd_notify("READY=1"));
+    ASSERT_TRUE(!lockfast_sd_notify("READY=1"));
     if (saved_notify) {
         ASSERT_TRUE(setenv("NOTIFY_SOCKET", saved_notify, 1) == 0);
         free(saved_notify);
@@ -281,7 +281,7 @@ static void test_agent_daemon_lifecycle(void) {
 
     /* Duplicate instance must fail cleanly without disturbing running daemon */
     const char *dup_argv[] = {
-        "./cpass-agent-debug", "--socket", sock_path, "--foreground", NULL
+        "./lockfast-agent-debug", "--socket", sock_path, "--foreground", NULL
     };
     ASSERT_TRUE(run_agent_cmd_quiet(dup_argv) == 1);
     ASSERT_TRUE(agent_ping(sock_path, &info));
@@ -419,20 +419,20 @@ static void test_agent_daemon_lifecycle(void) {
 
     /* Also test --daemon mode start + --status + --lock + --stop control flags */
     const char *daemon_argv[] = {
-        "./cpass-agent-debug", "--socket", sock_path, "--daemon", NULL
+        "./lockfast-agent-debug", "--socket", sock_path, "--daemon", NULL
     };
     ASSERT_TRUE(run_agent_cmd_quiet(daemon_argv) == 0);
     ASSERT_TRUE(agent_ping(sock_path, &info));
     const char *status_argv[] = {
-        "./cpass-agent-debug", "--status", "--socket", sock_path, NULL
+        "./lockfast-agent-debug", "--status", "--socket", sock_path, NULL
     };
     ASSERT_TRUE(run_agent_cmd_quiet(status_argv) == 0);
     const char *lock_argv[] = {
-        "./cpass-agent-debug", "--lock", "--socket", sock_path, NULL
+        "./lockfast-agent-debug", "--lock", "--socket", sock_path, NULL
     };
     ASSERT_TRUE(run_agent_cmd_quiet(lock_argv) == 0);
     const char *stop_argv[] = {
-        "./cpass-agent-debug", "--stop", "--socket", sock_path, NULL
+        "./lockfast-agent-debug", "--stop", "--socket", sock_path, NULL
     };
     ASSERT_TRUE(run_agent_cmd_quiet(stop_argv) == 0);
 
@@ -479,16 +479,16 @@ static int run_cli_capture(const char *const argv[],
             }
         }
         if (sock_env) {
-            (void)setenv("CPASS_AGENT_SOCK", sock_env, 1);
+            (void)setenv("LOCKFAST_AGENT_SOCK", sock_env, 1);
         } else {
-            (void)unsetenv("CPASS_AGENT_SOCK");
+            (void)unsetenv("LOCKFAST_AGENT_SOCK");
         }
         if (no_agent_env) {
-            (void)setenv("CPASS_NO_AGENT", no_agent_env, 1);
+            (void)setenv("LOCKFAST_NO_AGENT", no_agent_env, 1);
         } else {
-            (void)unsetenv("CPASS_NO_AGENT");
+            (void)unsetenv("LOCKFAST_NO_AGENT");
         }
-        execv("./cpass_debug", (char *const *)(uintptr_t)argv);
+        execv("./lockfast_debug", (char *const *)(uintptr_t)argv);
         _exit(127);
     }
 
@@ -520,7 +520,7 @@ static int run_cli_capture(const char *const argv[],
 }
 
 static void test_agent_session_and_cli_integration(void) {
-    char tmpdir[] = "/tmp/cpass_agent_cli_XXXXXX";
+    char tmpdir[] = "/tmp/lockfast_agent_cli_XXXXXX";
     ASSERT_TRUE(mkdtemp(tmpdir) != NULL);
     ASSERT_TRUE(chmod(tmpdir, 0700) == 0);
 
@@ -548,7 +548,7 @@ static void test_agent_session_and_cli_integration(void) {
     ASSERT_TRUE(ready);
 
     /* Create vault, add entry, and cache DEK via session_cache_in_agent */
-    CpassSession s1;
+    LockfastSession s1;
     session_init(&s1, 60);
     bool initialized = true;
     ASSERT_TRUE(session_open(&s1, vault_path, &initialized));
@@ -572,7 +572,7 @@ static void test_agent_session_and_cli_integration(void) {
     session_lock(&s1);
 
     /* Fresh session unlocks directly via agent with zero master password */
-    CpassSession s2;
+    LockfastSession s2;
     session_init(&s2, 60);
     ASSERT_TRUE(session_open(&s2, vault_path, &initialized));
     ASSERT_TRUE(initialized);
@@ -587,26 +587,26 @@ static void test_agent_session_and_cli_integration(void) {
     /* Non-interactive CLI get with stdin=/dev/null succeeds silently via agent */
     char out_buf[256];
     const char *cli_get_argv[] = {
-        "./cpass_debug", "--vault", vault_path, "get", "Github", "--reveal", NULL
+        "./lockfast_debug", "--vault", vault_path, "get", "Github", "--reveal", NULL
     };
     ASSERT_TRUE(run_cli_capture(cli_get_argv, sock_path, NULL, out_buf, sizeof(out_buf)) == 0);
     ASSERT_TRUE(strcmp(out_buf, "S3cret!Pass#42\n") == 0);
 
     /* --no-agent bypasses agent even when DEK is cached (stdin EOF => non-zero) */
     const char *cli_no_agent_argv[] = {
-        "./cpass_debug", "--vault", vault_path, "--no-agent", "get", "Github", "--reveal", NULL
+        "./lockfast_debug", "--vault", vault_path, "--no-agent", "get", "Github", "--reveal", NULL
     };
     ASSERT_TRUE(run_cli_capture(cli_no_agent_argv, sock_path, NULL, out_buf, sizeof(out_buf)) != 0);
 
-    /* CPASS_NO_AGENT=1 bypasses agent */
+    /* LOCKFAST_NO_AGENT=1 bypasses agent */
     ASSERT_TRUE(run_cli_capture(cli_get_argv, sock_path, "1", out_buf, sizeof(out_buf)) != 0);
 
-    /* cpass agent status succeeds */
+    /* lockfast agent status succeeds */
     const char *cli_status_argv[] = {
-        "./cpass_debug", "agent", "status", NULL
+        "./lockfast_debug", "agent", "status", NULL
     };
     ASSERT_TRUE(run_cli_capture(cli_status_argv, sock_path, NULL, out_buf, sizeof(out_buf)) == 0);
-    ASSERT_TRUE(strstr(out_buf, "cpass-agent running") != NULL);
+    ASSERT_TRUE(strstr(out_buf, "lockfast-agent running") != NULL);
 
     /* Master password rotation invalidates old vault_id and caches new vault_id */
     uint8_t old_salt[VAULT_SALT_LEN];
@@ -623,7 +623,7 @@ static void test_agent_session_and_cli_integration(void) {
     ASSERT_TRUE(!agent_get_dek(sock_path, old_vid, tmp_dek, &rem_sec));
     crypto_wipe(tmp_dek, sizeof(tmp_dek));
 
-    CpassSession s3;
+    LockfastSession s3;
     session_init(&s3, 60);
     ASSERT_TRUE(session_open(&s3, vault_path, &initialized));
     ASSERT_TRUE(session_unlock_via_agent(&s3, vault_path, sock_path));
@@ -632,18 +632,18 @@ static void test_agent_session_and_cli_integration(void) {
     crypto_wipe(&got, sizeof(got));
     session_lock(&s3);
 
-    /* cpass agent lock evicts cached keys so CLI get with /dev/null stdin fails */
+    /* lockfast agent lock evicts cached keys so CLI get with /dev/null stdin fails */
     const char *cli_lock_argv[] = {
-        "./cpass_debug", "agent", "lock", NULL
+        "./lockfast_debug", "agent", "lock", NULL
     };
     ASSERT_TRUE(run_cli_capture(cli_lock_argv, sock_path, NULL, out_buf, sizeof(out_buf)) == 0);
     ASSERT_TRUE(agent_ping(sock_path, &info));
     ASSERT_TRUE(info.cached_count == 0U);
     ASSERT_TRUE(run_cli_capture(cli_get_argv, sock_path, NULL, out_buf, sizeof(out_buf)) != 0);
 
-    /* cpass agent stop shuts down daemon cleanly */
+    /* lockfast agent stop shuts down daemon cleanly */
     const char *cli_stop_argv[] = {
-        "./cpass_debug", "agent", "stop", NULL
+        "./lockfast_debug", "agent", "stop", NULL
     };
     ASSERT_TRUE(run_cli_capture(cli_stop_argv, sock_path, NULL, out_buf, sizeof(out_buf)) == 0);
     int status = 0;

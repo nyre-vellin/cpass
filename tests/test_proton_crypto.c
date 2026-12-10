@@ -161,7 +161,7 @@ static void test_p256_scalar_mul_kats(void) {
 
 static void test_proton_live_v145_sample_roundtrip(void) {
     static const char LIVE_SAMPLE_B64[] =
-        "gqFj3AGIzIjMo2tlecyGzKNrdHnMgsyhdMymYXNzaWduzKFjzKNPS1DMo2tpZMyQzKNhbGfMgsyh"
+        "gqFj3AGRzIjMo2tlecyGzKNrdHnMgsyhdMymYXNzaWduzKFjzKNPS1DMo2tpZMyQzKNhbGfMgsyh"
         "dMymYXNzaWduzKFjzKVFZERTQcyka29wc8yQzKNiaXbMkMyjcGFyzJPMksyCzKF0zKNpbnTMoWPM"
         "/8yCzKF0zKNpbnTMoWPMgcylaW5uZXLM3AAQBgAAAAAAAAAAAAAAAAAAAMySzILMoXTMo2ludMyh"
         "Y8z+zILMoXTMpWJ5dGVzzKFjzNwAIHnMzMz1zMzM/1wdaszMzIDMzMzUzMzMz2LMzMzQzMzMrhYy"
@@ -169,8 +169,9 @@ static void test_proton_live_v145_sample_roundtrip(void) {
         "zKFjzPzMgsyhdMylYnl0ZXPMoWPM3AAgzMzMs8zMzOfMzMzHHMzMzNFvG8zMzNTMzMyCG1TMzMzB"
         "zMzM8MzMzKYyzMzMxszMzIYtzMzMt8zMzILMzMzkXDc/GMzMzKU/zMzMlczMzLzMzMz6zMzMohrM"
         "o2NpZMzcABDMzMyOzMzM/MzMzLTMzMzmGMzMzNAozMzMqczMzJg2YczMzIIOzMzMkjJdzKNyaWTM"
-        "q3dlYmF1dGhuLmlvzKN1aGTM3AAVd2ViYXV0aG5pby1jcGFzc190ZXN0zKNjbnTMwMyjZXh0zIHM"
-        "q2htYWNfc2VjcmV0zMDMo3VkbsyqY3Bhc3NfdGVzdMyidW7MqmNwYXNzX3Rlc3ShdgE=";
+        "q3dlYmF1dGhuLmlvzKN1aGTM3AAYd2ViYXV0aG5pby1sb2NrZmFzdF90ZXN0zKNjbnTMwMyjZXh0"
+        "zIHMq2htYWNfc2VjcmV0zMDMo3VkbsytbG9ja2Zhc3RfdGVzdMyidW7MrWxvY2tmYXN0X3Rlc3Sh"
+        "dgE=";
 
     VaultPasskey pk;
     char err[256];
@@ -182,8 +183,8 @@ static void test_proton_live_v145_sample_roundtrip(void) {
     ASSERT_TRUE(strcmp(pk.key_curve, "Ed25519") == 0);
     ASSERT_TRUE(strcmp(pk.discoverable, "true") == 0);
     ASSERT_TRUE(strcmp(pk.rp_id, "webauthn.io") == 0);
-    ASSERT_TRUE(strcmp(pk.user_name, "cpass_test") == 0);
-    ASSERT_TRUE(strcmp(pk.user_display_name, "cpass_test") == 0);
+    ASSERT_TRUE(strcmp(pk.user_name, "lockfast_test") == 0);
+    ASSERT_TRUE(strcmp(pk.user_display_name, "lockfast_test") == 0);
     ASSERT_TRUE(strcmp(pk.counter, "0") == 0);
 
     /* Verify credential_id decodes to exact 16 bytes of "jvy05hjQKKmYNmGCDpIyXQ==" */
@@ -199,7 +200,7 @@ static void test_proton_live_v145_sample_roundtrip(void) {
     ASSERT_TRUE(proton_uuid_parse(pk.credential_id, got_cid));
     ASSERT_TRUE(memcmp(got_cid, expected_cid, 16U) == 0);
 
-    /* Verify user_handle decodes to exact wire bytes "webauthnio-cpass_test" */
+    /* Verify user_handle decodes to exact wire bytes "webauthnio-lockfast_test" */
     uint8_t got_uh[64];
     size_t got_uh_len = 0U;
     ASSERT_TRUE(proton_b64_any_decode(pk.user_handle,
@@ -207,8 +208,8 @@ static void test_proton_live_v145_sample_roundtrip(void) {
                                       got_uh,
                                       sizeof(got_uh),
                                       &got_uh_len));
-    ASSERT_TRUE(got_uh_len == strlen("webauthnio-cpass_test"));
-    ASSERT_TRUE(memcmp(got_uh, "webauthnio-cpass_test", got_uh_len) == 0);
+    ASSERT_TRUE(got_uh_len == strlen("webauthnio-lockfast_test"));
+    ASSERT_TRUE(memcmp(got_uh, "webauthnio-lockfast_test", got_uh_len) == 0);
 
     /* Re-encode and verify byte-for-byte identity with Proton Pass v1.45.0 wire format */
     char *re_content_b64 = NULL;
@@ -227,7 +228,7 @@ static void test_proton_live_v145_sample_roundtrip(void) {
                                               sizeof(err)));
     ASSERT_TRUE(re_content_b64 != NULL);
     ASSERT_TRUE(strcmp(cred_b64, "jvy05hjQKKmYNmGCDpIyXQ==") == 0);
-    ASSERT_TRUE(strcmp(uh_b64, "d2ViYXV0aG5pby1jcGFzc190ZXN0") == 0);
+    ASSERT_TRUE(strcmp(uh_b64, "d2ViYXV0aG5pby1sb2NrZmFzdF90ZXN0") == 0);
     ASSERT_TRUE(strcmp(re_content_b64, LIVE_SAMPLE_B64) == 0);
 
     /* Re-decode and assert full field-by-field identity */
@@ -243,7 +244,7 @@ static void test_proton_live_v145_sample_roundtrip(void) {
     ASSERT_TRUE(strcmp(pk2.key_curve, pk.key_curve) == 0);
     ASSERT_TRUE(strcmp(pk2.counter, pk.counter) == 0);
 
-    cpass_secret_free(re_content_b64);
+    lockfast_secret_free(re_content_b64);
     crypto_wipe(&pk, sizeof(pk));
     crypto_wipe(&pk2, sizeof(pk2));
     printf("PASS: test_proton_live_v145_sample_roundtrip\n");
@@ -323,7 +324,7 @@ static void test_p256_pkcs8_and_bridge_roundtrip(void) {
         ASSERT_TRUE(memcmp(k_rt.x, k_full.x, 32U) == 0);
         ASSERT_TRUE(memcmp(k_rt.y, k_full.y, 32U) == 0);
 
-        cpass_secret_free(content_b64);
+        lockfast_secret_free(content_b64);
         crypto_wipe(&bw_pk, sizeof(bw_pk));
         crypto_wipe(&rt_pk, sizeof(rt_pk));
         crypto_wipe(&k_rt, sizeof(k_rt));
@@ -352,7 +353,7 @@ static void test_p256_pkcs8_and_bridge_roundtrip(void) {
     ASSERT_TRUE(strcmp(dec_nonuuid.credential_id, nonuuid_pk.credential_id) == 0);
     ASSERT_TRUE(dec_nonuuid.user_handle[0] == '\0');
     ASSERT_TRUE(strcmp(dec_nonuuid.counter, "0") == 0);
-    cpass_secret_free(content_nonuuid);
+    lockfast_secret_free(content_nonuuid);
 
     /* Negative PKCS#8 tests: mismatched [1] pubkey (flip 1 char in pubkey), invalid base64, invalid DER */
     char bad_p256[256];
@@ -400,7 +401,7 @@ static void test_zip_store_and_deflate(void) {
     ASSERT_TRUE(zip_crc32((const uint8_t *)"123456789", 9U) == 0xCBF43926U);
 
     /* 1. Write STORE ZIP -> verify 0600, O_EXCL, O_NOFOLLOW, read back & fallback match */
-    char tmp_dir[] = "/tmp/cpass_zip_test_XXXXXX";
+    char tmp_dir[] = "/tmp/lockfast_zip_test_XXXXXX";
     ASSERT_TRUE(mkdtemp(tmp_dir) != NULL);
 
     char zip_path[256];
@@ -458,7 +459,7 @@ static void test_zip_store_and_deflate(void) {
     ASSERT_TRUE(ext_len == sample_len);
     ASSERT_TRUE(ext[ext_len] == '\0');
     ASSERT_TRUE(memcmp(ext, sample_json, sample_len) == 0);
-    cpass_secret_free(ext);
+    lockfast_secret_free(ext);
 
     /* Fallback suffix match for "data.json" -> "Proton Pass/data.json" */
     ASSERT_TRUE(zip_extract_file_locked(file_buf,
@@ -470,7 +471,7 @@ static void test_zip_store_and_deflate(void) {
                                         sizeof(err)));
     ASSERT_TRUE(ext_len == sample_len);
     ASSERT_TRUE(memcmp(ext, sample_json, sample_len) == 0);
-    cpass_secret_free(ext);
+    lockfast_secret_free(ext);
 
     /* Missing file must NOT match data.json */
     ASSERT_TRUE(!zip_extract_file_locked(file_buf,
@@ -506,11 +507,11 @@ static void test_zip_store_and_deflate(void) {
 
     ASSERT_TRUE(zip_extract_file_locked(zip1, zip1_len, "data.json", &ext, &ext_len, err, sizeof(err)));
     ASSERT_TRUE(strcmp((const char *)ext, "Hello, Proton Pass DEFLATE fixed Huffman test! 1234567890") == 0);
-    cpass_secret_free(ext);
+    lockfast_secret_free(ext);
 
     ASSERT_TRUE(zip_extract_file_locked(zip1, zip1_len, "other.txt", &ext, &ext_len, err, sizeof(err)));
     ASSERT_TRUE(strcmp((const char *)ext, "ignore me") == 0);
-    cpass_secret_free(ext);
+    lockfast_secret_free(ext);
 
     /* 3. Real DEFLATE Dynamic Huffman ZIP (8266-byte JSON payload from Python zipfile) */
     static const char ZIP_DYN_B64[] =
@@ -535,7 +536,7 @@ static void test_zip_store_and_deflate(void) {
     ASSERT_TRUE(ext_len == 8266U);
     ASSERT_TRUE(zip_crc32(ext, ext_len) == 0x6EB1814CU);
     ASSERT_TRUE(strstr((const char *)ext, "\"item-0039\"") != NULL);
-    cpass_secret_free(ext);
+    lockfast_secret_free(ext);
 
     /* 4. Raw DEFLATE stored block (BTYPE=0) + multi-block + malformed stream tests */
     static const uint8_t stored_deflate[] = {
@@ -550,7 +551,7 @@ static void test_zip_store_and_deflate(void) {
                                 err,
                                 sizeof(err)));
     ASSERT_TRUE(ext_len == 5U && memcmp(ext, "ABCDE", 5U) == 0);
-    cpass_secret_free(ext);
+    lockfast_secret_free(ext);
 
     /* Zip bomb / max_out_len rejection */
     ASSERT_TRUE(!zip_inflate_raw(stored_deflate, sizeof(stored_deflate), 4U, &ext, &ext_len, err, sizeof(err)));

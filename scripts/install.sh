@@ -5,21 +5,21 @@ usage() {
     cat <<EOF
 Usage: $0 [OPTIONS]
 
-Download, SHA-256 verify, and install prebuilt static Linux releases of cpass.
+Download, SHA-256 verify, and install prebuilt static Linux releases of lockfast.
 
 Options:
   --version <tag>        Release tag to install (e.g. v2.7.1 or 2.7.1; default: latest)
   --prefix <dir>         Installation prefix (default: \$HOME/.local)
-  --repo <owner/name>    GitHub repository (default: nyre-vellin/cpass)
+  --repo <owner/name>    GitHub repository (default: nyre-vellin/lockfast)
   --base-url <url>       Override release asset base URL (requires --version)
   --verify-attestation   Verify GitHub build provenance attestation using gh CLI
   -h, --help             Show this help message and exit
 
 Environment overrides:
-  CPASS_VERSION          Same as --version
-  CPASS_PREFIX           Same as --prefix
-  CPASS_REPO             Same as --repo
-  CPASS_BASE_URL         Same as --base-url
+  LOCKFAST_VERSION          Same as --version
+  LOCKFAST_PREFIX           Same as --prefix
+  LOCKFAST_REPO             Same as --repo
+  LOCKFAST_BASE_URL         Same as --base-url
 EOF
 }
 
@@ -71,10 +71,10 @@ is_valid_repo() {
     esac
 }
 
-TAG="${CPASS_VERSION:-}"
-PREFIX="${CPASS_PREFIX:-}"
-REPO="${CPASS_REPO:-nyre-vellin/cpass}"
-BASE_URL="${CPASS_BASE_URL:-}"
+TAG="${LOCKFAST_VERSION:-}"
+PREFIX="${LOCKFAST_PREFIX:-}"
+REPO="${LOCKFAST_REPO:-nyre-vellin/lockfast}"
+BASE_URL="${LOCKFAST_BASE_URL:-}"
 VERIFY_ATTESTATION=0
 
 while [ "$#" -gt 0 ]; do
@@ -166,7 +166,7 @@ fi
 
 if [ -z "$PREFIX" ]; then
     if [ -z "${HOME:-}" ]; then
-        printf 'Error: HOME is unset; specify --prefix <dir> or CPASS_PREFIX.\n' >&2
+        printf 'Error: HOME is unset; specify --prefix <dir> or LOCKFAST_PREFIX.\n' >&2
         exit 1
     fi
     PREFIX="${HOME%/}/.local"
@@ -174,7 +174,7 @@ fi
 
 OS_NAME=$(uname -s)
 if [ "$OS_NAME" != "Linux" ]; then
-    printf 'Error: unsupported operating system "%s" (cpass prebuilt binaries require Linux).\n' "$OS_NAME" >&2
+    printf 'Error: unsupported operating system "%s" (lockfast prebuilt binaries require Linux).\n' "$OS_NAME" >&2
     exit 1
 fi
 
@@ -227,7 +227,7 @@ if [ -n "$BASE_URL" ]; then
         BASE_URL="${BASE_URL%/}"
     done
     if [ -z "$TAG" ]; then
-        printf 'Error: --version (or CPASS_VERSION) is required when --base-url is set.\n' >&2
+        printf 'Error: --version (or LOCKFAST_VERSION) is required when --base-url is set.\n' >&2
         exit 1
     fi
 fi
@@ -264,7 +264,7 @@ if ! is_valid_tag "$TAG"; then
     exit 1
 fi
 
-TARBALL="cpass-${TAG}-linux-${ARCH}-static.tar.gz"
+TARBALL="lockfast-${TAG}-linux-${ARCH}-static.tar.gz"
 if [ -n "$BASE_URL" ]; then
     TARBALL_URL="${BASE_URL}/${TARBALL}"
     SUMS_URL="${BASE_URL}/SHA256SUMS.txt"
@@ -310,7 +310,7 @@ trap cleanup EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
-WORK_DIR=$(mktemp -d "${BASE_TMP%/}/cpass-install.XXXXXX")
+WORK_DIR=$(mktemp -d "${BASE_TMP%/}/lockfast-install.XXXXXX")
 
 printf 'Downloading %s...\n' "$TARBALL_URL"
 download_file "$TARBALL_URL" "$WORK_DIR/$TARBALL"
@@ -318,7 +318,7 @@ download_file "$TARBALL_URL" "$WORK_DIR/$TARBALL"
 printf 'Downloading %s...\n' "$SUMS_URL"
 download_file "$SUMS_URL" "$WORK_DIR/SHA256SUMS.txt"
 
-EXPECTED_SHA=$(CPASS_TARGET="$TARBALL" awk '
+EXPECTED_SHA=$(LOCKFAST_TARGET="$TARBALL" awk '
     {
         sub(/\r$/, "")
         hash = substr($0, 1, 64)
@@ -326,7 +326,7 @@ EXPECTED_SHA=$(CPASS_TARGET="$TARBALL" awk '
         rest = substr($0, 65)
         if (length(hash) == 64 && hash !~ /[^0-9A-Fa-f]/ && (sep == " " || sep == "\t")) {
             sub(/^[ \t]+\*?/, "", rest)
-            if (rest == ENVIRON["CPASS_TARGET"]) {
+            if (rest == ENVIRON["LOCKFAST_TARGET"]) {
                 count++
                 found = hash
             }
@@ -375,7 +375,7 @@ fi
 
 tar -xzf "$WORK_DIR/$TARBALL" -C "$WORK_DIR"
 
-EXTRACT_DIR="$WORK_DIR/cpass-${TAG}-linux-${ARCH}"
+EXTRACT_DIR="$WORK_DIR/lockfast-${TAG}-linux-${ARCH}"
 if [ ! -f "$EXTRACT_DIR/install.sh" ]; then
     printf 'Error: installer not found inside extracted archive (%s/install.sh)\n' "$EXTRACT_DIR" >&2
     exit 1

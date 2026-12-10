@@ -61,7 +61,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                                       &pt_len,
                                       err,
                                       sizeof(err))) {
-            cpass_secret_free(pt);
+            lockfast_secret_free(pt);
         }
         return 0;
     }
@@ -91,10 +91,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                                       &pt_len,
                                       err,
                                       sizeof(err))) {
-            cpass_secret_free(pt);
+            lockfast_secret_free(pt);
             run_full = true;
         }
-        cpass_secret_free(pgp_buf);
+        lockfast_secret_free(pgp_buf);
     }
 
     if (run_full) {

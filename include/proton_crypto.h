@@ -55,7 +55,7 @@ bool proton_passkey_decode_content(const char *content_b64,
 /*
  * Allocates *out_content_b64 in sodium_malloc() locked memory containing the
  * Base64-encoded outer MessagePack payload (which carries private key material).
- * Caller MUST free *out_content_b64 with cpass_secret_free().
+ * Caller MUST free *out_content_b64 with lockfast_secret_free().
  */
 bool proton_passkey_encode_content(const VaultPasskey *pk,
                                    char **out_content_b64,

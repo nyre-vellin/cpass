@@ -11,10 +11,10 @@ typedef enum {
     SANDBOX_ERROR
 } SandboxResult;
 
-bool          cpass_sandbox_disabled_by_env(void);
-bool          cpass_sandbox_parent_dir(const char *path, char *out_dir, size_t cap);
-SandboxResult cpass_sandbox_apply_agent(const char *sock_dir);
-SandboxResult cpass_sandbox_apply_client(const char *vault_dir,
+bool          lockfast_sandbox_disabled_by_env(void);
+bool          lockfast_sandbox_parent_dir(const char *path, char *out_dir, size_t cap);
+SandboxResult lockfast_sandbox_apply_agent(const char *sock_dir);
+SandboxResult lockfast_sandbox_apply_client(const char *vault_dir,
                                          const char *agent_sock_dir,
                                          const char *extra_ro_dir,
                                          const char *extra_rw_dir);
