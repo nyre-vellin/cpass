@@ -1,5 +1,5 @@
 Name:           lockfast
-Version:        2.7.1
+Version:        3.0.0
 Release:        1%{?dist}
 Summary:        Pure-C11 offline password & passkey backup vault with Bitwarden and Proton Pass support
 
@@ -54,5 +54,8 @@ grep -q '^ExecStart=%{_bindir}/lockfast-agent ' %{buildroot}%{_userunitdir}/lock
 %{_userunitdir}/lockfast-agent.service
 
 %changelog
+* Thu Dec 10 2026 nyre-vellin <nyre-vellin@users.noreply.github.com> - 3.0.0-1
+- Rebrand project from cpass to lockfast
+
 * Thu Dec 10 2026 nyre-vellin <nyre-vellin@users.noreply.github.com> - 2.7.1-1
 - Initial Fedora RPM package for lockfast, lockfast-tui, and lockfast-agent

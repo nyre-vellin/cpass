@@ -75,14 +75,13 @@ jobs:
               for bin in lockfast lockfast-tui lockfast-agent; do
                 file_info=$(file "$bin")
                 printf "%s\n" "$file_info"
-                case "$file_info" in
-                  *"statically linked"*) ;;
-                  *)
-                    printf "Error: %s is not statically linked\n" "$bin" >&2
-                    exit 1
-                    ;;
-                esac
+                if ! printf "%s\n" "$file_info" | grep -Eq 'statically linked|static-pie linked'; then
+                  printf "Error: %s is not statically linked\n" "$bin" >&2
+                  exit 1
+                fi
               done
+
+              strip lockfast lockfast-tui lockfast-agent
 
               ./lockfast --version
               ./lockfast-tui --version
