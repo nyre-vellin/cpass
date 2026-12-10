@@ -4,7 +4,24 @@ A hardened, offline CLI password manager written in C11, backed by SQLite and li
 
 ## Download Prebuilt Binaries (Linux)
 
-Zero-dependency static musl builds for Linux (`x86_64` and `aarch64`) are published on the [GitHub Releases](https://github.com/nyre-vellin/cpass/releases) page:
+Zero-dependency static musl builds for Linux (`x86_64` and `aarch64`) are published on the [GitHub Releases](https://github.com/nyre-vellin/cpass/releases) page.
+
+### Quick Install (Linux x86_64 / aarch64, SHA-256 verified)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nyre-vellin/cpass/main/scripts/install.sh | sh
+```
+
+`scripts/install.sh` resolves the latest release tag via redirect, downloads the architecture-matched archive and `SHA256SUMS.txt`, and **verifies the exact SHA-256 checksum before extracting anything** (exiting non-zero without running `tar` on mismatch). Optional flags can be passed after `sh -s --` (or via `CPASS_VERSION`, `CPASS_PREFIX`, `CPASS_REPO`, `CPASS_BASE_URL`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nyre-vellin/cpass/main/scripts/install.sh | \
+  sh -s -- --version v2.7.1 --prefix "$HOME/.local" --verify-attestation
+```
+
+### Manual Download & Verification
+
+If you prefer to download and inspect the archive yourself instead of piping `curl` to `sh`:
 
 1. **Download** `cpass-<version>-linux-x86_64-static.tar.gz` (or `cpass-<version>-linux-aarch64-static.tar.gz`) and `SHA256SUMS.txt` from the release assets.
 2. **Verify** the archive checksum (and optionally the GitHub build provenance attestation):
@@ -28,6 +45,18 @@ Zero-dependency static musl builds for Linux (`x86_64` and `aarch64`) are publis
    ```
 
    You can also skip installation and execute `./bin/cpass`, `./bin/cpass-tui`, or `./bin/cpass-agent` directly from the extracted directory with zero shared-library dependencies.
+
+### Fedora RPM
+
+Build a local `.rpm` from [packaging/rpm/cpass.spec](packaging/rpm/cpass.spec) (requires `rpm-build`, `rpmdevtools`, `gcc`, `make`, `libsodium-devel`, `sqlite-devel`, and `systemd-rpm-macros`):
+
+```sh
+mkdir -p ~/rpmbuild/SOURCES
+spectool -g -C ~/rpmbuild/SOURCES packaging/rpm/cpass.spec
+rpmbuild -ba packaging/rpm/cpass.spec
+```
+
+You can also import [packaging/rpm/cpass.spec](packaging/rpm/cpass.spec) directly into Fedora COPR (SCM or Upload Spec build) to distribute `cpass` via `dnf copr enable`.
 
 ## Architecture & Module Layout
 

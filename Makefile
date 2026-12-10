@@ -5,6 +5,8 @@ NATIVE      ?= 0
 STATIC      ?= 0
 VERSION     ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 RESOLVED_VERSION := $(if $(strip $(VERSION)),$(VERSION),dev)
+EXTRA_CFLAGS  ?=
+EXTRA_LDFLAGS ?=
 
 WARN_FLAGS  := -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion
 DEP_FLAGS   := -MMD -MP
@@ -26,17 +28,17 @@ override NATIVE := 0
 endif
 REL_PIE_CFLAGS :=
 STATIC_LIBS    := $(shell pkg-config --static --libs sqlite3 libsodium 2>/dev/null || echo "-lsqlite3 -lsodium -lm -lpthread")
-REL_LDFLAGS    := -static -Wl,-z,relro,-z,now $(LTO_LDFLAGS) $(STATIC_LIBS)
+REL_LDFLAGS    := -static -Wl,-z,relro,-z,now $(LTO_LDFLAGS) $(EXTRA_LDFLAGS) $(STATIC_LIBS)
 else
 ifeq ($(NATIVE),1)
 OPT_CFLAGS     += -march=native
 endif
 REL_PIE_CFLAGS := -fPIE
-REL_LDFLAGS    := -pie -Wl,-z,relro,-z,now $(LTO_LDFLAGS) $(LDLIBS)
+REL_LDFLAGS    := -pie -Wl,-z,relro,-z,now $(LTO_LDFLAGS) $(EXTRA_LDFLAGS) $(LDLIBS)
 endif
 
 BASE_CFLAGS := $(WARN_FLAGS) $(DEP_FLAGS) $(INC_FLAGS) -DCPASS_VERSION=\"$(RESOLVED_VERSION)\"
-REL_CFLAGS  := $(BASE_CFLAGS) $(OPT_CFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fstack-protector-strong $(REL_PIE_CFLAGS)
+REL_CFLAGS  := $(BASE_CFLAGS) $(OPT_CFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fstack-protector-strong $(REL_PIE_CFLAGS) $(EXTRA_CFLAGS)
 DBG_CFLAGS  := $(BASE_CFLAGS) -g -O0 -fsanitize=address,undefined -fno-omit-frame-pointer
 
 DBG_LDFLAGS := -fsanitize=address,undefined $(LDLIBS)
@@ -110,6 +112,7 @@ TEST_PROTON_CRYPTO_TARGET := build/test/test_proton_crypto
 TEST_PGP_SYM_TARGET       := build/test/test_pgp_sym
 TEST_SSS_TARGET           := build/test/test_sss
 
+DESTDIR     ?=
 PREFIX      ?= $(HOME)/.local
 BINDIR      := $(DESTDIR)$(PREFIX)/bin
 
